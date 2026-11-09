@@ -10,6 +10,8 @@ required-features = ["native-advice", "secp-inline", "code-library", "bigint-inl
 [features]
 # Enable in the guest and matching native advice producer.
 bn254-pairing-residue = ["secp-inline"]
+# Bounded cache of guest-computed trie-hash prefixes; advice is checked.
+keccak-prefix-cache = ["zeth-mpt/keccak-prefix-cache"]
 std = []
 # Record untrusted advice while executing the validation logic natively.
 native-advice = ["std", "zeth-mpt/native-advice", "jolt-inlines-secp256k1?/host"]
