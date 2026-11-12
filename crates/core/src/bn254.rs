@@ -1,4 +1,4 @@
-//! BN254 G1 scalar multiplication with a signed-window GLV loop.
+//! BN254 G1 arithmetic with checked affine slopes and a signed-window GLV loop.
 
 use ark_bn254::{g1::Config, Fq, Fr, G1Affine};
 use ark_ec::{scalar_mul::glv::GLVConfig, AffineRepr};
@@ -18,6 +18,37 @@ fn write_fq(out: &mut [u8], value: Fq) {
     for (i, limb) in value.into_bigint().0.iter().enumerate() {
         out[24 - 8 * i..32 - 8 * i].copy_from_slice(&limb.to_be_bytes());
     }
+}
+
+/// ECADD reuses the existing checked affine slope. Inputs must first have
+/// canonical coordinates and pass curve/subgroup validation. Infinity,
+/// opposite points and doubling with y=0 consume no advice. Every remaining
+/// denominator is nonzero, so raw<p and slope*denominator=numerator have one
+/// Montgomery solution, where p=Fq::MODULUS and raw denotes raw*2^(-256)
+/// modulo p. The affine formulas uniquely fix P+Q. Zero slope is
+/// allowed exactly for zero numerator; no sign or square-root choice is advised.
+pub(crate) fn g1_add(left: &[u8], right: &[u8]) -> Result<[u8; 64], PrecompileHalt> {
+    fn read_point(bytes: &[u8]) -> Result<G1Affine, PrecompileHalt> {
+        let x = read_fq(&bytes[..32])?;
+        let y = read_fq(&bytes[32..64])?;
+        if x.is_zero() && y.is_zero() {
+            return Ok(G1Affine::identity());
+        }
+        let p = G1Affine::new_unchecked(x, y);
+        if !p.is_on_curve() || !p.is_in_correct_subgroup_assuming_on_curve() {
+            return Err(PrecompileHalt::Bn254AffineGFailedToCreate);
+        }
+        Ok(p)
+    }
+    let p = read_point(left)?;
+    let q = read_point(right)?;
+    let sum = affine_add(p, q);
+    let mut out = [0u8; 64];
+    if let Some((x, y)) = sum.xy() {
+        write_fq(&mut out[..32], x);
+        write_fq(&mut out[32..], y);
+    }
+    Ok(out)
 }
 
 /// `k·P` for the 64-byte affine `point` (x ‖ y big-endian, (0, 0) = infinity)
@@ -181,6 +212,99 @@ mod tests {
     use alloc::vec;
     use ark_ec::CurveGroup;
     use reth_evm::revm::precompile::{Crypto, DefaultCrypto};
+
+    #[test]
+    fn ecadd_affine_advice_matches_reference_and_edge_rejections() {
+        let g = G1Affine::generator();
+        for p in [G1Affine::identity(), g, -g] {
+            for q in [G1Affine::identity(), g, -g] {
+                assert_eq!(
+                    g1_add(&encode(p), &encode(q)),
+                    DefaultCrypto.bn254_g1_add(&encode(p), &encode(q))
+                );
+            }
+        }
+        let mut state = 0x47ec_2026_1112_aa02;
+        for _ in 0..256 {
+            let p = g
+                .mul_bigint(Fr::from_be_bytes_mod_order(&random_bytes(&mut state)).into_bigint())
+                .into_affine();
+            let q = g
+                .mul_bigint(Fr::from_be_bytes_mod_order(&random_bytes(&mut state)).into_bigint())
+                .into_affine();
+            assert_eq!(
+                g1_add(&encode(p), &encode(q)),
+                DefaultCrypto.bn254_g1_add(&encode(p), &encode(q))
+            );
+        }
+        let mut modulus = [0u8; 64];
+        for (i, limb) in Fq::MODULUS.0.iter().enumerate() {
+            modulus[24 - 8 * i..32 - 8 * i].copy_from_slice(&limb.to_be_bytes());
+        }
+        let mut off_curve = [0u8; 64];
+        off_curve[31] = 1;
+        for bad in [modulus, [255; 64], off_curve] {
+            assert_eq!(
+                g1_add(&bad, &encode(g)),
+                DefaultCrypto.bn254_g1_add(&bad, &encode(g))
+            );
+            assert_eq!(
+                g1_add(&encode(g), &bad),
+                DefaultCrypto.bn254_g1_add(&encode(g), &bad)
+            );
+            assert_eq!(
+                g1_add(&[0; 64], &bad),
+                DefaultCrypto.bn254_g1_add(&[0; 64], &bad)
+            );
+            assert_eq!(
+                g1_add(&bad, &[0; 64]),
+                DefaultCrypto.bn254_g1_add(&bad, &[0; 64])
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid slope advice")]
+    fn affine_slope_advice_rejects_off_by_one() {
+        let numerator = Fq::from(3u64);
+        let denominator = Fq::from(7u64);
+        let mut raw = (numerator * denominator.inverse().unwrap()).0;
+        raw.add_with_carry(&BigInt::from(1u64));
+        checked_slope(numerator, denominator, raw);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid slope advice")]
+    fn affine_slope_advice_rejects_wrong_sign() {
+        let numerator = Fq::from(3u64);
+        let denominator = Fq::from(7u64);
+        checked_slope(
+            numerator,
+            denominator,
+            (-numerator * denominator.inverse().unwrap()).0,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "noncanonical slope advice")]
+    fn affine_slope_advice_rejects_maximal_encoding() {
+        checked_slope(Fq::ONE, Fq::ONE, BigInt::new([u64::MAX; 4]));
+    }
+
+    #[cfg(feature = "native-advice")]
+    #[test]
+    fn ecadd_affine_advice_tape_and_infinity_bypass() {
+        let g = encode(G1Affine::generator());
+        let negative = encode(-G1Affine::generator());
+        let (_, tape) = crate::advice::native::record(|| g1_add(&g, &g).unwrap()).unwrap();
+        assert_eq!(tape.len(), 32);
+        let (_, tape) = crate::advice::native::record(|| {
+            g1_add(&g, &[0; 64]).unwrap();
+            g1_add(&g, &negative).unwrap();
+        })
+        .unwrap();
+        assert!(tape.is_empty());
+    }
 
     #[test]
     fn affine_add_handles_group_edge_cases() {

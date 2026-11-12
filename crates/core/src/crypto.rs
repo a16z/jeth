@@ -94,6 +94,10 @@ impl alloy_consensus::crypto::backend::CryptoProvider for JoltCryptoProvider {
 struct JoltCrypto;
 
 impl Crypto for JoltCrypto {
+    fn bn254_g1_add(&self, p: &[u8], q: &[u8]) -> Result<[u8; 64], PrecompileHalt> {
+        crate::bn254::g1_add(p, q)
+    }
+
     #[inline]
     fn secp256k1_ecrecover(
         &self,
