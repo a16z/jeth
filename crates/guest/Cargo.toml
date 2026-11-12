@@ -10,6 +10,7 @@ edition = "2021"
 [workspace]
 
 [features]
+bn254-pairing-residue = ["jeth-core/bn254-pairing-residue"]
 default = ["keccak-census"]
 guest = ["jeth-core/code-library"]
 pcall-keccakf = ["jolt-inlines-keccak256/pcall-keccakf"]
