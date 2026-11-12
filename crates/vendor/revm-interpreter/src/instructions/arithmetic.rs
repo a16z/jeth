@@ -64,17 +64,21 @@ pub(super) fn div_word(a: U256, b: &mut U256) {
     } else {
         #[cfg(feature = "bigint-inline")]
         // SAFETY: the local input and mutable output are disjoint aligned U256s.
-        unsafe { jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 0); }
+        unsafe {
+            jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 0);
+        }
         #[cfg(not(feature = "bigint-inline"))]
         {
-        *b = a.wrapping_div(*b);
+            *b = a.wrapping_div(*b);
         }
     }
 }
 
 #[inline(always)]
 pub(super) fn rem_word(a: U256, b: &mut U256) {
-    if b.is_zero() { return; }
+    if b.is_zero() {
+        return;
+    }
     let x = a.as_limbs();
     let y = b.as_limbs();
     if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 {
@@ -82,9 +86,13 @@ pub(super) fn rem_word(a: U256, b: &mut U256) {
     } else {
         #[cfg(feature = "bigint-inline")]
         // SAFETY: the local input and mutable output are disjoint aligned U256s.
-        unsafe { jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 1); }
+        unsafe {
+            jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 1);
+        }
         #[cfg(not(feature = "bigint-inline"))]
-        { *b = a.wrapping_rem(*b); }
+        {
+            *b = a.wrapping_rem(*b);
+        }
     }
 }
 
