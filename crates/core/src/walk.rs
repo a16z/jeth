@@ -312,6 +312,17 @@ pub(crate) fn walk_entry(
     key: &B256,
     depth: &mut usize,
 ) -> Result<Step> {
+    if top_kind == NodeKind::DenseBranch {
+        if *depth == 64 {
+            return Ok(Step::Absent);
+        }
+        let nib = key_nibble(key, *depth) as usize;
+        *depth += 1;
+        // Full canonical validation fixes this list header to f9 02 11:
+        // sixteen 33-byte digest items plus one empty value total 529 bytes.
+        // The memo and immutable entry belong to the same resolver index.
+        return Ok(Step::Digest(le_words_32(&entry[3 + nib * 33 + 1..])));
+    }
     let mut span = entry;
     let mut kind = top_kind;
     loop {
@@ -319,16 +330,6 @@ pub(crate) fn walk_entry(
         let h = decode_header(&mut p)?;
         p = &p[..h.payload_length];
         match kind {
-            NodeKind::DenseBranch => {
-                if *depth == 64 {
-                    return Ok(Step::Absent);
-                }
-                let nib = key_nibble(key, *depth) as usize;
-                *depth += 1;
-                // validate_at checked every item prefix and the exact payload
-                // length before caching this kind. Witness bytes are immutable.
-                return Ok(Step::Digest(le_words_32(&p[nib * 33 + 1..])));
-            }
             NodeKind::Branch => {
                 if *depth == 64 {
                     return Ok(Step::Absent); // exhausted key at a branch (node.rs:92-98 parity)
@@ -379,7 +380,11 @@ pub(crate) fn walk_entry(
                 let start = p.as_ptr() as usize - entry.as_ptr() as usize;
                 return Ok(Step::Value(start..start + vh.payload_length));
             }
-            NodeKind::Unvalidated => return Err(Error::Custom("unvalidated trie node")),
+            // Inline classify returns only the three general kinds. A dense
+            // top-level entry returned before this loop.
+            NodeKind::Unvalidated | NodeKind::DenseBranch => {
+                return Err(Error::Custom("unvalidated trie node"));
+            }
         }
     }
 }
@@ -477,6 +482,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_branch_header_is_canonical_and_fixed() {
+        let children: Vec<_> = (0..16).map(|i| (i, digest_item(i as u8))).collect();
+        let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+        assert_eq!(&encoded[..3], &[0xf9, 0x02, 0x11]);
+        assert_eq!(encoded.len(), 532);
+        // Every mutation of every canonical header byte is rejected as this
+        // memo kind, including noncanonical length encodings and list flags.
+        for pos in 0..3 {
+            for byte in 0..=255u8 {
+                if byte == encoded[pos] { continue; }
+                let mut mutated = encoded.clone();
+                mutated[pos] = byte;
+                assert_ne!(validate_entry(&mutated).ok(), Some(NodeKind::DenseBranch));
+            }
+        }
+        let mut overlong = vec![0xfa, 0x00, 0x02, 0x11];
+        overlong.extend_from_slice(&encoded[3..]);
+        assert!(validate_entry(&overlong).is_err());
     }
 
     #[test]
