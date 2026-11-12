@@ -12,7 +12,7 @@
 //! `alloy_rlp::Header`, 17/2 item shapes, empty branch value, ≥2 children,
 //! recursive inline-child validation, HP flag ≤ 3 with the even-path pad
 //! nibble deliberately UNchecked — upstream is lax there, exact-length
-//! consumption). The verdict + node kind is memoized (4 bits/entry). One
+//! consumption). The verdict + node kind is memoized (32 bits/entry). One
 //! documented narrowing: a bare-string witness entry (`0x80` / digest-for-
 //! digest) returns an RLP error where the eager build resolved-to-Null or kept
 //! a stub — refusal-only divergence, unreachable from digest-anchored mainnet
@@ -35,7 +35,7 @@ use zeth_mpt::{decode_header, is_plain_branch, le_words_32};
 const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
 const DIGEST_ITEM_LENGTH: usize = 33;
 
-/// Node kind memo values (4 bits per witness entry in `WitnessResolver`).
+/// Node kind memo values (32 bits per witness entry in `WitnessResolver`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum NodeKind {
@@ -45,9 +45,23 @@ pub(crate) enum NodeKind {
     Leaf = 3,
     /// A validated branch with sixteen 33-byte digest items and an empty value.
     DenseBranch = 4,
+    /// A validated branch with only empty or digest children.
+    PlainBranch(u16) = 5,
 }
 
 impl NodeKind {
+    #[inline(always)]
+    pub(crate) fn bits(self) -> u64 {
+        match self {
+            Self::Unvalidated => 0,
+            Self::Branch => 1,
+            Self::Extension => 2,
+            Self::Leaf => 3,
+            Self::DenseBranch => 4,
+            Self::PlainBranch(mask) => 5 | ((mask as u64) << 4),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn from_bits(bits: u64) -> Self {
         match bits & 15 {
@@ -55,6 +69,7 @@ impl NodeKind {
             2 => NodeKind::Extension,
             3 => NodeKind::Leaf,
             4 => NodeKind::DenseBranch,
+            5 => NodeKind::PlainBranch((bits >> 4) as u16),
             _ => NodeKind::Unvalidated,
         }
     }
@@ -125,6 +140,31 @@ fn validate_branch_child(item: &[u8], list: bool, plen: usize) -> Result<usize> 
     }
 }
 
+/// Exact plain-branch predicate with the checked child-presence mask.
+/// Item prefixes, final value and complete consumption establish every offset.
+#[inline]
+fn plain_branch_mask(payload: &[u8]) -> Option<u16> {
+    if payload.len() == 529 {
+        return is_plain_branch(payload).then_some(u16::MAX);
+    }
+    if !(81..529).contains(&payload.len()) || (payload.len() - 17) & 31 != 0 {
+        return None;
+    }
+    let mut cursor = 0;
+    let mut mask = 0u16;
+    for nib in 0..16 {
+        match payload.get(cursor) {
+            Some(&EMPTY_STRING_CODE) => cursor += 1,
+            Some(&DIGEST_ITEM_PREFIX) => {
+                mask |= 1 << nib;
+                cursor += 33;
+            }
+            _ => return None,
+        }
+    }
+    (cursor + 1 == payload.len() && payload[cursor] == EMPTY_STRING_CODE).then_some(mask)
+}
+
 /// Full `Node::decode`-parity validation of one node encoding, advancing `r`
 /// past it. Recurses into inline (list) children. Returns the node kind.
 ///
@@ -144,11 +184,11 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
     // `decode_header` checked `r.len() >= payload_length`.
     let (mut p, rest) = r.split_at(h.payload_length);
     *r = rest;
-    if is_plain_branch(p) {
-        return Ok(if p.len() == 529 {
+    if let Some(mask) = plain_branch_mask(p) {
+        return Ok(if mask == u16::MAX {
             NodeKind::DenseBranch
         } else {
-            NodeKind::Branch
+            NodeKind::PlainBranch(mask)
         });
     }
 
@@ -209,7 +249,7 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
                     let mut child = value;
                     if !matches!(
                         validate_at(&mut child)?,
-                        NodeKind::Branch | NodeKind::DenseBranch
+                        NodeKind::Branch | NodeKind::DenseBranch | NodeKind::PlainBranch(_)
                     ) {
                         return Err(alloy_rlp::Error::Custom(
                             "extension node with invalid child",
@@ -330,6 +370,21 @@ pub(crate) fn walk_entry(
         let h = decode_header(&mut p)?;
         p = &p[..h.payload_length];
         match kind {
+            NodeKind::PlainBranch(mask) => {
+                if *depth == 64 {
+                    return Ok(Step::Absent);
+                }
+                let nib = key_nibble(key, *depth) as usize;
+                *depth += 1;
+                let bit = 1u16 << nib;
+                if mask & bit == 0 {
+                    return Ok(Step::Absent);
+                }
+                // Each preceding child contributes one header byte and each
+                // preceding digest contributes thirty-two additional bytes.
+                let before = (mask & (bit - 1)).count_ones() as usize;
+                return Ok(Step::Digest(le_words_32(&p[nib + 32 * before + 1..])));
+            }
             NodeKind::Branch => {
                 if *depth == 64 {
                     return Ok(Step::Absent); // exhausted key at a branch (node.rs:92-98 parity)
@@ -454,6 +509,86 @@ mod tests {
     }
 
     #[test]
+    fn plain_branch_mask_and_walk_match_every_bitmap() {
+        for mask in 0..=u16::MAX {
+            let children: Vec<_> = (0..16)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| (i, digest_item(i as u8)))
+                .collect();
+            let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+            let mut payload = encoded.as_slice();
+            let header = decode_header(&mut payload).unwrap();
+            assert_eq!(header.payload_length, payload.len());
+            let expected_mask = (mask.count_ones() >= 2).then_some(mask);
+            assert_eq!(plain_branch_mask(payload), expected_mask);
+            assert_eq!(is_plain_branch(payload), expected_mask.is_some());
+            let actual = validate_entry(&encoded);
+            assert_eq!(actual.is_ok(), zeth_mpt::Trie::from_rlp([&encoded]).is_ok());
+            let Some(mask) = expected_mask else { continue; };
+            let kind = if mask == u16::MAX { NodeKind::DenseBranch } else { NodeKind::PlainBranch(mask) };
+            assert_eq!(actual, Ok(kind));
+            for initial_depth in [0, 1, 62, 63, 64] {
+                for nibble in 0..16u8 {
+                    let key = B256::repeat_byte(nibble * 17);
+                    let mut fast_depth = initial_depth;
+                    let mut scan_depth = initial_depth;
+                    let fast = walk_entry(&encoded, kind, &key, &mut fast_depth).unwrap();
+                    let scan = walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
+                    assert_eq!(fast_depth, scan_depth);
+                    match (fast, scan) {
+                        (Step::Digest(a), Step::Digest(b)) => assert_eq!(a, b),
+                        (Step::Absent, Step::Absent) => {},
+                        _ => panic!("bitmap and scanning branch disagree"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_branch_mask_rejects_malformed_boundaries() {
+        for mask in [3u16, 0x8001, 0xaaaa, 0xfffe] {
+            let children: Vec<_> = (0..16)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| (i, digest_item(i as u8)))
+                .collect();
+            let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+            let mut payload = encoded.as_slice();
+            decode_header(&mut payload).unwrap();
+            let mut cursor = 0;
+            for nibble in 0..16 {
+                for prefix in [0u8, 0x81, 0x9f, 0xa1, 0xc0] {
+                    let mut bad = payload.to_vec();
+                    bad[cursor] = prefix;
+                    assert_eq!(plain_branch_mask(&bad), None);
+                }
+                cursor += if mask & (1 << nibble) == 0 { 1 } else { 33 };
+            }
+            for len in 0..payload.len() {
+                assert_eq!(plain_branch_mask(&payload[..len]), None);
+            }
+            let mut bad = payload.to_vec();
+            bad.push(EMPTY_STRING_CODE);
+            assert_eq!(plain_branch_mask(&bad), None);
+            let mut bad = payload.to_vec();
+            *bad.last_mut().unwrap() = 1;
+            assert_eq!(plain_branch_mask(&bad), None);
+            let extension = list(&[vec![0x00], encoded]);
+            assert_eq!(validate_entry(&extension), Ok(NodeKind::Extension));
+            assert!(zeth_mpt::Trie::from_rlp([&extension]).is_ok());
+        }
+    }
+
+    #[test]
+    fn plain_branch_mask_metadata_roundtrips_every_bitmap() {
+        for mask in 0..=u16::MAX {
+            let kind = NodeKind::PlainBranch(mask);
+            assert_eq!(NodeKind::from_bits(kind.bits()), kind);
+            assert_eq!(NodeKind::from_bits(kind.bits() | (u64::MAX << 32)), kind);
+        }
+    }
+
+    #[test]
     fn dense_branch_walk_matches_scanning_every_nibble_and_depth() {
         for seed in [0u8, 1, 17, 127, 255] {
             let children: Vec<_> = (0..16)
@@ -554,7 +689,7 @@ mod tests {
             (vec![0xc2, 0x80], None),
             (
                 branch(&[(0, digest_item(1)), (5, digest_item(2))], vec![0x80]),
-                Some(NodeKind::Branch),
+                Some(NodeKind::PlainBranch(0x21)),
             ),
             (
                 branch(&[(0, digest_item(1)), (5, leaf.clone())], vec![0x80]),
