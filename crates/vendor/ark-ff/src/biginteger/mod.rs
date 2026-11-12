@@ -33,13 +33,14 @@ pub mod arithmetic;
 pub struct BigInt<const N: usize>(pub [u64; N]);
 
 impl<const N: usize> PartialEq for BigInt<N> {
-    #[inline(always)]
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        let mut difference = 0;
-        for i in 0..N {
-            difference |= self.0[i] ^ other.0[i];
-        }
-        difference == 0
+        // Keep fixed-width limb comparisons out of the guest's generic memcmp.
+        self.0
+            .iter()
+            .zip(&other.0)
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
     }
 }
 
