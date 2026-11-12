@@ -62,7 +62,29 @@ pub(super) fn div_word(a: U256, b: &mut U256) {
     if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 {
         *b = U256::from(x[0] / y[0]);
     } else {
+        #[cfg(feature = "bigint-inline")]
+        // SAFETY: the local input and mutable output are disjoint aligned U256s.
+        unsafe { jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 0); }
+        #[cfg(not(feature = "bigint-inline"))]
+        {
         *b = a.wrapping_div(*b);
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn rem_word(a: U256, b: &mut U256) {
+    if b.is_zero() { return; }
+    let x = a.as_limbs();
+    let y = b.as_limbs();
+    if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 {
+        *b = U256::from(x[0] % y[0]);
+    } else {
+        #[cfg(feature = "bigint-inline")]
+        // SAFETY: the local input and mutable output are disjoint aligned U256s.
+        unsafe { jeth_div_rem(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr(), 1); }
+        #[cfg(not(feature = "bigint-inline"))]
+        { *b = a.wrapping_rem(*b); }
     }
 }
 
@@ -122,9 +144,7 @@ pub fn rem<WIRE: InterpreterTypes, H: ?Sized>(
 ) -> Ip {
     static_gas!(context.interpreter, MOD);
     popn_top!([op1], op2, context.interpreter);
-    if !op2.is_zero() {
-        *op2 = op1.wrapping_rem(*op2);
-    }
+    rem_word(op1, op2);
     ip
 }
 
@@ -169,6 +189,9 @@ pub fn mulmod<WIRE: InterpreterTypes, H: ?Sized>(
 
 #[cfg(feature = "bigint-inline")]
 unsafe extern "C" {
+    /// Checked unsigned quotient (remainder=0) or remainder (remainder=1).
+    /// Signed callers compute magnitudes and signs without trusting advice.
+    fn jeth_div_rem(a: *const u64, b: *mut u64, remainder: u64);
     /// jeth guest hook: `(a * b) % m` via the Jolt BIGINT256_MUL inline, the
     /// remainder written over `m` (zero when `m` is zero).
     fn jeth_mul_mod(a: *const u64, b: *const u64, m: *mut u64);

@@ -12,6 +12,85 @@ use alloc::vec::Vec;
 use alloy_primitives::U256;
 use jolt_inlines_bigint::bigint256_mul_inline;
 
+/// Shared DIV/MOD hook, also used after signed magnitudes are computed.
+///
+/// # Safety
+/// `a` reads four aligned limbs. `b` reads and writes four disjoint aligned limbs.
+#[cfg(feature = "bigint-inline")]
+#[no_mangle]
+pub unsafe extern "C" fn jeth_div_rem(a: *const u64, b: *mut u64, remainder: u64) {
+    // SAFETY: the caller provides initialized, aligned, disjoint U256 storage.
+    unsafe {
+        let (q, r) = div_rem(&*a.cast::<U256>(), &*b.cast::<U256>());
+        *b.cast::<U256>() = if remainder == 0 { q } else { r };
+    }
+}
+
+/// Exact unsigned quotient and remainder. Zero divisors have EVM's zero result.
+#[expect(clippy::expect_used, reason = "Wrong advice must reject the execution")]
+pub fn div_rem(a: &U256, b: &U256) -> (U256, U256) {
+    if b.is_zero() { return (U256::ZERO, U256::ZERO); }
+    let x = a.as_limbs();
+    let y = b.as_limbs();
+    if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 {
+        return (U256::from(x[0] / y[0]), U256::from(x[0] % y[0]));
+    }
+    if a < b { return (U256::ZERO, *a); }
+    if *b == U256::from(1) { return (*a, U256::ZERO); }
+    #[cfg(any(not(target_arch = "riscv64"), feature = "compute_advice"))]
+    let quotient = *a / *b;
+    // b >= 2^192 implies floor(a/b) < 2^64; otherwise read all four limbs.
+    let q = if y[3] != 0 {
+        U256::from(crate::advice::advice_u64!(quotient.as_limbs()[0]))
+    } else {
+        U256::from_limbs(core::array::from_fn(|_i| {
+            crate::advice::advice_u64!(quotient.as_limbs()[_i])
+        }))
+    };
+    let r = checked_div_remainder(a, b, &q).expect("invalid division advice");
+    (q, r)
+}
+
+/// Check a = q*b+r as an integer, not modulo 2^256, and 0 <= r < b.
+/// All U256 encodings are canonical. High product limbs and subtraction borrow
+/// reject overflow aliases. For b>0, b*(q-q')=r'-r and |r'-r|<b force q=q', r=r'.
+/// b=0 cannot pass the range check; div_rem handles it without advice. Zero q
+/// is valid exactly when a<b. Signed callers retain input-derived signs,
+/// truncation toward zero, dividend-signed remainder and MIN/-1 overflow.
+#[inline(always)]
+fn checked_div_remainder(a: &U256, b: &U256, q: &U256) -> Option<U256> {
+    let product = quotient_product(q, b);
+    if product[4..].iter().any(|&x| x != 0) { return None; }
+    let mut limbs = [0; 4];
+    let mut borrow = false;
+    for i in 0..4 {
+        let (v, b0) = a.as_limbs()[i].overflowing_sub(product[i]);
+        let (v, b1) = v.overflowing_sub(u64::from(borrow));
+        limbs[i] = v;
+        borrow = b0 | b1;
+    }
+    let r = U256::from_limbs(limbs);
+    if borrow || r >= *b { None } else { Some(r) }
+}
+
+/// Either branch computes the same exact product. Choosing the cheaper branch
+/// from advice does not authorize a result: the full equality is still checked.
+#[inline(always)]
+fn quotient_product(q: &U256, b: &U256) -> [u64; 8] {
+    let limbs = q.as_limbs();
+    if (limbs[1] | limbs[2] | limbs[3]) != 0 { return full_product(q, b); }
+    let mut product = [0; 8];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        // For q>0, carry<=q-1, so this sum fits in u128. For q=0 all are zero.
+        let value = u128::from(b.as_limbs()[i]) * u128::from(limbs[0]) + carry;
+        product[i] = value as u64;
+        carry = value >> 64;
+    }
+    product[4] = carry as u64;
+    product
+}
+
 /// Shared hook for revm's MULMOD in the guest and native advice generator.
 ///
 /// # Safety
@@ -189,6 +268,73 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloy_primitives::{hex, U512};
+
+    fn check_division(a: U256, b: U256) {
+        let expected = if b.is_zero() { (U256::ZERO, U256::ZERO) } else { a.div_rem(b) };
+        assert_eq!(div_rem(&a, &b), expected);
+        if !b.is_zero() {
+            let (q, r) = expected;
+            assert_eq!(checked_div_remainder(&a, &b, &q), Some(r));
+            for i in 0..4 {
+                let mut bad = *q.as_limbs();
+                bad[i] ^= 1;
+                assert_eq!(checked_div_remainder(&a, &b, &U256::from_limbs(bad)), None);
+            }
+            for bad in [q.wrapping_add(U256::from(1)), q.wrapping_sub(U256::from(1)), U256::ZERO, U256::MAX] {
+                if bad != q { assert_eq!(checked_div_remainder(&a, &b, &bad), None); }
+            }
+        }
+        #[cfg(feature = "bigint-inline")]
+        {
+            use alloy_primitives::I256;
+            use revm_interpreter::instructions::i256::{i256_div, i256_mod};
+            let x = I256::from_raw(a);
+            let y = I256::from_raw(b);
+            let (q, r) = if b.is_zero() { (U256::ZERO, U256::ZERO) }
+                else { (x.wrapping_div(y).into_raw(), x.wrapping_rem(y).into_raw()) };
+            assert_eq!(i256_div(a, b), q);
+            assert_eq!(i256_mod(a, b), r);
+        }
+    }
+
+    #[test]
+    fn division_advice_boundaries_and_overflow_aliases() {
+        for a in edge_values() { for b in edge_values() { check_division(a, b); } }
+        // Wrapped equality alone would accept q*b=0 mod 2^256 here.
+        let high = U256::from_limbs([0, 0, 0, 1 << 63]);
+        assert_eq!(checked_div_remainder(&U256::ZERO, &high, &U256::from(2)), None);
+        assert_eq!(checked_div_remainder(&U256::ZERO, &U256::ZERO, &U256::ZERO), None);
+        assert_eq!(checked_div_remainder(&U256::from(7), &U256::from(3), &U256::ZERO), None);
+        assert_eq!(checked_div_remainder(&U256::from(2), &U256::from(3), &U256::ZERO), Some(U256::from(2)));
+    }
+
+    #[test]
+    fn division_advice_random_differential_and_wrong_words() {
+        let mut state = 0x47d1_2026_1112_ee01u64;
+        for round in 0..4096usize {
+            let a = U256::from_limbs(core::array::from_fn(|i| if i <= round % 4 { xorshift(&mut state) } else { 0 }));
+            let b = U256::from_limbs(core::array::from_fn(|i| if i <= (round / 4) % 4 { xorshift(&mut state) } else { 0 }));
+            check_division(a, b);
+        }
+    }
+
+    #[cfg(feature = "native-advice")]
+    #[test]
+    fn division_advice_tape_width_and_zero_bypass() {
+        let a = U256::MAX;
+        let b = U256::from_limbs([1, 2, 3, 4]);
+        let (_, tape) = crate::advice::native::record(|| div_rem(&a, &b)).unwrap();
+        assert_eq!(tape.len(), 8);
+        assert_eq!(u64::from_le_bytes(tape.try_into().unwrap()), (a / b).as_limbs()[0]);
+        let (_, tape) = crate::advice::native::record(|| div_rem(&a, &U256::from(3))).unwrap();
+        assert_eq!(tape.len(), 32);
+        let (_, tape) = crate::advice::native::record(|| {
+            div_rem(&a, &U256::ZERO);
+            div_rem(&U256::ZERO, &a);
+            div_rem(&a, &U256::from(1));
+        }).unwrap();
+        assert!(tape.is_empty());
+    }
 
     fn check(a: U256, b: U256, m: U256) {
         let mut got = m;
