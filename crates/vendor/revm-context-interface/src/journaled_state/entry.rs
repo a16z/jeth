@@ -111,9 +111,9 @@ pub enum SelfdestructionRevertStatus {
 /// Journal entries that are used to track changes to the state and are used to revert it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-// Put the union payload after an aligned tag, so single-address entries
-// can be copied with word operations.
-#[repr(C)]
+// Jolt expands sub-word loads/stores into multiple rows. Keep the tag
+// and variant payloads word-aligned; serialized encodings are unchanged.
+#[repr(u64)]
 pub enum JournalEntry {
     /// Used to mark account that is warm inside EVM in regard to EIP-2929 AccessList.
     /// Action: We will add Account to state.
