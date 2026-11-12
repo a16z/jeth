@@ -22,6 +22,17 @@
 
 use primitives::U256;
 
+// Fixed byte-swap masks shared by all four limbs of a memory word transfer.
+static TRANSFER_SWAP_MASKS: [u64; 2] = [0x0000_ffff_0000_ffff, 0x00ff_00ff_00ff_00ff];
+
+#[inline(always)]
+fn transfer_swap_masks() -> [u64; 2] {
+    // SAFETY: this immutable, initialized static has u64 alignment. A single
+    // volatile read keeps the pair as loads instead of repeated RV64 constant
+    // construction; callers reuse the values for all four limbs.
+    unsafe { core::ptr::read_volatile(&TRANSFER_SWAP_MASKS) }
+}
+
 /// Whether the five-word window is checked against the slice (see the module
 /// docs); `false` on the Jolt guest.
 const CHECK_WINDOW: bool = !cfg!(target_os = "none");
@@ -93,12 +104,13 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
     if s == 0 {
         // SAFETY: `p` is 8-aligned and bytes [offset, offset + 32) are in bounds.
         return unsafe {
+            let masks = transfer_swap_masks();
             let w = p.cast::<u64>();
             U256::from_limbs([
-                bswap64(*w.add(3)),
-                bswap64(*w.add(2)),
-                bswap64(*w.add(1)),
-                bswap64(*w),
+                bswap64_with_masks(*w.add(3), masks),
+                bswap64_with_masks(*w.add(2), masks),
+                bswap64_with_masks(*w.add(1), masks),
+                bswap64_with_masks(*w, masks),
             ])
         };
     }
@@ -123,7 +135,13 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
         let l1 = (w1 >> sh) | (w2 << inv);
         let l2 = (w2 >> sh) | (w3 << inv);
         let l3 = (w3 >> sh) | (w4 << inv);
-        U256::from_limbs([bswap64(l3), bswap64(l2), bswap64(l1), bswap64(l0)])
+        let masks = transfer_swap_masks();
+        U256::from_limbs([
+            bswap64_with_masks(l3, masks),
+            bswap64_with_masks(l2, masks),
+            bswap64_with_masks(l1, masks),
+            bswap64_with_masks(l0, masks),
+        ])
     }
 }
 
@@ -147,12 +165,13 @@ pub(crate) fn write_u256_be(data: &mut [u8], offset: usize, value: &U256) {
     let p = unsafe { data.as_mut_ptr().add(offset) };
     let s = p as usize & 7;
     let limbs = value.as_limbs();
+    let masks = transfer_swap_masks();
     // `v0` holds the most significant 8 big-endian bytes as the LE u64 to be
     // stored at the lowest address.
-    let v0 = bswap64(limbs[3]);
-    let v1 = bswap64(limbs[2]);
-    let v2 = bswap64(limbs[1]);
-    let v3 = bswap64(limbs[0]);
+    let v0 = bswap64_with_masks(limbs[3], masks);
+    let v1 = bswap64_with_masks(limbs[2], masks);
+    let v2 = bswap64_with_masks(limbs[1], masks);
+    let v3 = bswap64_with_masks(limbs[0], masks);
     if s == 0 {
         // SAFETY: `p` is 8-aligned and bytes [offset, offset + 32) are in bounds.
         unsafe {
@@ -194,10 +213,15 @@ fn write_u256_be_bytes(bytes: &mut [u8], value: &U256) {
 /// riscv64 to ~25 mask/shift/or instructions per call (and re-derives that
 /// lowering from any hand-written swap it recognises); this pins the
 /// 13-instruction butterfly — rotate by 32, swap the 16-bit halves, swap the
-/// bytes — with the two lane masks materialised by the compiler once per
-/// function.
+/// bytes, with the original constant masks. Memory word transfers instead
+/// load one immutable mask pair and reuse it across their four limbs.
 #[inline(always)]
 pub(crate) fn bswap64(x: u64) -> u64 {
+    bswap64_with_masks(x, [0x0000_ffff_0000_ffff, 0x00ff_00ff_00ff_00ff])
+}
+
+#[inline(always)]
+fn bswap64_with_masks(x: u64, masks: [u64; 2]) -> u64 {
     #[cfg(target_arch = "riscv64")]
     {
         let mut out = x;
@@ -221,8 +245,8 @@ pub(crate) fn bswap64(x: u64) -> u64 {
                 "slli {o}, {o}, 8",
                 "or   {o}, {o}, {t}",
                 "2:",
-                m16 = in(reg) 0x0000_ffff_0000_ffffu64,
-                m8 = in(reg) 0x00ff_00ff_00ff_00ffu64,
+                m16 = in(reg) masks[0],
+                m8 = in(reg) masks[1],
                 o = inout(reg) out,
                 t = out(reg) _,
                 options(pure, nomem, nostack),
@@ -231,7 +255,11 @@ pub(crate) fn bswap64(x: u64) -> u64 {
         out
     }
     #[cfg(not(target_arch = "riscv64"))]
-    x.swap_bytes()
+    {
+        let x = x.rotate_left(32);
+        let x = ((x >> 16) & masks[0]) | ((x & masks[0]) << 16);
+        ((x >> 8) & masks[1]) | ((x & masks[1]) << 8)
+    }
 }
 
 /// Swap exactly the four live bytes of a partial PUSH chunk.
@@ -338,6 +366,23 @@ pub(crate) unsafe fn read_be_immediate<const N: usize>(p: *const u8) -> U256 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn loaded_swap_masks_match_byte_reference() {
+        let masks = super::transfer_swap_masks();
+        for bit in 0..64 {
+            for value in [0, u64::MAX, 1u64 << bit, !(1u64 << bit)] {
+                assert_eq!(super::bswap64_with_masks(value, masks), value.swap_bytes());
+            }
+        }
+        let mut value = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..4096 {
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            assert_eq!(super::bswap64_with_masks(value, masks), value.swap_bytes());
+        }
+    }
     use super::*;
 
     /// Every alignment of the 32-byte word inside a buffer with slack on both

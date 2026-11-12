@@ -26,6 +26,77 @@ pub(crate) fn analyze_legacy(bytecode: Bytes) -> (JumpTable, Bytes) {
     let end = range.end;
     let mut last_byte: u8 = 0;
 
+    // Large batches retain the same maximum 33-byte opcode advance.
+    if bytecode.len() > 64 * 33 {
+        let batch_end = unsafe { end.sub(64 * 33) };
+        while iterator < batch_end {
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+        }
+    }
+
     // Sixteen instructions advance at most 528 bytes. Leave at least one
     // instruction for the scalar tail, which records the final opcode.
     if bytecode.len() > 16 * 33 {
@@ -63,21 +134,9 @@ pub(crate) fn analyze_legacy(bytecode: Bytes) -> (JumpTable, Bytes) {
 
     while iterator < end {
         last_byte = unsafe { *iterator };
-        if last_byte == opcode::JUMPDEST {
-            // SAFETY: Jumps are max length of the code
-            unsafe { set_jump(jump_bytes, wide_limit, iterator.offset_from_unsigned(start)) }
-            iterator = unsafe { iterator.add(1) };
-        } else {
-            let push_offset = (last_byte as usize).wrapping_sub(opcode::PUSH1 as usize);
-            if push_offset < 32 {
-                // A final PUSH may extend past the allocation. The loop guard
-                // prevents dereferencing that pointer.
-                iterator = iterator.wrapping_add(push_offset + 2);
-            } else {
-                // SAFETY: Iterator access range is checked in the while loop
-                iterator = unsafe { iterator.add(1) };
-            }
-        }
+        // Retain the final opcode for padding, while sharing the same
+        // boundary classifier as the bounded bulk scans.
+        iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
     }
 
     // Calculate padding needed:
@@ -248,6 +307,41 @@ mod tests {
         for bit in 0..128 {
             let actual = storage[skip + bit / 8] & (1 << (bit % 8)) != 0;
             assert_eq!(actual, [0, 7, 8, 63, 64, 127].contains(&bit));
+        }
+    }
+
+    #[test]
+    fn wide_batches_match_reference() {
+        let mut state = 0xd4c39b27u32;
+        for len in [2111, 2112, 2113, 2144, 2145, 4223, 4224, 4225] {
+            for mode in 0..20 {
+                let raw: Vec<_> = (0..len)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match mode {
+                            0 => opcode::PUSH32,
+                            1 => opcode::JUMPDEST,
+                            2 => opcode::STOP,
+                            _ => (state >> 24) as u8,
+                        }
+                    })
+                    .collect();
+                let (expected, padding) = reference(&raw);
+                let (actual, padded) = analyze_legacy(raw.into());
+                assert_eq!(
+                    padded.as_ref(),
+                    padding.as_slice(),
+                    "len {len}, mode {mode}"
+                );
+                for (offset, valid) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        actual.is_valid(offset),
+                        valid,
+                        "len {len}, mode {mode}, offset {offset}"
+                    );
+                }
+                assert!(!actual.is_valid(len));
+            }
         }
     }
 
