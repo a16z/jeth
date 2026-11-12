@@ -524,8 +524,14 @@ mod tests {
             assert_eq!(is_plain_branch(payload), expected_mask.is_some());
             let actual = validate_entry(&encoded);
             assert_eq!(actual.is_ok(), zeth_mpt::Trie::from_rlp([&encoded]).is_ok());
-            let Some(mask) = expected_mask else { continue; };
-            let kind = if mask == u16::MAX { NodeKind::DenseBranch } else { NodeKind::PlainBranch(mask) };
+            let Some(mask) = expected_mask else {
+                continue;
+            };
+            let kind = if mask == u16::MAX {
+                NodeKind::DenseBranch
+            } else {
+                NodeKind::PlainBranch(mask)
+            };
             assert_eq!(actual, Ok(kind));
             for initial_depth in [0, 1, 62, 63, 64] {
                 for nibble in 0..16u8 {
@@ -533,11 +539,12 @@ mod tests {
                     let mut fast_depth = initial_depth;
                     let mut scan_depth = initial_depth;
                     let fast = walk_entry(&encoded, kind, &key, &mut fast_depth).unwrap();
-                    let scan = walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
+                    let scan =
+                        walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
                     assert_eq!(fast_depth, scan_depth);
                     match (fast, scan) {
                         (Step::Digest(a), Step::Digest(b)) => assert_eq!(a, b),
-                        (Step::Absent, Step::Absent) => {},
+                        (Step::Absent, Step::Absent) => {}
                         _ => panic!("bitmap and scanning branch disagree"),
                     }
                 }
@@ -629,7 +636,9 @@ mod tests {
         // memo kind, including noncanonical length encodings and list flags.
         for pos in 0..3 {
             for byte in 0..=255u8 {
-                if byte == encoded[pos] { continue; }
+                if byte == encoded[pos] {
+                    continue;
+                }
                 let mut mutated = encoded.clone();
                 mutated[pos] = byte;
                 assert_ne!(validate_entry(&mutated).ok(), Some(NodeKind::DenseBranch));
