@@ -12,7 +12,7 @@
 //! `alloy_rlp::Header`, 17/2 item shapes, empty branch value, ≥2 children,
 //! recursive inline-child validation, HP flag ≤ 3 with the even-path pad
 //! nibble deliberately UNchecked — upstream is lax there, exact-length
-//! consumption). The verdict + node kind is memoized (2 bits/entry). One
+//! consumption). The verdict + node kind is memoized (4 bits/entry). One
 //! documented narrowing: a bare-string witness entry (`0x80` / digest-for-
 //! digest) returns an RLP error where the eager build resolved-to-Null or kept
 //! a stub — refusal-only divergence, unreachable from digest-anchored mainnet
@@ -35,7 +35,7 @@ use zeth_mpt::{decode_header, is_plain_branch, le_words_32};
 const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
 const DIGEST_ITEM_LENGTH: usize = 33;
 
-/// Node kind memo values (2 bits per witness entry in `WitnessResolver`).
+/// Node kind memo values (4 bits per witness entry in `WitnessResolver`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum NodeKind {
@@ -43,15 +43,18 @@ pub(crate) enum NodeKind {
     Branch = 1,
     Extension = 2,
     Leaf = 3,
+    /// A validated branch with sixteen 33-byte digest items and an empty value.
+    DenseBranch = 4,
 }
 
 impl NodeKind {
     #[inline(always)]
     pub(crate) fn from_bits(bits: u64) -> Self {
-        match bits & 3 {
+        match bits & 15 {
             1 => NodeKind::Branch,
             2 => NodeKind::Extension,
             3 => NodeKind::Leaf,
+            4 => NodeKind::DenseBranch,
             _ => NodeKind::Unvalidated,
         }
     }
@@ -142,7 +145,11 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
     let (mut p, rest) = r.split_at(h.payload_length);
     *r = rest;
     if is_plain_branch(p) {
-        return Ok(NodeKind::Branch);
+        return Ok(if p.len() == 529 {
+            NodeKind::DenseBranch
+        } else {
+            NodeKind::Branch
+        });
     }
 
     let mut first: [(&[u8], bool, usize); 2] = [(&[], false, 0); 2];
@@ -200,7 +207,7 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
                 // extension child: digest or inline node that must be a branch.
                 if value_list {
                     let mut child = value;
-                    if validate_at(&mut child)? != NodeKind::Branch {
+                    if !matches!(validate_at(&mut child)?, NodeKind::Branch | NodeKind::DenseBranch) {
                         return Err(alloy_rlp::Error::Custom(
                             "extension node with invalid child",
                         ));
@@ -309,6 +316,16 @@ pub(crate) fn walk_entry(
         let h = decode_header(&mut p)?;
         p = &p[..h.payload_length];
         match kind {
+            NodeKind::DenseBranch => {
+                if *depth == 64 {
+                    return Ok(Step::Absent);
+                }
+                let nib = key_nibble(key, *depth) as usize;
+                *depth += 1;
+                // validate_at checked every item prefix and the exact payload
+                // length before caching this kind. Witness bytes are immutable.
+                return Ok(Step::Digest(le_words_32(&p[nib * 33 + 1..])));
+            }
             NodeKind::Branch => {
                 if *depth == 64 {
                     return Ok(Step::Absent); // exhausted key at a branch (node.rs:92-98 parity)
@@ -426,6 +443,63 @@ mod tests {
         }
         items[16] = value;
         list(&items)
+    }
+
+    #[test]
+    fn dense_branch_walk_matches_scanning_every_nibble_and_depth() {
+        for seed in [0u8, 1, 17, 127, 255] {
+            let children: Vec<_> = (0..16).map(|i| (i, digest_item(seed.wrapping_add(i as u8)))).collect();
+            let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+            assert_eq!(validate_entry(&encoded), Ok(NodeKind::DenseBranch));
+            for initial_depth in 0..=64 {
+                for nibble in 0..16u8 {
+                    let key = B256::repeat_byte(nibble * 17);
+                    let mut fast_depth = initial_depth;
+                    let mut scan_depth = initial_depth;
+                    let fast = walk_entry(&encoded, NodeKind::DenseBranch, &key, &mut fast_depth).unwrap();
+                    let scan = walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
+                    assert_eq!(fast_depth, scan_depth);
+                    match (fast, scan) {
+                        (Step::Digest(a), Step::Digest(b)) => {
+                            assert_eq!(a, b);
+                            assert_eq!(a, le_words_32(&children[nibble as usize].1[1..]));
+                        }
+                        (Step::Absent, Step::Absent) => assert_eq!(initial_depth, 64),
+                        _ => panic!("dense and scanning branch disagree"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_branch_kind_requires_every_prefix_and_exact_length() {
+        let children: Vec<_> = (0..16).map(|i| (i, digest_item(i as u8))).collect();
+        let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+        let header_len = encoded.len() - 529;
+        for child in 0..16 {
+            for bad in [0x00, 0x80, 0x9f, 0xa1, 0xc0] {
+                let mut mutated = encoded.clone();
+                mutated[header_len + 33 * child] = bad;
+                let actual = validate_entry(&mutated);
+                assert_eq!(actual.is_ok(), zeth_mpt::Trie::from_rlp([&mutated]).is_ok());
+                assert_ne!(actual.ok(), Some(NodeKind::DenseBranch));
+            }
+        }
+        for len in 0..encoded.len() {
+            assert!(validate_entry(&encoded[..len]).is_err());
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(EMPTY_STRING_CODE);
+        assert!(validate_entry(&trailing).is_err());
+        let mut bad_value = encoded.clone();
+        *bad_value.last_mut().unwrap() = 1;
+        assert!(validate_entry(&bad_value).is_err());
+        // A dense branch remains a branch when validating an inline extension
+        // child. Its metadata specialization must not narrow that grammar.
+        let extension = list(&[vec![0x00], encoded]);
+        assert_eq!(validate_entry(&extension), Ok(NodeKind::Extension));
+        assert!(zeth_mpt::Trie::from_rlp([&extension]).is_ok());
     }
 
     /// The walk validator accepts exactly the list encodings `Node::decode`

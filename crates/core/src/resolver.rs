@@ -76,7 +76,7 @@ pub struct WitnessResolver {
     witness: Vec<Bytes>,
     verified: Vec<[u64; 4]>,
     verified_set: Vec<u64>,
-    /// Node-kind memo: 2-bit [`NodeKind`] per entry (0 = not yet validated).
+    /// Node-kind memo: 4-bit [`NodeKind`] per entry (0 = not yet validated).
     /// Walked entries get a full `Node::decode`-parity scan exactly once.
     kinds: Vec<u64>,
     /// Pass-1 / native digest→slot index. `BTreeMap` by the seed-chain rule:
@@ -120,7 +120,7 @@ impl WitnessResolver {
             witness: witness_state.to_vec(),
             verified,
             verified_set,
-            kinds: alloc::vec![0u64; n.div_ceil(32)],
+            kinds: alloc::vec![0u64; n.div_ceil(16)],
             #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
             index: witness_state
                 .iter()
@@ -169,12 +169,12 @@ impl WitnessResolver {
 impl WitnessResolver {
     #[inline(always)]
     fn kind(&self, i: usize) -> NodeKind {
-        NodeKind::from_bits(self.kinds[i >> 5] >> ((i & 31) * 2))
+        NodeKind::from_bits(self.kinds[i >> 4] >> ((i & 15) * 4))
     }
 
     #[inline(always)]
     fn set_kind(&mut self, i: usize, kind: NodeKind) {
-        self.kinds[i >> 5] |= (kind as u64) << ((i & 31) * 2);
+        self.kinds[i >> 4] |= (kind as u64) << ((i & 15) * 4);
     }
 
     /// Authenticate the witness entry advised for `digest` and ensure it has
@@ -257,6 +257,25 @@ impl WitnessResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_kind_memo_keeps_neighboring_entries_independent() {
+        let kinds = [NodeKind::DenseBranch, NodeKind::Branch, NodeKind::Extension, NodeKind::Leaf];
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 64, 65] {
+            let witness = alloc::vec![Bytes::new(); len];
+            let mut resolver = WitnessResolver::new(&witness, None);
+            for i in 0..len {
+                assert_eq!(resolver.kind(i), NodeKind::Unvalidated);
+            }
+            for i in 0..len {
+                resolver.set_kind(i, kinds[i % kinds.len()]);
+                for j in 0..len {
+                    assert_eq!(resolver.kind(j), if j <= i { kinds[j % kinds.len()] } else { NodeKind::Unvalidated });
+                }
+            }
+            assert_eq!(resolver.kinds.len(), len.div_ceil(16));
+        }
+    }
 
     #[test]
     fn malformed_storage_witness_returns_an_error() {
