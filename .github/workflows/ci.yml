@@ -82,6 +82,10 @@ jobs:
           cargo nextest run --locked --no-fail-fast -p jeth-core --lib
           --features bn254-pairing-residue
       - run: cargo nextest run -p jeth-core --features native-advice,secp-inline,code-library,bigint-inline --locked --no-fail-fast
+      - name: bigint arithmetic hooks
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p jeth-core --lib
+          --features bigint-inline,jolt-inlines-bigint/host bigint::tests
       - if: always()
         run: echo "test wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 

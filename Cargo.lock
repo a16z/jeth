@@ -2663,6 +2663,7 @@ dependencies = [
  "reth-trie-common",
  "revm-bytecode",
  "revm-database-interface",
+ "revm-interpreter",
  "revm-state",
  "serde",
  "sha2 0.11.1",
@@ -4342,8 +4343,6 @@ dependencies = [
 [[package]]
 name = "revm-interpreter"
 version = "35.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ece9f41b69658c15d748288a4dbdfc06a63f3ce93d983af440de3f1631dce6a"
 dependencies = [
  "revm-bytecode",
  "revm-context-interface",
