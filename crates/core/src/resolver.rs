@@ -260,7 +260,12 @@ mod tests {
 
     #[test]
     fn dense_kind_memo_keeps_neighboring_entries_independent() {
-        let kinds = [NodeKind::DenseBranch, NodeKind::Branch, NodeKind::Extension, NodeKind::Leaf];
+        let kinds = [
+            NodeKind::DenseBranch,
+            NodeKind::Branch,
+            NodeKind::Extension,
+            NodeKind::Leaf,
+        ];
         for len in [0, 1, 15, 16, 17, 31, 32, 33, 64, 65] {
             let witness = alloc::vec![Bytes::new(); len];
             let mut resolver = WitnessResolver::new(&witness, None);
@@ -270,7 +275,14 @@ mod tests {
             for i in 0..len {
                 resolver.set_kind(i, kinds[i % kinds.len()]);
                 for j in 0..len {
-                    assert_eq!(resolver.kind(j), if j <= i { kinds[j % kinds.len()] } else { NodeKind::Unvalidated });
+                    assert_eq!(
+                        resolver.kind(j),
+                        if j <= i {
+                            kinds[j % kinds.len()]
+                        } else {
+                            NodeKind::Unvalidated
+                        }
+                    );
                 }
             }
             assert_eq!(resolver.kinds.len(), len.div_ceil(16));

@@ -207,7 +207,10 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
                 // extension child: digest or inline node that must be a branch.
                 if value_list {
                     let mut child = value;
-                    if !matches!(validate_at(&mut child)?, NodeKind::Branch | NodeKind::DenseBranch) {
+                    if !matches!(
+                        validate_at(&mut child)?,
+                        NodeKind::Branch | NodeKind::DenseBranch
+                    ) {
                         return Err(alloy_rlp::Error::Custom(
                             "extension node with invalid child",
                         ));
@@ -448,7 +451,9 @@ mod tests {
     #[test]
     fn dense_branch_walk_matches_scanning_every_nibble_and_depth() {
         for seed in [0u8, 1, 17, 127, 255] {
-            let children: Vec<_> = (0..16).map(|i| (i, digest_item(seed.wrapping_add(i as u8)))).collect();
+            let children: Vec<_> = (0..16)
+                .map(|i| (i, digest_item(seed.wrapping_add(i as u8))))
+                .collect();
             let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
             assert_eq!(validate_entry(&encoded), Ok(NodeKind::DenseBranch));
             for initial_depth in 0..=64 {
@@ -456,8 +461,10 @@ mod tests {
                     let key = B256::repeat_byte(nibble * 17);
                     let mut fast_depth = initial_depth;
                     let mut scan_depth = initial_depth;
-                    let fast = walk_entry(&encoded, NodeKind::DenseBranch, &key, &mut fast_depth).unwrap();
-                    let scan = walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
+                    let fast =
+                        walk_entry(&encoded, NodeKind::DenseBranch, &key, &mut fast_depth).unwrap();
+                    let scan =
+                        walk_entry(&encoded, NodeKind::Branch, &key, &mut scan_depth).unwrap();
                     assert_eq!(fast_depth, scan_depth);
                     match (fast, scan) {
                         (Step::Digest(a), Step::Digest(b)) => {
