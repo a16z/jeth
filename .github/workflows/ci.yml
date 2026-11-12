@@ -53,6 +53,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all --all-targets -q --message-format=short -- -D warnings
+      - run: cargo clippy -p jeth-core --all-targets --features native-advice,code-library -q --message-format=short -- -D warnings
       - if: always()
         run: echo "clippy wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
@@ -80,6 +81,7 @@ jobs:
         run: >-
           cargo nextest run --locked --no-fail-fast -p jeth-core --lib
           --features bn254-pairing-residue
+      - run: cargo nextest run -p jeth-core --features native-advice,secp-inline,code-library,bigint-inline --locked --no-fail-fast
       - if: always()
         run: echo "test wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
