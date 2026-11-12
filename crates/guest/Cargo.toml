@@ -30,10 +30,8 @@ jolt = { package = "jolt-sdk", path = "../../../jolt/jolt-sdk" }
 jolt-inlines-keccak256 = { path = "../../../jolt/jolt-inlines/keccak256", default-features = false }
 
 jeth-core = { path = "../core", features = ["secp-inline", "sha2-inline", "blake2-inline", "blake2f-inline", "p256-inline", "bigint-inline", "bn254-inline", "bls12-381-inline", "guest-instrument"] }
-# Direct dependency only to reach the vendored crate's `bigint-inline` feature:
-# EVM MULMOD through the `jeth_mul_mod` hook in lib.rs (always on, like the
-# jeth-core inline features above).
-revm-interpreter = { version = "35.0.1", default-features = false, features = ["bigint-inline"] }
+# Enable the Jolt MULMOD hook and existing byte-reversal instruction in this guest.
+revm-interpreter = { version = "35.0.1", default-features = false, features = ["bigint-inline", "jolt-byte-swap"] }
 
 # `native-keccak` routes every alloy keccak256 call (trie hashing, tx hashing, EVM
 # KECCAK256 opcode, address derivation) to our `native_keccak256` shim → Jolt inline.

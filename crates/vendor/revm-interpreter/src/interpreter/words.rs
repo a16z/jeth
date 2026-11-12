@@ -27,6 +27,9 @@ static TRANSFER_SWAP_MASKS: [u64; 2] = [0x0000_ffff_0000_ffff, 0x00ff_00ff_00ff_
 
 #[inline(always)]
 fn transfer_swap_masks() -> [u64; 2] {
+    #[cfg(all(target_arch = "riscv64", target_os = "none", feature = "jolt-byte-swap"))]
+    return [0; 2];
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none", feature = "jolt-byte-swap")))]
     // SAFETY: this immutable, initialized static has u64 alignment. A single
     // volatile read keeps the pair as loads instead of repeated RV64 constant
     // construction; callers reuse the values for all four limbs.
@@ -222,7 +225,30 @@ pub(crate) fn bswap64(x: u64) -> u64 {
 
 #[inline(always)]
 fn bswap64_with_masks(x: u64, masks: [u64; 2]) -> u64 {
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(
+        target_arch = "riscv64",
+        target_os = "none",
+        feature = "jolt-byte-swap"
+    ))]
+    {
+        let out: u64;
+        // SAFETY: register-only operations. The custom encoding is the same
+        // VirtualRev8W (0x5b, funct3=0, funct7=5) used by Jolt's SHA-2 SDK.
+        unsafe {
+            core::arch::asm!(
+                ".insn r 0x5b, 0, 5, {o}, {x}, x0",
+                "srli {t}, {o}, 32",
+                "slli {o}, {o}, 32",
+                "or   {o}, {o}, {t}",
+                x = in(reg) x,
+                o = out(reg) out,
+                t = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+    #[cfg(all(target_arch = "riscv64", not(all(target_os = "none", feature = "jolt-byte-swap"))))]
     {
         let mut out = x;
         // SAFETY: register-only arithmetic on the named operands; no memory
