@@ -153,7 +153,9 @@ macro_rules! unary {
     };
 }
 
-unary!(iszero, ISZERO, |a: U256| U256::from(a.is_zero()));
+unary!(iszero, ISZERO, |a: U256| U256::from(
+    super::bitwise::zero_word(&a)
+));
 unary!(not, NOT, |a: U256| !a);
 
 #[inline(always)]
@@ -318,7 +320,7 @@ pub(crate) fn jumpi<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
             InstructionResult::StackUnderflow,
         );
     };
-    if condition.is_zero() {
+    if super::bitwise::zero_word(&condition) {
         Flow::Continue(ip)
     } else {
         jump_to::<LOCAL, _>(context.interpreter, *remaining, target)

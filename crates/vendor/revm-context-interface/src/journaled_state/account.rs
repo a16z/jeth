@@ -13,7 +13,7 @@ use super::entry::JournalEntryTr;
 use auto_impl::auto_impl;
 use database_interface::Database;
 use primitives::{
-    hash_map::Entry, Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY,
+    hash_map::EntryRef, Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY,
     U256,
 };
 use state::{Account, Bytecode, EvmStorageSlot};
@@ -170,8 +170,8 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
         let is_newly_created = self.account.is_created();
-        let (slot, is_cold) = match self.account.storage.entry(key) {
-            Entry::Occupied(occ) => {
+        let (slot, is_cold) = match self.account.storage.entry_ref(&key) {
+            EntryRef::Occupied(occ) => {
                 let slot = occ.into_mut();
                 // skip load if account is cold.
                 let mut is_cold = false;
@@ -192,7 +192,7 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
                 }
                 (slot, is_cold)
             }
-            Entry::Vacant(vac) => {
+            EntryRef::Vacant(vac) => {
                 // is storage cold
                 let is_cold = self
                     .access_list
@@ -495,6 +495,66 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccountTr
 mod tests {
     use super::*;
     use database_interface::EmptyDB;
+
+    #[test]
+    fn borrowed_slot_entry_preserves_miss_skip_and_original_values() {
+        let mut seed = 0xcafe_babe_dead_beefu64;
+        for i in 0..64 {
+            let key = match i {
+                0 => U256::ZERO,
+                1 => U256::MAX,
+                2 => U256::from(1) << 128,
+                _ => U256::from_limbs(core::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                })),
+            };
+            let mut account = Account::default();
+            let mut entries: Vec<JournalEntry> = Vec::new();
+            let access_list = AddressMap::default();
+            let mut db = EmptyDB::default();
+            let mut journal = JournaledAccount::new(
+                Address::ZERO,
+                &mut account,
+                &mut entries,
+                &mut db,
+                &access_list,
+                1,
+            );
+            assert!(matches!(
+                journal.sload_concrete_error(key, true),
+                Err(JournalLoadError::ColdLoadSkipped)
+            ));
+            assert!(journal.account.storage.is_empty());
+            assert!(journal.journal_entries.is_empty());
+            {
+                let value = journal.sload_concrete_error(key, false).unwrap();
+                assert!(value.is_cold);
+                assert_eq!(value.original_value(), U256::ZERO);
+                assert_eq!(value.present_value(), U256::ZERO);
+            }
+            assert_eq!(journal.journal_entries.len(), 1);
+            let first = journal
+                .sstore_concrete_error(key, U256::from(7), false)
+                .unwrap();
+            assert!(!first.is_cold);
+            assert_eq!(first.original_value, U256::ZERO);
+            assert_eq!(first.present_value, U256::ZERO);
+            assert_eq!(first.new_value, U256::from(7));
+            let second = journal
+                .sstore_concrete_error(key, U256::ZERO, false)
+                .unwrap();
+            assert!(!second.is_cold);
+            assert_eq!(second.original_value, U256::ZERO);
+            assert_eq!(second.present_value, U256::from(7));
+            assert_eq!(second.new_value, U256::ZERO);
+            assert_eq!(journal.account.storage.len(), 1);
+            assert_eq!(journal.account.storage[&key].original_value(), U256::ZERO);
+            assert_eq!(journal.account.storage[&key].present_value(), U256::ZERO);
+        }
+    }
 
     #[test]
     fn warm_slot_skips_writes_but_cold_slots_still_rebase() {

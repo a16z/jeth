@@ -25,6 +25,51 @@ pub fn gt<WIRE: InterpreterTypes, H: ?Sized>(
     super::cached::gt::<false, _, _>(ip, context, &mut 0, None).into_ip()
 }
 
+// A nonzero low limb is enough to reject zero, before loading upper limbs.
+#[inline(always)]
+pub(crate) fn zero_word(value: &U256) -> bool {
+    let a = value.as_limbs();
+    if a[0] != 0 {
+        return false;
+    }
+    (a[1] | a[2] | a[3]) == 0
+}
+
+#[cfg(test)]
+#[test]
+fn low_limb_zero_test_matches_original_random_and_boundary_words() {
+    assert!(zero_word(&U256::ZERO));
+    assert!(!zero_word(&U256::MAX));
+    for bit in 0..256 {
+        let word: U256 = U256::from(1) << bit;
+        for value in [
+            word,
+            !word,
+            word.wrapping_sub(U256::from(1)),
+            word.wrapping_add(U256::from(1)),
+        ] {
+            assert_eq!(zero_word(&value), value.is_zero());
+        }
+    }
+    let mut seed = 0x1234_5678_90ab_cdefu64;
+    for i in 0..10000 {
+        let mut limbs = core::array::from_fn(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        });
+        if i % 2 == 0 {
+            limbs[0] = 0;
+        }
+        if i % 7 == 0 {
+            limbs = [0; 4];
+        }
+        let value = U256::from_limbs(limbs);
+        assert_eq!(zero_word(&value), value.is_zero());
+    }
+}
+
 // Equality may reject a differing low limb before reading/reducing the rest.
 #[inline(always)]
 pub(crate) fn equal_word(left: &U256, right: &U256) -> bool {

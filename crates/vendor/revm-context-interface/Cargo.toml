@@ -88,6 +88,7 @@ version = "1.15.0"
 default-features = false
 
 [dependencies.primitives]
+features = ["hashbrown"]
 version = "23.0.0"
 default-features = false
 package = "revm-primitives"
