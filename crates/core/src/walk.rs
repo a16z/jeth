@@ -12,7 +12,7 @@
 //! `alloy_rlp::Header`, 17/2 item shapes, empty branch value, ≥2 children,
 //! recursive inline-child validation, HP flag ≤ 3 with the even-path pad
 //! nibble deliberately UNchecked — upstream is lax there, exact-length
-//! consumption). The verdict + node kind is memoized (32 bits/entry). One
+//! consumption). The verdict + node kind is memoized (one 64-bit word/entry). One
 //! documented narrowing: a bare-string witness entry (`0x80` / digest-for-
 //! digest) returns an RLP error where the eager build resolved-to-Null or kept
 //! a stub — refusal-only divergence, unreachable from digest-anchored mainnet
@@ -35,7 +35,7 @@ use zeth_mpt::{decode_header, is_plain_branch, le_words_32};
 const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
 const DIGEST_ITEM_LENGTH: usize = 33;
 
-/// Node kind memo values (32 bits per witness entry in `WitnessResolver`).
+/// Node kind memo values (one 64-bit word per witness entry in `WitnessResolver`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum NodeKind {
