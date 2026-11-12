@@ -51,7 +51,8 @@ fn mul_by_word(value: U256, word: u64) -> U256 {
 }
 
 // Division by zero is an EVM zero result. For two one-limb operands the
-// quotient is also one limb; retain the ordinary U256 algorithm otherwise.
+// quotient is also one limb. Wider operands use checked advice when enabled,
+// and the ordinary U256 algorithm otherwise.
 #[inline(always)]
 pub(super) fn div_word(a: U256, b: &mut U256) {
     if b.is_zero() {

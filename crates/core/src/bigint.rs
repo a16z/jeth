@@ -28,6 +28,7 @@ pub unsafe extern "C" fn jeth_div_rem(a: *const u64, b: *mut u64, remainder: u64
 
 /// Exact unsigned quotient and remainder. Zero divisors have EVM's zero result.
 #[expect(clippy::expect_used, reason = "Wrong advice must reject the execution")]
+#[inline(always)]
 pub fn div_rem(a: &U256, b: &U256) -> (U256, U256) {
     if b.is_zero() {
         return (U256::ZERO, U256::ZERO);
