@@ -91,14 +91,22 @@ fn checked_div_remainder(a: &U256, b: &U256, q: &U256) -> Option<U256> {
 #[inline(always)]
 fn quotient_product(q: &U256, b: &U256) -> [u64; 8] {
     let limbs = q.as_limbs();
-    if (limbs[1] | limbs[2] | limbs[3]) != 0 {
+    let divisor = b.as_limbs();
+    // Commutativity permits either operand to supply the single word.
+    // Both choices still compute the exact 512-bit integer product; the
+    // equality and range check remain necessary and force the same unique q.
+    let (large, word) = if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+        (divisor, limbs[0])
+    } else if (divisor[1] | divisor[2] | divisor[3]) == 0 {
+        (limbs, divisor[0])
+    } else {
         return full_product(q, b);
-    }
+    };
     let mut product = [0; 8];
     let mut carry = 0u128;
     for i in 0..4 {
-        // For q>0, carry<=q-1, so this sum fits in u128. For q=0 all are zero.
-        let value = u128::from(b.as_limbs()[i]) * u128::from(limbs[0]) + carry;
+        // For word>0, carry<=word-1, so the sum fits u128; word=0 gives zero.
+        let value = u128::from(large[i]) * u128::from(word) + carry;
         product[i] = value as u64;
         carry = value >> 64;
     }
@@ -283,6 +291,26 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloy_primitives::{hex, U512};
+
+    #[test]
+    fn quotient_product_either_word_matches_wide_reference() {
+        let mut state = 0x47d1_1112_2026_aa03;
+        for round in 0..4096 {
+            let a = U256::from_limbs(core::array::from_fn(|_| xorshift(&mut state)));
+            let b = match round % 4 {
+                0 => U256::ZERO,
+                1 => U256::from(1),
+                2 => U256::from(u64::MAX),
+                _ => U256::from(xorshift(&mut state)),
+            };
+            let expected: U512 = a.widening_mul(b);
+            assert_eq!(quotient_product(&a, &b), *expected.as_limbs());
+            assert_eq!(quotient_product(&b, &a), *expected.as_limbs());
+        }
+        for b in [U256::from(2), U256::from(3), U256::from(u64::MAX)] {
+            check_division(U256::MAX, b);
+        }
+    }
 
     fn check_division(a: U256, b: U256) {
         let expected = if b.is_zero() {
