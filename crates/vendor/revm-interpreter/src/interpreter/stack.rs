@@ -263,7 +263,9 @@ impl Stack {
     pub fn dup(&mut self, n: usize) -> bool {
         assume!(n > 0, "attempted to dup 0");
         let len = self.data.len();
-        if len < n || len + 1 > STACK_LIMIT {
+        // Valid lengths form the interval [n, STACK_LIMIT). Wrapping
+        // subtraction also rejects lengths below n with one range test.
+        if n >= STACK_LIMIT || len.wrapping_sub(n) >= STACK_LIMIT - n {
             false
         } else {
             // SAFETY: Check for out of bounds is done above and it makes this safe to do.
@@ -545,5 +547,28 @@ mod tests {
         // Test push to the full original or cloned stack should return StackOverflow
         assert!(!full_stack.push(U256::from(100)));
         assert!(!cloned_full.push(U256::from(100)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dup_interval_matches_original_for_every_length_and_index() {
+    for n in (1..=16).chain([STACK_LIMIT - 1, STACK_LIMIT, STACK_LIMIT + 1, usize::MAX]) {
+        let mut original = Stack::new();
+        for len in 0..=STACK_LIMIT {
+            let mut candidate = original.clone();
+            let expected = len >= n && len < STACK_LIMIT;
+            let result = candidate.dup(n);
+            assert_eq!(result, expected, "length {len}, index {n}");
+            if expected {
+                assert_eq!(&candidate.data[..len], &original.data[..]);
+                assert_eq!(candidate.data[len], original.data[len - n]);
+            } else {
+                assert_eq!(candidate, original);
+            }
+            if len < STACK_LIMIT {
+                assert!(original.push(U256::from_limbs([len as u64, !(len as u64), 17, 31])));
+            }
+        }
     }
 }
