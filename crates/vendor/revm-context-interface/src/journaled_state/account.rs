@@ -163,8 +163,79 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
     /// If storage is cold and skip_cold_load is true, it will return [`JournalLoadError::ColdLoadSkipped`] error.
     ///
     /// Does not erase the db error.
-    #[inline(never)]
+    #[inline]
     pub fn sload_concrete_error(
+        &mut self,
+        key: StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        self.sload_concrete_error_borrowed(&key, skip_cold_load)
+    }
+
+    /// Retain the caller's key storage across the out-of-line lookup. The key
+    /// is copied only when an owning database or journal operation needs it.
+    #[inline(never)]
+    fn sload_concrete_error_borrowed(
+        &mut self,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let (slot, is_cold) = match self.account.storage.entry_ref(key) {
+            EntryRef::Occupied(occ) => {
+                let slot = occ.into_mut();
+                // skip load if account is cold.
+                let mut is_cold = false;
+                if slot.is_cold_transaction_id(self.transaction_id) {
+                    // is storage cold
+                    is_cold = self
+                        .access_list
+                        .get(&self.address)
+                        .and_then(|v| v.get(key))
+                        .is_none();
+
+                    if is_cold && skip_cold_load {
+                        return Err(JournalLoadError::ColdLoadSkipped);
+                    }
+                    // A warm slot already has this transaction id and a clear
+                    // cold flag. Only cold slots need rebasing and marking.
+                    slot.mark_warm_with_transaction_id(self.transaction_id);
+                }
+                (slot, is_cold)
+            }
+            EntryRef::Vacant(vac) => {
+                // is storage cold
+                let is_cold = self
+                    .access_list
+                    .get(&self.address)
+                    .and_then(|v| v.get(key))
+                    .is_none();
+
+                if is_cold && skip_cold_load {
+                    return Err(JournalLoadError::ColdLoadSkipped);
+                }
+                // if storage was cleared, we don't need to ping db.
+                let value = if self.account.status.is_created() {
+                    StorageValue::ZERO
+                } else {
+                    self.db.storage(self.address, *key)?
+                };
+
+                let slot = vac.insert(EvmStorageSlot::new(value, self.transaction_id));
+                (slot, is_cold)
+            }
+        };
+
+        if is_cold {
+            // add it to journal as cold loaded.
+            self.journal_entries
+                .push(ENTRY::storage_warmed(self.address, *key));
+        }
+
+        Ok(StateLoad::new(slot, is_cold))
+    }
+
+    #[cfg(test)]
+    fn sload_control_reference(
         &mut self,
         key: StorageKey,
         skip_cold_load: bool,
@@ -502,6 +573,55 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccountTr
 mod tests {
     use super::*;
     use database_interface::EmptyDB;
+
+    #[test]
+    fn borrowed_key_matches_control_warmth_and_gas_inputs() {
+        let address = Address::from([0x47; 20]);
+        let key = U256::MAX;
+        for created in [false, true] {
+            for initial in 0..4 {
+                for prewarmed in [false, true] {
+                    for skip in [false, true] {
+                        for transaction_id in [1, 2] {
+                            let mut reference_account = Account::default();
+                            if created { reference_account.mark_created(); }
+                            if initial != 0 {
+                                let mut slot = EvmStorageSlot::new(U256::from(13), 1);
+                                slot.present_value = U256::from(19);
+                                if initial == 2 { slot.mark_cold(); }
+                                if initial == 3 { slot.transaction_id = 0; }
+                                reference_account.storage.insert(key, slot);
+                            }
+                            let mut actual_account = reference_account.clone();
+                            let mut access_list = AddressMap::default();
+                            if prewarmed { access_list.insert(address, HashSet::from_iter([key])); }
+                            let mut reference_entries: Vec<JournalEntry> = Vec::new();
+                            let mut actual_entries: Vec<JournalEntry> = Vec::new();
+                            let mut reference_db = EmptyDB::default();
+                            let mut actual_db = EmptyDB::default();
+                            // The second access checks both repeat warmth and the state
+                            // left behind by ColdLoadSkipped on the first access.
+                            for skip_cold_load in [skip, false, true] {
+                                let expected = JournaledAccount::new(address, &mut reference_account,
+                                    &mut reference_entries, &mut reference_db, &access_list, transaction_id)
+                                    .sload_control_reference(key, skip_cold_load)
+                                    .map(|value| (value.is_cold, value.data.clone()))
+                                    .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
+                                let actual = JournaledAccount::new(address, &mut actual_account,
+                                    &mut actual_entries, &mut actual_db, &access_list, transaction_id)
+                                    .sload_concrete_error(key, skip_cold_load)
+                                    .map(|value| (value.is_cold, value.data.clone()))
+                                    .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
+                                assert_eq!(actual, expected);
+                                assert_eq!(actual_account, reference_account);
+                                assert_eq!(actual_entries, reference_entries);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn borrowed_slot_entry_preserves_miss_skip_and_original_values() {
