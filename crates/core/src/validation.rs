@@ -661,9 +661,9 @@ mod tests {
                     log.encode(&mut expected);
                     assert_eq!(receipt_log_length(&log), expected.len());
                     for prefix in 0..8 {
-                        let mut actual = vec![0x5a; prefix];
+                        let mut actual = alloc::vec![0x5a; prefix];
                         encode_receipt_log(&log, &mut actual);
-                        assert_eq!(&actual[..prefix], &vec![0x5a; prefix]);
+                        assert_eq!(&actual[..prefix], &alloc::vec![0x5a; prefix]);
                         assert_eq!(&actual[prefix..], expected.as_slice(), "topics={topics} len={len} first={first}");
                     }
                 }
