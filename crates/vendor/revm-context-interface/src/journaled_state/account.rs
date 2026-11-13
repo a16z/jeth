@@ -584,17 +584,25 @@ mod tests {
                     for skip in [false, true] {
                         for transaction_id in [1, 2] {
                             let mut reference_account = Account::default();
-                            if created { reference_account.mark_created(); }
+                            if created {
+                                reference_account.mark_created();
+                            }
                             if initial != 0 {
                                 let mut slot = EvmStorageSlot::new(U256::from(13), 1);
                                 slot.present_value = U256::from(19);
-                                if initial == 2 { slot.mark_cold(); }
-                                if initial == 3 { slot.transaction_id = 0; }
+                                if initial == 2 {
+                                    slot.mark_cold();
+                                }
+                                if initial == 3 {
+                                    slot.transaction_id = 0;
+                                }
                                 reference_account.storage.insert(key, slot);
                             }
                             let mut actual_account = reference_account.clone();
                             let mut access_list = AddressMap::default();
-                            if prewarmed { access_list.insert(address, HashSet::from_iter([key])); }
+                            if prewarmed {
+                                access_list.insert(address, HashSet::from_iter([key]));
+                            }
                             let mut reference_entries: Vec<JournalEntry> = Vec::new();
                             let mut actual_entries: Vec<JournalEntry> = Vec::new();
                             let mut reference_db = EmptyDB::default();
@@ -602,16 +610,32 @@ mod tests {
                             // The second access checks both repeat warmth and the state
                             // left behind by ColdLoadSkipped on the first access.
                             for skip_cold_load in [skip, false, true] {
-                                let expected = JournaledAccount::new(address, &mut reference_account,
-                                    &mut reference_entries, &mut reference_db, &access_list, transaction_id)
-                                    .sload_control_reference(key, skip_cold_load)
-                                    .map(|value| (value.is_cold, value.data.clone()))
-                                    .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
-                                let actual = JournaledAccount::new(address, &mut actual_account,
-                                    &mut actual_entries, &mut actual_db, &access_list, transaction_id)
-                                    .sload_concrete_error(key, skip_cold_load)
-                                    .map(|value| (value.is_cold, value.data.clone()))
-                                    .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
+                                let expected = JournaledAccount::new(
+                                    address,
+                                    &mut reference_account,
+                                    &mut reference_entries,
+                                    &mut reference_db,
+                                    &access_list,
+                                    transaction_id,
+                                )
+                                .sload_control_reference(key, skip_cold_load)
+                                .map(|value| (value.is_cold, value.data.clone()))
+                                .map_err(|error| {
+                                    matches!(error, JournalLoadError::ColdLoadSkipped)
+                                });
+                                let actual = JournaledAccount::new(
+                                    address,
+                                    &mut actual_account,
+                                    &mut actual_entries,
+                                    &mut actual_db,
+                                    &access_list,
+                                    transaction_id,
+                                )
+                                .sload_concrete_error(key, skip_cold_load)
+                                .map(|value| (value.is_cold, value.data.clone()))
+                                .map_err(|error| {
+                                    matches!(error, JournalLoadError::ColdLoadSkipped)
+                                });
                                 assert_eq!(actual, expected);
                                 assert_eq!(actual_account, reference_account);
                                 assert_eq!(actual_entries, reference_entries);
