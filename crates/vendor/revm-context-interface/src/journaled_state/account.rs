@@ -214,7 +214,7 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
                     return Err(JournalLoadError::ColdLoadSkipped);
                 }
                 // if storage was cleared, we don't need to ping db.
-                let value = if self.account.status.is_created() {
+                let value = if self.account.status.contains(state::AccountStatus::Created) {
                     StorageValue::ZERO
                 } else {
                     self.db.storage(self.address, *key)?
