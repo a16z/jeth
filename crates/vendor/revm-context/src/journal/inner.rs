@@ -1237,26 +1237,42 @@ mod tests {
                         reference.transaction_id = transaction_id;
                         if occupied {
                             let mut account = Account::from(AccountInfo {
-                                balance: U256::from(77), nonce: 3, ..Default::default()
+                                balance: U256::from(77),
+                                nonce: 3,
+                                ..Default::default()
                             });
-                            if flags & 1 != 0 { account.mark_created(); }
-                            if flags & 2 != 0 { account.mark_selfdestructed_locally(); }
+                            if flags & 1 != 0 {
+                                account.mark_created();
+                            }
+                            if flags & 2 != 0 {
+                                account.mark_selfdestructed_locally();
+                            }
                             reference.state.insert(address, account);
                         }
                         if prewarmed {
-                            reference.warm_addresses.set_access_list(
-                                HashMap::from_iter([(address, HashSet::default())]));
+                            reference
+                                .warm_addresses
+                                .set_access_list(HashMap::from_iter([(
+                                    address,
+                                    HashSet::default(),
+                                )]));
                         }
                         let mut actual = reference.clone();
                         let mut reference_db = EmptyDB::default();
                         let mut actual_db = EmptyDB::default();
                         for skip in [true, false, true, false] {
-                            let expected = reference.load_account_control_reference(&mut reference_db, address, skip)
+                            let expected = reference
+                                .load_account_control_reference(&mut reference_db, address, skip)
                                 .map(|value| (value.is_cold, value.data.account().clone()))
-                                .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
-                            let got = actual.load_account_mut_optional(&mut actual_db, address, skip)
+                                .map_err(|error| {
+                                    matches!(error, JournalLoadError::ColdLoadSkipped)
+                                });
+                            let got = actual
+                                .load_account_mut_optional(&mut actual_db, address, skip)
                                 .map(|value| (value.is_cold, value.data.account().clone()))
-                                .map_err(|error| matches!(error, JournalLoadError::ColdLoadSkipped));
+                                .map_err(|error| {
+                                    matches!(error, JournalLoadError::ColdLoadSkipped)
+                                });
                             assert_eq!(got, expected);
                             assert_eq!(actual, reference);
                         }
