@@ -138,6 +138,30 @@ macro_rules! inline_dispatch {
                 // SAFETY: analysed bytecode is padded with STOP, as in `step`.
                 let (opcode, next) = unsafe { (*ip, ip.add(1)) };
                 let flow = match opcode {
+                    JUMP if INLINE => {
+                        match cached_dispatch!(control::jump, next, self, host, &mut remaining, &mut stack, instruction_table) {
+                            crate::instructions::cached::Flow::Continue(target) => {
+                                // Validated unconditional jumps execute the original
+                                // destination kernel, preserving its separate gas check.
+                                // SAFETY: successful JUMP checked a real JUMPDEST;
+                                // analysed bytecode has a readable successor.
+                                cached_dispatch!(control::jumpdest, unsafe { target.add(1) }, self, host, &mut remaining, &mut stack, instruction_table)
+                            }
+                            halt => halt,
+                        }
+                    }
+                    JUMPI if INLINE => {
+                        match cached_dispatch!(control::jumpi, next, self, host, &mut remaining, &mut stack, instruction_table) {
+                            crate::instructions::cached::Flow::Continue(target) if target != next => {
+                                // Validated conditional jumps execute the original
+                                // destination kernel, preserving its separate gas check.
+                                // SAFETY: a non-fallthrough JUMPI checked a real JUMPDEST;
+                                // analysed bytecode has a readable successor.
+                                cached_dispatch!(control::jumpdest, unsafe { target.add(1) }, self, host, &mut remaining, &mut stack, instruction_table)
+                            }
+                            halt => halt,
+                        }
+                    }
                     $( $opcode if INLINE => cached_dispatch!($module::$name $(::<$n>)?, next, self, host, &mut remaining, &mut stack, instruction_table), )+
                     _ => {
                         let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
@@ -654,6 +678,18 @@ mod tests {
         spec: SpecId,
         observe_fallback: bool,
     ) -> InterpreterAction {
+        let values: Vec<_> = (0..initial_stack).map(primitives::U256::from).collect();
+        compare_cached_values_at(code, gas, &values, spec, observe_fallback, 0)
+    }
+
+    fn compare_cached_values_at(
+        code: &[u8],
+        gas: u64,
+        values: &[primitives::U256],
+        spec: SpecId,
+        observe_fallback: bool,
+        entry: usize,
+    ) -> InterpreterAction {
         use crate::instructions::instruction_table;
         fn observer(ip: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
             assert_eq!(context.interpreter.gas.remaining(), 95);
@@ -678,9 +714,10 @@ mod tests {
                     gas,
                 );
                 interpreter.gas = Gas::new_with_regular_gas_and_reservoir(gas, reservoir);
-                for i in 0..initial_stack {
-                    assert!(interpreter.stack.push(primitives::U256::from(i)));
+                for &value in values {
+                    assert!(interpreter.stack.push(value));
                 }
+                interpreter.bytecode.absolute_jump(entry);
                 interpreter
             };
             let mut cached = make();
@@ -699,6 +736,303 @@ mod tests {
             result = Some(actual);
         }
         result.unwrap()
+    }
+
+    #[test]
+    fn destination_continuation_gas_stack_and_every_entry_match_plain() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        for spec in [SpecId::FRONTIER, SpecId::OSAKA] {
+            for target in [
+                U256::ZERO,
+                U256::from(1),
+                U256::from(2),
+                U256::MAX,
+                U256::from_limbs([1, 1, 0, 0]),
+            ] {
+                for entry in 0..3 {
+                    for gas in 0..=12 {
+                        compare_cached_values_at(
+                            &[JUMP, JUMPDEST, STOP],
+                            gas,
+                            &[target],
+                            spec,
+                            false,
+                            entry,
+                        );
+                    }
+                }
+            }
+        }
+        for height in [0, 1, 2, 1023, 1024] {
+            let values = vec![U256::from(1); height];
+            for gas in [0, 7, 8, 9, 10, 100] {
+                compare_cached_values_at(
+                    &[JUMP, JUMPDEST, STOP],
+                    gas,
+                    &values,
+                    SpecId::OSAKA,
+                    false,
+                    0,
+                );
+            }
+        }
+        // Each byte is attempted as a jump target; the two JUMPDEST bytes
+        // inside PUSH2 data must remain invalid destinations.
+        for target in 0..9u8 {
+            let code = [
+                PUSH1, target, JUMP, STOP, PUSH2, JUMPDEST, JUMPDEST, JUMPDEST, STOP,
+            ];
+            compare_cached_values_at(&code, 100, &[], SpecId::OSAKA, false, 0);
+        }
+        let code = [PUSH1, 3, JUMP, JUMPDEST, STOP];
+        for entry in 0..code.len() {
+            compare_cached_values_at(
+                &code,
+                100,
+                &[U256::from(3), U256::from(3)],
+                SpecId::OSAKA,
+                false,
+                entry,
+            );
+        }
+    }
+
+    #[test]
+    fn destination_continuation_random_full_width_targets_match_plain() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let mut seed = 0xd671_2b35_a8c9_430fu64;
+        for round in 0..2048 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let target = if round % 2 == 0 {
+                U256::from(next() % 9)
+            } else {
+                U256::from_limbs([next(), next(), next(), next()])
+            };
+            let retained = U256::from_limbs([next(), next(), next(), next()]);
+            let gas = match round % 4 {
+                0 => next() % 24,
+                1 => i64::MAX as u64,
+                2 => (i64::MAX as u64) + 1,
+                _ => u64::MAX,
+            };
+            compare_cached_values_at(
+                &[JUMP, JUMPDEST, STOP, JUMPDEST, STOP, JUMPDEST, STOP],
+                gas,
+                &[retained, target],
+                SpecId::OSAKA,
+                false,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn destination_continuation_respects_jumpdest_override() {
+        use bytecode::opcode::*;
+        fn overridden(ip: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
+            assert_eq!(context.interpreter.gas.remaining(), 92);
+            assert_eq!(context.interpreter.stack.len(), 0);
+            context.interpreter.gas.set_remaining(70);
+            ip
+        }
+        let mut table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+        table[JUMPDEST as usize] = crate::Instruction::new(overridden);
+        let mut interpreter = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                JUMP, JUMPDEST, STOP,
+            ]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            100,
+        );
+        assert!(interpreter.stack.push(primitives::U256::from(1)));
+        let result = interpreter.run_plain(&table, &mut DummyHost::default());
+        assert!(result.is_return());
+        assert_eq!(interpreter.gas.remaining(), 70);
+        assert_eq!(interpreter.stack.len(), 0);
+    }
+
+    #[test]
+    fn conditional_destination_gas_stack_and_every_entry_match_plain() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        for spec in [SpecId::FRONTIER, SpecId::OSAKA] {
+            for target in [
+                U256::ZERO,
+                U256::from(1),
+                U256::from(2),
+                U256::from(3),
+                U256::MAX,
+                U256::from_limbs([2, 1, 0, 0]),
+            ] {
+                for condition in [
+                    U256::ZERO,
+                    U256::from(1),
+                    U256::MAX,
+                    U256::from_limbs([0, 0, 0, 1]),
+                ] {
+                    for entry in 0..5 {
+                        for gas in 0..=15 {
+                            compare_cached_values_at(
+                                &[JUMPI, STOP, JUMPDEST, GAS, STOP],
+                                gas,
+                                &[condition, target],
+                                spec,
+                                false,
+                                entry,
+                            );
+                        }
+                    }
+                    // A taken target equal to fallthrough deliberately uses
+                    // normal JUMPDEST dispatch; its behavior is still exact.
+                    compare_cached_values_at(
+                        &[JUMPI, JUMPDEST, STOP],
+                        100,
+                        &[condition, target],
+                        spec,
+                        false,
+                        0,
+                    );
+                }
+            }
+        }
+        for height in [0, 1, 2, 1023, 1024] {
+            let values = vec![U256::from(2); height];
+            for gas in [0, 9, 10, 11, 12, 100] {
+                compare_cached_values_at(
+                    &[JUMPI, STOP, JUMPDEST, STOP],
+                    gas,
+                    &values,
+                    SpecId::OSAKA,
+                    false,
+                    0,
+                );
+            }
+        }
+        for target in 0..9u8 {
+            let code = [
+                PUSH1, target, JUMPI, STOP, PUSH2, JUMPDEST, JUMPDEST, JUMPDEST, STOP,
+            ];
+            for condition in [U256::ZERO, U256::from(1)] {
+                for entry in 0..code.len() {
+                    compare_cached_values_at(
+                        &code,
+                        100,
+                        &[condition, condition],
+                        SpecId::OSAKA,
+                        false,
+                        entry,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_destination_random_full_width_operands_match_plain() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let mut seed = 0xd671_2b35_a8c9_430fu64;
+        for round in 0..2048 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let target = if round % 2 == 0 {
+                U256::from(next() % 9)
+            } else {
+                U256::from_limbs([next(), next(), next(), next()])
+            };
+            let condition = if round % 3 == 0 {
+                U256::ZERO
+            } else {
+                U256::from_limbs([next(), next(), next(), next()])
+            };
+            let retained = U256::from_limbs([next(), next(), next(), next()]);
+            let gas = match round % 4 {
+                0 => next() % 24,
+                1 => i64::MAX as u64,
+                2 => (i64::MAX as u64) + 1,
+                _ => u64::MAX,
+            };
+            compare_cached_values_at(
+                &[JUMPI, JUMPDEST, STOP, JUMPDEST, STOP, JUMPDEST, STOP],
+                gas,
+                &[retained, condition, target],
+                SpecId::OSAKA,
+                false,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_destination_respects_jumpdest_override() {
+        use bytecode::opcode::*;
+        fn overridden(ip: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
+            assert_eq!(context.interpreter.gas.remaining(), 90);
+            assert_eq!(context.interpreter.stack.len(), 0);
+            context.interpreter.gas.set_remaining(70);
+            ip
+        }
+        let mut table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+        table[JUMPDEST as usize] = crate::Instruction::new(overridden);
+        let mut interpreter = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                JUMPI, STOP, JUMPDEST, STOP,
+            ]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            100,
+        );
+        assert!(interpreter.stack.push(primitives::U256::from(1)));
+        assert!(interpreter.stack.push(primitives::U256::from(2)));
+        let result = interpreter.run_plain(&table, &mut DummyHost::default());
+        assert!(result.is_return());
+        assert_eq!(interpreter.gas.remaining(), 70);
+        assert_eq!(interpreter.stack.len(), 0);
+    }
+
+    #[test]
+    fn conditional_destination_respects_jumpi_override() {
+        use bytecode::opcode::*;
+        fn overridden(ip: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
+            assert_eq!(context.interpreter.gas.remaining(), 100);
+            assert_eq!(context.interpreter.stack.len(), 2);
+            context.interpreter.gas.set_remaining(70);
+            ip
+        }
+        let mut table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+        table[JUMPI as usize] = crate::Instruction::new(overridden);
+        let mut interpreter = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                JUMPI, STOP, JUMPDEST, STOP,
+            ]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            100,
+        );
+        assert!(interpreter.stack.push(primitives::U256::from(1)));
+        assert!(interpreter.stack.push(primitives::U256::from(2)));
+        let result = interpreter.run_plain(&table, &mut DummyHost::default());
+        assert!(result.is_return());
+        assert_eq!(interpreter.gas.remaining(), 70);
+        assert_eq!(interpreter.stack.len(), 2);
     }
 
     #[test]

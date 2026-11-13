@@ -20,6 +20,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::advice::advice_u64;
 use alloc::vec::Vec;
 use core::{cell::RefCell, marker::PhantomData};
 
@@ -72,6 +73,56 @@ use reth_evm::revm::database::BundleAccount;
 use reth_trie_common::HashedPostState;
 use revm_bytecode::Bytecode;
 use zeth_mpt::CachedTrie;
+
+/// One step of the canonical-key permutation check. `lookup` is the trusted
+/// map's full-key lookup, not an advised index or an absence claim.
+#[inline]
+fn checked_sorted_member<'a, V: 'a>(
+    key: &B256,
+    previous: Option<&B256>,
+    lookup: impl FnOnce(&B256) -> Option<(&'a B256, &'a V)>,
+) -> (&'a B256, &'a V) {
+    if let Some(previous) = previous {
+        assert!(
+            previous < key,
+            "root order: keys must be strictly increasing"
+        );
+    }
+    lookup(key).expect("root order: advised key must be present")
+}
+
+/// Check the unique sorted permutation of an immutable map. `input` and
+/// `lookup` must describe that same map, whose keys are unique. Exactly its
+/// length distinct members are accepted, proving completeness as well as
+/// order. Native sorting only produces hints; the guest checks each one.
+#[inline]
+fn checked_sorted_entries<'a, V: 'a>(
+    input: impl ExactSizeIterator<Item = (&'a B256, &'a V)>,
+    lookup: impl Fn(&B256) -> Option<(&'a B256, &'a V)>,
+) -> Vec<(&'a B256, &'a V)> {
+    let len = input.len();
+    #[cfg(any(not(target_arch = "riscv64"), feature = "compute_advice"))]
+    let sorted = {
+        let mut entries: Vec<_> = input.collect();
+        entries.sort_unstable_by_key(|(key, _)| **key);
+        entries
+    };
+    let mut checked: Vec<(&B256, &V)> = Vec::with_capacity(len);
+    for _i in 0..len {
+        let words = [
+            advice_u64!(zeth_mpt::le_words_32(sorted[_i].0.as_slice())[0]),
+            advice_u64!(zeth_mpt::le_words_32(sorted[_i].0.as_slice())[1]),
+            advice_u64!(zeth_mpt::le_words_32(sorted[_i].0.as_slice())[2]),
+            advice_u64!(zeth_mpt::le_words_32(sorted[_i].0.as_slice())[3]),
+        ];
+        // Existing aligned representation avoids byte-wise materialization
+        // of the four advised words before the trusted map lookup.
+        let key = AlignedB256::from_le_words(words);
+        let previous = checked.last().map(|(key, _)| *key);
+        checked.push(checked_sorted_member(&key.0, previous, &lookup));
+    }
+    checked
+}
 
 #[derive(Debug, Clone, Default)]
 #[repr(transparent)]
@@ -403,11 +454,12 @@ impl StatelessTrie for SparseState {
         // `state.accounts` is a foldhash HashMap — advice calls
         // (on-demand dirty-path resolution) must never be sequenced under
         // unsorted map iteration. Sorting also pins the perm order.
-        // Sorting references keeps large account records in the post-state
-        // map. Its immutable borrow lasts through the loop; trie mutations
-        // affect self only. The key ordering and advice sequence are unchanged.
-        let mut accounts: Vec<_> = state.accounts.iter().collect();
-        accounts.sort_unstable_by_key(|(hashed_address, _)| **hashed_address);
+        // Checked sorted references keep large account records in the map.
+        // The immutable borrow lasts through the loop; trie mutations affect
+        // self only. Canonical ordering and insert-before-remove are unchanged.
+        let accounts = checked_sorted_entries(state.accounts.iter(), |key| {
+            state.accounts.get_key_value(key)
+        });
         for (hashed_address, account) in accounts {
             let Some(account) = account else {
                 removed_accounts.push(*hashed_address);
@@ -449,6 +501,8 @@ impl StatelessTrie for SparseState {
                         }
                     };
 
+                    // Small per-account storage maps retain their original
+                    // reference sort; canonical account ordering is advised.
                     let mut slots: Vec<_> = storage.storage.iter().collect();
                     slots.sort_unstable_by_key(|(hashed_key, _)| *hashed_key);
                     for &(hashed_key, value) in &slots {
@@ -500,6 +554,106 @@ impl StatelessTrie for SparseState {
 mod encoding_slab_tests {
     use super::*;
     use alloy_primitives::{bytes::BytesMut, keccak256};
+
+    #[test]
+    fn checked_root_sort_matches_canonical_sort_for_random_maps() {
+        let mut seed = 0xa1b2_c3d4_e5f6_7829u64;
+        for size in [0, 1, 2, 7, 16, 31, 32, 127, 256] {
+            for _ in 0..8 {
+                let mut map: alloy_primitives::map::HashMap<B256, u64> = Default::default();
+                for value in 0..size {
+                    let mut next = || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed
+                    };
+                    let key = match value {
+                        0 => B256::ZERO,
+                        1 => B256::repeat_byte(255),
+                        _ => B256::from(U256::from_limbs([next(), next(), next(), next()])),
+                    };
+                    map.insert(key, value);
+                }
+                let mut expected: Vec<_> = map.iter().collect();
+                expected.sort_unstable_by_key(|(key, _)| **key);
+                let actual = checked_sorted_entries(map.iter(), |key| map.get_key_value(key));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_root_sort_rejects_wrong_advice_and_non_permutations() {
+        extern crate std;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut map: alloy_primitives::map::HashMap<B256, u64> = Default::default();
+        for value in [0u64, 1, 2, 17, 255, 65535, u64::MAX] {
+            map.insert(B256::from(U256::from(value)), value);
+        }
+        let mut keys: Vec<_> = map.keys().copied().collect();
+        keys.sort_unstable();
+        let verify = |advised: &[B256]| {
+            // The production loop reads exactly the trusted map length.
+            assert_eq!(advised.len(), map.len());
+            let mut previous = None;
+            for key in advised {
+                let (member, _) = checked_sorted_member(key, previous, |k| map.get_key_value(k));
+                previous = Some(member);
+            }
+        };
+        verify(&keys);
+        let rejects =
+            |bad: &[B256]| assert!(catch_unwind(AssertUnwindSafe(|| verify(bad))).is_err());
+        rejects(&keys[..keys.len() - 1]);
+        let mut extra = keys.clone();
+        extra.push(keys[0]);
+        rejects(&extra);
+        let mut reversed = keys.clone();
+        reversed.reverse();
+        rejects(&reversed);
+        for index in 0..keys.len() {
+            for byte in 0..32 {
+                for bit in 0..8 {
+                    let mut bad = keys.clone();
+                    bad[index][byte] ^= 1 << bit;
+                    rejects(&bad);
+                }
+            }
+            let mut duplicate = keys.clone();
+            duplicate[index] = keys[(index + 1) % keys.len()];
+            rejects(&duplicate);
+        }
+    }
+
+    #[cfg(feature = "native-advice")]
+    #[test]
+    fn checked_root_sort_tape_is_independent_of_map_insertion_order() {
+        let mut forward: alloy_primitives::map::HashMap<B256, u64> = Default::default();
+        let mut reverse: alloy_primitives::map::HashMap<B256, u64> = Default::default();
+        for value in 0..128u64 {
+            forward.insert(B256::from(U256::from(value * 7919)), value);
+        }
+        for value in (0..128u64).rev() {
+            reverse.insert(B256::from(U256::from(value * 7919)), value);
+        }
+        let (a, tape_a) = crate::advice::native::record(|| {
+            checked_sorted_entries(forward.iter(), |key| forward.get_key_value(key))
+        })
+        .unwrap();
+        let (b, tape_b) = crate::advice::native::record(|| {
+            checked_sorted_entries(reverse.iter(), |key| reverse.get_key_value(key))
+        })
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(tape_a, tape_b);
+        assert_eq!(tape_a.len(), 32 * forward.len());
+        let expected: Vec<u8> = a
+            .iter()
+            .flat_map(|(key, _)| key.as_slice().iter().copied())
+            .collect();
+        assert_eq!(tape_a, expected);
+    }
 
     #[test]
     fn shared_value_encodings_and_roots_match_independent_allocations() {
