@@ -10,6 +10,8 @@
 //! Build matrix:
 //! - riscv64 + `compute_advice` (pass-1 ELF): body runs, value written to tape.
 //! - riscv64, no `compute_advice` (proven ELF): 1-row `ADVICE_LD` read.
+//! - riscv64 + `no-advice`: body runs and is checked, without tape I/O.
+//!   This feature enables `compute_advice` to retain the producer's state.
 //! - native: body runs directly. With `native-advice`, an explicit recording
 //!   scope also collects the words; otherwise execution remains tape-free.
 //!
@@ -26,6 +28,7 @@ macro_rules! advice_u64 {
         #[cfg(all(target_arch = "riscv64", feature = "compute_advice"))]
         {
             let v: u64 = $body;
+            #[cfg(not(feature = "no-advice"))]
             jolt::AdviceWriter::get().write_u64(v);
             v
         }
@@ -196,7 +199,10 @@ mod hooks {
     #[no_mangle]
     #[inline(always)]
     pub extern "C" fn jeth_advice_write_u64(value: u64) {
+        #[cfg(not(feature = "no-advice"))]
         jolt::AdviceWriter::get().write_u64(value);
+        #[cfg(feature = "no-advice")]
+        let _ = value;
     }
 
     #[cfg(not(feature = "compute_advice"))]

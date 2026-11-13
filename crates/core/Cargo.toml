@@ -51,6 +51,8 @@ premeasure = ["zeth-mpt/premeasure"]
 # feature lives here and the guest forwards it. Pass-1 ELF runs advice bodies
 # and writes the tape; the proven ELF reads it (crates/core/src/advice.rs).
 compute_advice = ["zeth-mpt/compute_advice"]
+# Retain producer computations and checks, but do not emit a FIFO tape.
+no-advice = ["compute_advice"]
 
 [dependencies]
 jolt-inlines-sdk = { workspace = true, optional = true, features = ["elliptic-curve"] }

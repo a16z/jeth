@@ -13,7 +13,8 @@ edition = "2021"
 bn254-pairing-residue = ["jeth-core/bn254-pairing-residue"]
 default = ["keccak-census"]
 guest = ["jeth-core/code-library"]
-pcall-keccakf = ["jolt-inlines-keccak256/pcall-keccakf"]
+# Evaluate advice bodies inside the guest without reading or writing a tape.
+no-advice = ["jeth-core/no-advice"]
 # Keccak census: per-call counters + `keccak[phase]` println lines in the
 # normal `jeth trace` output (the `perms=` count is a campaign gate). Costs
 # 21 rows per keccak call; `--no-default-features` drops it.
