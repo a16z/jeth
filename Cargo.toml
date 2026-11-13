@@ -84,6 +84,7 @@ zeth-mpt = { path = "crates/vendor/zeth-mpt" }
 [patch.crates-io]
 revm-bytecode = { path = "crates/vendor/revm-bytecode" }
 alloy-evm = { path = "crates/vendor/alloy-evm" }
+revm-context = { path = "crates/vendor/revm-context" }
 revm-context-interface = { path = "crates/vendor/revm-context-interface" }
 
 revm-interpreter = { path = "crates/vendor/revm-interpreter" }

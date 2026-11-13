@@ -51,6 +51,7 @@ critical-section = "1.2"
 [patch.crates-io]
 revm-bytecode = { path = "../vendor/revm-bytecode" }
 alloy-evm = { path = "../vendor/alloy-evm" }
+revm-context = { path = "../vendor/revm-context" }
 revm-context-interface = { path = "../vendor/revm-context-interface" }
 revm-interpreter = { path = "../vendor/revm-interpreter" }
 alloy-eip7702 = { path = "../vendor/alloy-eip7702" }
