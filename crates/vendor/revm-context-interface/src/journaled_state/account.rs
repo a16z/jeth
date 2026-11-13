@@ -180,6 +180,13 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         key: &StorageKey,
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        // A retained account's slot table is rehashed at every doubling. When
+        // it is full, grow it by about four instead. Only capacity changes:
+        // keys, values, warmth and journal entries are those of the lookup below.
+        let storage = &mut self.account.storage;
+        if storage.len() == storage.capacity() {
+            storage.reserve(3 * storage.len() + 16);
+        }
         let (slot, is_cold) = match self.account.storage.entry_ref(key) {
             EntryRef::Occupied(occ) => {
                 let slot = occ.into_mut();
@@ -241,13 +248,6 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
         let is_newly_created = self.account.is_created();
-        // A retained account's slot table is rehashed at every doubling. When
-        // it is full, grow it by about four instead. Only capacity changes:
-        // keys, values, warmth and journal entries are those of the lookup below.
-        let storage = &mut self.account.storage;
-        if storage.len() == storage.capacity() {
-            storage.reserve(3 * storage.len() + 16);
-        }
         let (slot, is_cold) = match self.account.storage.entry_ref(&key) {
             EntryRef::Occupied(occ) => {
                 let slot = occ.into_mut();
