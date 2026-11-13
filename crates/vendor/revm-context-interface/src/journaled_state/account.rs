@@ -170,6 +170,13 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
         let is_newly_created = self.account.is_created();
+        // A retained account's slot table is rehashed at every doubling. When
+        // it is full, grow it by about four instead. Only capacity changes:
+        // keys, values, warmth and journal entries are those of the lookup below.
+        let storage = &mut self.account.storage;
+        if storage.len() == storage.capacity() {
+            storage.reserve(3 * storage.len() + 16);
+        }
         let (slot, is_cold) = match self.account.storage.entry_ref(&key) {
             EntryRef::Occupied(occ) => {
                 let slot = occ.into_mut();
@@ -621,5 +628,58 @@ mod tests {
         assert!(!loaded.is_cold);
         assert!(!loaded.is_cold_transaction_id(2));
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn storage_growth_hint_preserves_slots_warmth_and_entries() {
+        let address = Address::ZERO;
+        let mut account = Account::default();
+        let mut entries: Vec<JournalEntry> = Vec::new();
+        let access_list = AddressMap::default();
+        let mut db = EmptyDB::default();
+        let mut journal = JournaledAccount::new(
+            address,
+            &mut account,
+            &mut entries,
+            &mut db,
+            &access_list,
+            1,
+        );
+        for i in 0..300u64 {
+            let key = U256::from(i);
+            assert!(matches!(
+                journal.sload_concrete_error(key, true),
+                Err(JournalLoadError::ColdLoadSkipped)
+            ));
+            assert_eq!(journal.account.storage.len(), i as usize);
+            {
+                let loaded = journal.sload_concrete_error(key, false).unwrap();
+                assert!(loaded.is_cold);
+                assert_eq!(loaded.original_value(), U256::ZERO);
+                assert_eq!(loaded.present_value(), U256::ZERO);
+            }
+            {
+                let again = journal.sload_concrete_error(key, true).unwrap();
+                assert!(!again.is_cold);
+            }
+            let stored = journal
+                .sstore_concrete_error(key, U256::from(i + 1), false)
+                .unwrap();
+            assert!(!stored.is_cold);
+            assert_eq!(stored.new_value, U256::from(i + 1));
+            assert_eq!(journal.account.storage.len(), i as usize + 1);
+            assert!(journal.account.storage.capacity() >= journal.account.storage.len());
+        }
+        for i in 0..300u64 {
+            let slot = &journal.account.storage[&U256::from(i)];
+            assert_eq!(slot.original_value(), U256::ZERO);
+            assert_eq!(slot.present_value(), U256::from(i + 1));
+        }
+        let warmed = journal
+            .journal_entries
+            .iter()
+            .filter(|entry| matches!(entry, JournalEntry::StorageWarmed { .. }))
+            .count();
+        assert_eq!(warmed, 300);
     }
 }

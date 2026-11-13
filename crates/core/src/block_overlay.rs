@@ -133,6 +133,12 @@ impl<DB: Database> Database for BlockOverlay<DB> {
     fn storage(&mut self, address: Address, key: U256) -> Result<U256, Self::Error> {
         let account = Self::load_account(&mut self.accounts, &mut self.database, &address)?;
         let storage_known = account.status.is_storage_known();
+        // An unknown slot is inserted below. When the table is full, grow it
+        // by about four so a large account is rehashed less often. Only
+        // capacity changes; cached originals and present values do not.
+        if !storage_known && account.storage.len() == account.storage.capacity() {
+            account.storage.reserve(3 * account.storage.len() + 16);
+        }
         match account.storage.entry_ref(&key) {
             EntryRef::Occupied(entry) => Ok(entry.get().present_value),
             EntryRef::Vacant(_) if storage_known => Ok(U256::ZERO),
@@ -210,6 +216,47 @@ mod tests {
         cached.status = cached.status.on_selfdestructed();
         cached.storage.clear();
         assert_eq!(overlay.storage(address, key).unwrap(), U256::ZERO);
+        assert!(overlay.accounts[&address].storage.is_empty());
+    }
+
+    #[test]
+    fn storage_growth_hint_preserves_values_and_known_empty_state() {
+        let address = Address::from([7; 20]);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            address,
+            AccountInfo {
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        for i in 0..300u64 {
+            db.insert_account_storage(address, U256::from(i), U256::from(i + 1000))
+                .unwrap();
+        }
+        let mut overlay = BlockOverlay::new(db, 1);
+        for round in 0..2 {
+            for i in 0..300u64 {
+                assert_eq!(
+                    overlay.storage(address, U256::from(i)).unwrap(),
+                    U256::from(i + 1000),
+                    "round={round} slot={i}"
+                );
+                let cached = &overlay.accounts[&address].storage;
+                let expected = if round == 0 { i as usize + 1 } else { 300 };
+                assert_eq!(cached.len(), expected);
+                assert!(cached.capacity() >= cached.len());
+            }
+        }
+        for i in 0..300u64 {
+            let slot = &overlay.accounts[&address].storage[&U256::from(i)];
+            assert_eq!(slot.previous_or_original_value, U256::from(i + 1000));
+            assert_eq!(slot.present_value, U256::from(i + 1000));
+        }
+        let cached = overlay.accounts.get_mut(&address).unwrap();
+        cached.status = cached.status.on_selfdestructed();
+        cached.storage.clear();
+        assert_eq!(overlay.storage(address, U256::from(1)).unwrap(), U256::ZERO);
         assert!(overlay.accounts[&address].storage.is_empty());
     }
 
