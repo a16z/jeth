@@ -140,7 +140,7 @@ pub fn validate_recovered_pertx(
     // hint independently of an oversized or malformed witness.
     executor
         .evm_mut()
-        .ctx()
+        .ctx_mut()
         .journaled_state
         .state
         .reserve(witness.state.len().min(4096));
