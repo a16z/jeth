@@ -572,7 +572,7 @@ fn encode_receipt_prepared(value: &ReceiptWithBloom<&EthereumReceipt>, out: &mut
     let receipt = value.receipt;
     let logs_header = RlpHeader {
         list: true,
-        payload_length: receipt.logs.iter().map(Encodable::length).sum(),
+        payload_length: receipt.logs.iter().map(receipt_log_length).sum(),
     };
     let header = RlpHeader {
         list: true,
@@ -594,7 +594,44 @@ fn encode_receipt_prepared(value: &ReceiptWithBloom<&EthereumReceipt>, out: &mut
     append_receipt_bloom(out, value.logs_bloom.as_slice());
     logs_header.encode(out);
     for log in &receipt.logs {
-        log.encode(out);
+        encode_receipt_log(log, out);
+    }
+}
+
+/// Canonical RLP log length. Addresses and topics have fixed encoded lengths;
+/// only the data string and the two list headers depend on their lengths.
+fn receipt_log_length(log: &alloy_primitives::Log) -> usize {
+    let topics_length = 33 * log.topics().len();
+    let payload_length = 21
+        + alloy_rlp::length_of_length(topics_length)
+        + topics_length
+        + alloy_rlp::Encodable::length(&log.data.data);
+    alloy_rlp::length_of_length(payload_length) + payload_length
+}
+
+/// Encode directly into the root builder's Vec, retaining the same canonical
+/// RLP bytes as Log::encode without passing each component through dyn BufMut.
+fn encode_receipt_log(log: &alloy_primitives::Log, out: &mut Vec<u8>) {
+    use alloy_rlp::{Encodable, Header};
+    let topics = Header { list: true, payload_length: 33 * log.topics().len() };
+    let data = &log.data.data;
+    let log_header = Header {
+        list: true,
+        payload_length: 21 + topics.length_with_payload() + data.length(),
+    };
+    log_header.encode(out);
+    out.push(0x94);
+    out.extend_from_slice(log.address.as_slice());
+    topics.encode(out);
+    for topic in log.topics() {
+        out.push(0xa0);
+        out.extend_from_slice(topic.as_slice());
+    }
+    if data.len() == 1 && data[0] < 0x80 {
+        out.push(data[0]);
+    } else {
+        Header { list: false, payload_length: data.len() }.encode(out);
+        out.extend_from_slice(data);
     }
 }
 
@@ -603,6 +640,36 @@ mod tests {
     use super::*;
     use alloy_consensus::TxType;
     use alloy_primitives::Log;
+
+    #[test]
+    fn direct_receipt_logs_match_canonical_rlp_boundaries() {
+        use alloy_primitives::{Bytes, LogData};
+        use alloy_rlp::Encodable;
+        for topics in 0..=4 {
+            for len in [0, 1, 2, 31, 32, 55, 56, 127, 128, 255, 256, 1024] {
+                for first in [0u8, 1, 0x7f, 0x80, 0xff] {
+                    let mut data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+                    if let Some(byte) = data.first_mut() { *byte = first; }
+                    let log = Log {
+                        address: Address::from([0x93; 20]),
+                        data: LogData::new_unchecked(
+                            (0..topics).map(|i| B256::from([i as u8; 32])).collect(),
+                            Bytes::from(data),
+                        ),
+                    };
+                    let mut expected = Vec::new();
+                    log.encode(&mut expected);
+                    assert_eq!(receipt_log_length(&log), expected.len());
+                    for prefix in 0..8 {
+                        let mut actual = vec![0x5a; prefix];
+                        encode_receipt_log(&log, &mut actual);
+                        assert_eq!(&actual[..prefix], &vec![0x5a; prefix]);
+                        assert_eq!(&actual[prefix..], expected.as_slice(), "topics={topics} len={len} first={first}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn receipt_bloom_copy_matches_all_alignments() {
