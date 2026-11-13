@@ -363,6 +363,26 @@ pub(crate) fn walk_entry(
         // The memo and immutable entry belong to the same resolver index.
         return Ok(Step::Digest(le_words_32(&entry[3 + nib * 33 + 1..])));
     }
+    if let NodeKind::PlainBranch(mask) = top_kind {
+        if *depth == 64 {
+            return Ok(Step::Absent);
+        }
+        let nib = key_nibble(key, *depth) as usize;
+        *depth += 1;
+        let bit = 1u16 << nib;
+        if mask & bit == 0 {
+            return Ok(Step::Absent);
+        }
+        // Full validation fixes the payload to 17 + 32 * child_count bytes,
+        // with 2..=15 children. Canonical RLP therefore has a two-byte f8
+        // header or a three-byte f9 header. The checked mask and immutable
+        // bytes belong to the same authenticated resolver entry.
+        let header_length = if entry[0] == 0xf8 { 2 } else { 3 };
+        let before = (mask & (bit - 1)).count_ones() as usize;
+        return Ok(Step::Digest(le_words_32(
+            &entry[header_length + nib + 32 * before + 1..],
+        )));
+    }
     let mut span = entry;
     let mut kind = top_kind;
     loop {
@@ -370,21 +390,6 @@ pub(crate) fn walk_entry(
         let h = decode_header(&mut p)?;
         p = &p[..h.payload_length];
         match kind {
-            NodeKind::PlainBranch(mask) => {
-                if *depth == 64 {
-                    return Ok(Step::Absent);
-                }
-                let nib = key_nibble(key, *depth) as usize;
-                *depth += 1;
-                let bit = 1u16 << nib;
-                if mask & bit == 0 {
-                    return Ok(Step::Absent);
-                }
-                // Each preceding child contributes one header byte and each
-                // preceding digest contributes thirty-two additional bytes.
-                let before = (mask & (bit - 1)).count_ones() as usize;
-                return Ok(Step::Digest(le_words_32(&p[nib + 32 * before + 1..])));
-            }
             NodeKind::Branch => {
                 if *depth == 64 {
                     return Ok(Step::Absent); // exhausted key at a branch (node.rs:92-98 parity)
@@ -437,7 +442,7 @@ pub(crate) fn walk_entry(
             }
             // Inline classify returns only the three general kinds. A dense
             // top-level entry returned before this loop.
-            NodeKind::Unvalidated | NodeKind::DenseBranch => {
+            NodeKind::Unvalidated | NodeKind::DenseBranch | NodeKind::PlainBranch(_) => {
                 return Err(Error::Custom("unvalidated trie node"));
             }
         }
