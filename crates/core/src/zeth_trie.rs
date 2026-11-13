@@ -279,7 +279,11 @@ impl SparseState {
         Ok((
             Self {
                 state,
-                storages: B256IndexMap::default(),
+                // Bounded hint; ordinary growth remains beyond it.
+                storages: B256IndexMap::with_capacity_and_hasher(
+                    witness.state.len().min(1024),
+                    Default::default(),
+                ),
                 // one entry per loaded account <= state-trie leaves <= witness nodes
                 storage_roots: RefCell::new(B256IndexMap::with_capacity_and_hasher(
                     witness.state.len(),
@@ -344,7 +348,11 @@ impl StatelessTrie for SparseState {
         Ok((
             Self {
                 state,
-                storages: B256IndexMap::default(),
+                // Bounded hint; ordinary growth remains beyond it.
+                storages: B256IndexMap::with_capacity_and_hasher(
+                    witness.state.len().min(1024),
+                    Default::default(),
+                ),
                 // one entry per loaded account <= state-trie leaves <= witness nodes
                 storage_roots: RefCell::new(B256IndexMap::with_capacity_and_hasher(
                     witness.state.len(),

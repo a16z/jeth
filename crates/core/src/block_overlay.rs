@@ -33,7 +33,8 @@ impl<DB: Database> BlockOverlay<DB> {
         Self {
             database,
             accounts: AddressMap::with_capacity_and_hasher(capacity, Default::default()),
-            contracts: B256Map::default(),
+            // Bounded hint: distinct executed codes are far fewer than accounts.
+            contracts: B256Map::with_capacity_and_hasher(capacity.min(1024), Default::default()),
         }
     }
 

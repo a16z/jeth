@@ -215,26 +215,35 @@ pub(crate) fn hashed_post_state<'a>(
     address_hashes: &RefCell<AddressMemo>,
     slot_hashes: &RefCell<SlotMemo>,
 ) -> HashedPostState {
-    state
-        .into_iter()
-        .map(|(address, account)| {
-            let hashed_address = hash_address(address, address_hashes).0;
-            let hashed_account = account.info.as_ref().map(Into::into);
-            let hashed_storage = HashedStorage::from_iter(
-                account.status.was_destroyed(),
-                account
+    let state = state.into_iter();
+    // The filtered account iterator has no lower size bound, so collecting
+    // starts every map empty and rehashes it at each doubling. Its upper
+    // bound is the number of loaded accounts, and an account's changed slots
+    // are at most its cached slots. Only capacities change; the keys, values
+    // and the order of hash calls are those of the collecting form.
+    let mut hashed = HashedPostState::default();
+    hashed.accounts.reserve(state.size_hint().1.unwrap_or(0));
+    for (address, account) in state {
+        let hashed_address = hash_address(address, address_hashes).0;
+        hashed
+            .accounts
+            .insert(hashed_address, account.info.as_ref().map(Into::into));
+        let mut hashed_storage = HashedStorage::new(account.status.was_destroyed());
+        for (slot, value) in &account.storage {
+            if value.is_changed() {
+                if hashed_storage.storage.capacity() == 0 {
+                    hashed_storage.storage.reserve(account.storage.len());
+                }
+                hashed_storage
                     .storage
-                    .iter()
-                    .filter(|(_, value)| value.is_changed())
-                    .map(|(slot, value)| (hash_slot(*slot, slot_hashes).0, value.present_value)),
-            );
-            (
-                hashed_address,
-                hashed_account,
-                (!hashed_storage.is_empty()).then_some(hashed_storage),
-            )
-        })
-        .collect()
+                    .insert(hash_slot(*slot, slot_hashes).0, value.present_value);
+            }
+        }
+        if !hashed_storage.is_empty() {
+            hashed.storages.insert(hashed_address, hashed_storage);
+        }
+    }
+    hashed
 }
 
 pub(crate) fn hash_slot(slot: U256, memo: &RefCell<SlotMemo>) -> AlignedB256 {

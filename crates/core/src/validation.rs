@@ -264,10 +264,14 @@ impl CodeMap {
     pub fn build<'a>(codes: impl Iterator<Item = (B256, &'a Bytes)>) -> Self {
         #[cfg(feature = "lazy-analysis")]
         {
-            CodeMap::Lazy {
-                raw: codes.map(|(hash, code)| (hash, code.clone())).collect(),
-                analyzed: RefCell::new(B256IndexMap::default()),
-            }
+            let raw: B256IndexMap<Bytes> =
+                codes.map(|(hash, code)| (hash, code.clone())).collect();
+            // At most every witness code is analyzed; reserve once.
+            let analyzed = RefCell::new(B256IndexMap::with_capacity_and_hasher(
+                raw.len(),
+                Default::default(),
+            ));
+            CodeMap::Lazy { raw, analyzed }
         }
         #[cfg(not(feature = "lazy-analysis"))]
         {
