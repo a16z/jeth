@@ -117,6 +117,16 @@ pub fn validate_recovered_pertx(
         .block_executor_factory()
         .create_executor(evm, context);
 
+    // The journal survives transaction boundaries. Reserve only table capacity;
+    // entries, warmth, rollback and validation remain unchanged. Bound this
+    // hint independently of an oversized or malformed witness.
+    executor
+        .evm_mut()
+        .ctx()
+        .journaled_state
+        .state
+        .reserve(witness.state.len().min(4096));
+
     // Reserve the actual block-wide call buffer without exposing any bytes.
     // Expansion gas and zero initialization still occur in SharedMemory.
     executor
