@@ -613,7 +613,10 @@ fn receipt_log_length(log: &alloy_primitives::Log) -> usize {
 /// RLP bytes as Log::encode without passing each component through dyn BufMut.
 fn encode_receipt_log(log: &alloy_primitives::Log, out: &mut Vec<u8>) {
     use alloy_rlp::{Encodable, Header};
-    let topics = Header { list: true, payload_length: 33 * log.topics().len() };
+    let topics = Header {
+        list: true,
+        payload_length: 33 * log.topics().len(),
+    };
     let data = &log.data.data;
     let log_header = Header {
         list: true,
@@ -630,7 +633,11 @@ fn encode_receipt_log(log: &alloy_primitives::Log, out: &mut Vec<u8>) {
     if data.len() == 1 && data[0] < 0x80 {
         out.push(data[0]);
     } else {
-        Header { list: false, payload_length: data.len() }.encode(out);
+        Header {
+            list: false,
+            payload_length: data.len(),
+        }
+        .encode(out);
         out.extend_from_slice(data);
     }
 }
@@ -649,7 +656,9 @@ mod tests {
             for len in [0, 1, 2, 31, 32, 55, 56, 127, 128, 255, 256, 1024] {
                 for first in [0u8, 1, 0x7f, 0x80, 0xff] {
                     let mut data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
-                    if let Some(byte) = data.first_mut() { *byte = first; }
+                    if let Some(byte) = data.first_mut() {
+                        *byte = first;
+                    }
                     let log = Log {
                         address: Address::from([0x93; 20]),
                         data: LogData::new_unchecked(
@@ -664,7 +673,11 @@ mod tests {
                         let mut actual = alloc::vec![0x5a; prefix];
                         encode_receipt_log(&log, &mut actual);
                         assert_eq!(&actual[..prefix], &alloc::vec![0x5a; prefix]);
-                        assert_eq!(&actual[prefix..], expected.as_slice(), "topics={topics} len={len} first={first}");
+                        assert_eq!(
+                            &actual[prefix..],
+                            expected.as_slice(),
+                            "topics={topics} len={len} first={first}"
+                        );
                     }
                 }
             }
