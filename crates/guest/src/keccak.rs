@@ -41,6 +41,46 @@ const RATE_WORDS: usize = RATE_BYTES / 8;
 const STATE_WORDS: usize = 25;
 const DIGEST_WORDS: usize = 4;
 
+/// Bounded exact-key cache for aligned 64- and 32-byte inputs (two tables of
+/// `CACHE_SLOTS` entries; see [`cached_hash`]).
+const CACHE_BITS: u32 = 10;
+const CACHE_SLOTS: usize = 1 << CACHE_BITS;
+const CACHE_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// One cache slot: the complete input words, their digest lanes and a
+/// presence word (an all-zero key must not hit a slot never written).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CacheEntry<const N: usize> {
+    key: [u64; N],
+    digest: [u64; DIGEST_WORDS],
+    live: u64,
+}
+
+impl<const N: usize> CacheEntry<N> {
+    const EMPTY: Self = Self {
+        key: [0; N],
+        digest: [0; DIGEST_WORDS],
+        live: 0,
+    };
+}
+
+#[cfg(feature = "guest")]
+static mut CACHE_64: [CacheEntry<8>; CACHE_SLOTS] = [CacheEntry::EMPTY; CACHE_SLOTS];
+
+#[cfg(feature = "guest")]
+static mut CACHE_32: [CacheEntry<4>; CACHE_SLOTS] = [CacheEntry::EMPTY; CACHE_SLOTS];
+
+/// Table index of a key: multiplicative fold of its words, top bits.
+#[inline(always)]
+fn cache_index<const N: usize>(key: &[u64; N]) -> usize {
+    let mut hash = 0u64;
+    for word in key {
+        hash = hash.wrapping_mul(CACHE_MULTIPLIER) ^ *word;
+    }
+    (hash >> (64 - CACHE_BITS)) as usize
+}
+
 /// Keccak-f[1600] on the 25 lanes at `state` (8-aligned).
 #[inline(always)]
 unsafe fn permute(state: *mut u64) {
@@ -461,6 +501,84 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
     store_digest(state, out);
 }
 
+/// Keccak-256 of the `N` aligned words at `bytes` through the `CACHE_SLOTS`
+/// entries at `cache`, written to the 32 bytes at `out` (any alignment).
+/// A hit requires every input word to equal the stored key, so neither an
+/// index collision nor a later change of the caller's buffer can substitute
+/// a digest; a miss runs the sponge and replaces the slot. Returns whether
+/// the sponge ran.
+#[inline(always)]
+unsafe fn cached_hash<const N: usize>(
+    bytes: *const u8,
+    out: *mut u8,
+    cache: *mut CacheEntry<N>,
+) -> bool {
+    // Copy the key before any write: `out` may overlap the input.
+    let words = bytes.cast::<u64>();
+    let mut key = [0u64; N];
+    for (i, word) in key.iter_mut().enumerate() {
+        *word = read_volatile(words.add(i));
+    }
+    let entry = cache.add(cache_index(&key));
+    let stored = core::ptr::addr_of_mut!((*entry).key).cast::<u64>();
+    let digest = core::ptr::addr_of_mut!((*entry).digest).cast::<u64>();
+    let live = core::ptr::addr_of_mut!((*entry).live);
+    let mut diff = read_volatile(live) ^ 1;
+    for (i, word) in key.iter().enumerate() {
+        diff |= read_volatile(stored.add(i)) ^ *word;
+    }
+    let miss = diff != 0;
+    if miss {
+        // The input is read completely before the digest lanes are written;
+        // the slot keeps the copied key, not the caller's buffer.
+        keccak256_into(bytes, N * 8, digest.cast());
+        for (i, word) in key.iter().enumerate() {
+            write_volatile(stored.add(i), *word);
+        }
+        write_volatile(live, 1);
+    }
+    store_digest(digest, out);
+    miss
+}
+
+/// Keccak-256 with reuse of repeated aligned 64- and 32-byte inputs through
+/// the two tables given; every other input goes straight to the sponge.
+/// Returns whether the sponge ran.
+#[inline(always)]
+unsafe fn keccak256_cached(
+    bytes: *const u8,
+    len: usize,
+    out: *mut u8,
+    cache_64: *mut CacheEntry<8>,
+    cache_32: *mut CacheEntry<4>,
+) -> bool {
+    if bytes as usize & 7 == 0 {
+        if len == 64 {
+            return cached_hash::<8>(bytes, out, cache_64);
+        }
+        if len == 32 {
+            return cached_hash::<4>(bytes, out, cache_32);
+        }
+    }
+    keccak256_into(bytes, len, out);
+    true
+}
+
+/// The guest's Keccak-256 entry: [`keccak256_cached`] on the two private
+/// tables. The guest is a single hart with no interrupts, so the tables are
+/// accessed exclusively.
+#[cfg(feature = "guest")]
+#[inline(always)]
+pub(crate) unsafe fn memoized_keccak256_into(bytes: *const u8, len: usize, out: *mut u8) {
+    keccak256_cached(
+        bytes,
+        len,
+        out,
+        core::ptr::addr_of_mut!(CACHE_64).cast(),
+        core::ptr::addr_of_mut!(CACHE_32).cast(),
+    );
+}
+
 // Native differential tests (`cargo test --manifest-path
 // crates/guest/native-tests/Cargo.toml`, no `guest` feature): `permute` and
 // `absorb_permute` fall back to `keccak::f1600`, so the alignment dispatch,
@@ -515,6 +633,145 @@ mod tests {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&outb[slot]);
         digest
+    }
+
+    /// As [`shim`] with an aligned digest slot, through `keccak256_cached`
+    /// on the given tables; also returns whether the sponge ran.
+    fn cached_shim(
+        msg: &[u8],
+        in_off: usize,
+        cache_64: &mut [super::CacheEntry<8>],
+        cache_32: &mut [super::CacheEntry<4>],
+    ) -> (bool, [u8; 32]) {
+        let words = (msg.len() + in_off + 8) / 8 + 2;
+        let mut inbuf = vec![0x5A5A_5A5A_5A5A_5A5Au64; words];
+        let inb =
+            unsafe { std::slice::from_raw_parts_mut(inbuf.as_mut_ptr().cast::<u8>(), words * 8) };
+        inb[8 + in_off..8 + in_off + msg.len()].copy_from_slice(msg);
+        let mut lanes = [0u64; 4];
+        let ran = unsafe {
+            super::keccak256_cached(
+                inb.as_ptr().add(8 + in_off),
+                msg.len(),
+                lanes.as_mut_ptr().cast(),
+                cache_64.as_mut_ptr(),
+                cache_32.as_mut_ptr(),
+            )
+        };
+        let mut digest = [0u8; 32];
+        for (i, lane) in lanes.iter().enumerate() {
+            digest[i * 8..i * 8 + 8].copy_from_slice(&lane.to_ne_bytes());
+        }
+        (ran, digest)
+    }
+
+    /// Miss, hit, index collision with a different input (eviction) and the
+    /// evicted key's return, at every digest alignment; then a digest slot
+    /// overlapping the input.
+    fn check_cache<const N: usize>() {
+        let mut cache = vec![super::CacheEntry::<N>::EMPTY; super::CACHE_SLOTS];
+        let zero = [0u64; N];
+        let mut collision = zero;
+        collision[N - 2] = 1;
+        collision[N - 1] = super::CACHE_MULTIPLIER;
+        assert_eq!(super::cache_index(&zero), super::cache_index(&collision));
+        for (key, first_miss) in [
+            (zero, true),
+            (zero, false),
+            (collision, true),
+            (collision, false),
+            (zero, true),
+        ] {
+            let input = unsafe { core::slice::from_raw_parts(key.as_ptr().cast::<u8>(), N * 8) };
+            let expected = reference(input);
+            for offset in 0..8 {
+                let mut output = [0xA5A5_A5A5_A5A5_A5A5u64; 7];
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), 56)
+                };
+                let computed = unsafe {
+                    super::cached_hash(
+                        input.as_ptr(),
+                        bytes.as_mut_ptr().add(8 + offset),
+                        cache.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(computed, first_miss && offset == 0);
+                assert_eq!(&bytes[8 + offset..40 + offset], &expected);
+                for (i, byte) in bytes.iter().enumerate() {
+                    if !(8 + offset..40 + offset).contains(&i) {
+                        assert_eq!(*byte, 0xA5);
+                    }
+                }
+            }
+        }
+
+        let mut input = vec![0x0123_4567_89AB_CDEFu64; N + 2];
+        let original = input.clone();
+        let expected =
+            reference(unsafe { core::slice::from_raw_parts(input.as_ptr().cast::<u8>(), N * 8) });
+        for computed in [true, false] {
+            input.copy_from_slice(&original);
+            let pointer = input.as_mut_ptr().cast::<u8>();
+            assert_eq!(
+                unsafe { super::cached_hash(pointer, pointer.add(3), cache.as_mut_ptr()) },
+                computed
+            );
+            assert_eq!(
+                unsafe { core::slice::from_raw_parts(pointer.add(3), 32) },
+                &expected
+            );
+        }
+    }
+
+    #[test]
+    fn exact_short_hash_cache_matches_sha3() {
+        check_cache::<8>();
+        check_cache::<4>();
+    }
+
+    #[test]
+    fn aligned_word_inputs_hit_on_the_second_call() {
+        let mut cache_64 = vec![super::CacheEntry::<8>::EMPTY; super::CACHE_SLOTS];
+        let mut cache_32 = vec![super::CacheEntry::<4>::EMPTY; super::CACHE_SLOTS];
+        let mut rng = 0x6a09_e667_f3bc_c908u64;
+        for len in [32usize, 64] {
+            for _ in 0..64 {
+                let msg = random_bytes(&mut rng, len);
+                let want = reference(&msg);
+                for expected in [true, false] {
+                    let (ran, digest) = cached_shim(&msg, 0, &mut cache_64, &mut cache_32);
+                    assert_eq!(ran, expected, "len {len}");
+                    assert_eq!(digest, want, "len {len}");
+                }
+            }
+        }
+    }
+
+    /// Only aligned 64- and 32-byte inputs use the tables: every other
+    /// length, and those two lengths at the seven unaligned input offsets,
+    /// run the sponge on every call and leave both tables untouched.
+    #[test]
+    fn other_lengths_and_unaligned_inputs_bypass_the_cache() {
+        let mut cache_64 = vec![super::CacheEntry::<8>::EMPTY; super::CACHE_SLOTS];
+        let mut cache_32 = vec![super::CacheEntry::<4>::EMPTY; super::CACHE_SLOTS];
+        let mut rng = 0x0f1e_2d3c_4b5a_6978u64;
+        for len in (0..=200usize).chain([272, 532]) {
+            let msg = random_bytes(&mut rng, len);
+            let want = reference(&msg);
+            for in_off in 0..8 {
+                if in_off == 0 && (len == 32 || len == 64) {
+                    continue;
+                }
+                for _ in 0..2 {
+                    let (ran, digest) = cached_shim(&msg, in_off, &mut cache_64, &mut cache_32);
+                    assert!(ran, "len {len} in_off {in_off}");
+                    assert_eq!(digest, want, "len {len} in_off {in_off}");
+                }
+            }
+        }
+        assert!(cache_64.iter().all(|entry| entry.live == 0));
+        assert!(cache_32.iter().all(|entry| entry.live == 0));
     }
 
     fn xorshift(s: &mut u64) -> u64 {

@@ -176,10 +176,11 @@ pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: 
         KECCAK_CALLS += 1;
         KECCAK_BYTES += len as u64;
         // `keccak256_into` adds the permutation count where the single-block
-        // case is already separated, so short inputs need no division.
+        // case is already separated, so short inputs need no division; a
+        // call served from the short-input cache runs no permutation.
         KECCAK_UNALIGNED += (bytes as usize & 7 != 0) as u64;
     }
-    keccak::keccak256_into(bytes, len, output);
+    keccak::memoized_keccak256_into(bytes, len, output);
 }
 
 /// Phase hooks for jeth-core's instrumented trie: forward to jolt cycle markers
