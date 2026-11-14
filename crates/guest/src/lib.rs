@@ -175,7 +175,8 @@ pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: 
     {
         KECCAK_CALLS += 1;
         KECCAK_BYTES += len as u64;
-        KECCAK_PERMS += (len / 136) as u64 + 1;
+        // `keccak256_into` adds the permutation count where the single-block
+        // case is already separated, so short inputs need no division.
         KECCAK_UNALIGNED += (bytes as usize & 7 != 0) as u64;
     }
     keccak::keccak256_into(bytes, len, output);

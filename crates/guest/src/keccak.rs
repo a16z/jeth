@@ -261,6 +261,17 @@ unsafe fn store_digest(state: *const u64, out: *mut u8) {
     );
 }
 
+/// Census builds: add this call's `n` Keccak-f permutations to the counter.
+#[inline(always)]
+unsafe fn count_permutations(n: u64) {
+    #[cfg(all(feature = "guest", feature = "keccak-census"))]
+    {
+        super::KECCAK_PERMS += n;
+    }
+    #[cfg(not(all(feature = "guest", feature = "keccak-census")))]
+    let _ = n;
+}
+
 /// Keccak-256 of the `len` bytes at `bytes`, written to the 32 bytes at `out`.
 /// Either pointer may have any alignment; `out` is written only after the
 /// whole input has been read.
@@ -276,6 +287,7 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
     let mut src = bytes;
     let mut rem = len;
     if rem < RATE_BYTES {
+        count_permutations(1);
         // Every possible short length selects the same padding grammar with
         // constant lane counts. The range guard above makes the fallback dead.
         match rem {
@@ -419,6 +431,7 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
         }
         permute(state);
     } else {
+        count_permutations((rem / RATE_BYTES) as u64 + 1);
         // First block: absorbing into the zero state is a copy.
         if src as usize & 7 == 0 {
             copy_words::<false>(state, src.cast(), RATE_WORDS);
