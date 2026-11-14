@@ -245,8 +245,9 @@ impl PrefixCache {
 pub(super) unsafe fn hash_global(bytes: *const u8, len: usize, out: *mut u8) {
     #[cfg(feature = "compute_advice")]
     let hint = {
-        // The interpreted fallback needs no cache search or future knowledge.
-        jolt::AdviceWriter::get().write_u64(0);
+        // Pass 1 hashes plainly and leaves the hint to the planner, which
+        // fills it in when the run has finished.
+        jeth_core::advice::planned::record_prefix(core::slice::from_raw_parts(bytes, len));
         0usize
     };
     #[cfg(not(feature = "compute_advice"))]

@@ -71,6 +71,14 @@ fn run_validation(bytes: &[u8]) -> ValidationResult {
     jolt::end_cycle_tracking("validation");
     keccak_stats("post_validation");
 
+    // Pass 1 with planned trie-prefix hints hands its advice over only now.
+    #[cfg(all(
+        feature = "guest",
+        feature = "compute_advice",
+        feature = "keccak-prefix-cache"
+    ))]
+    jeth_core::advice::planned::flush();
+
     result
 }
 

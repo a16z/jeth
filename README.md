@@ -44,8 +44,9 @@ The native recorder plans which prefixes will be reused and emits cache misses
 after 131,072 eligible calls. Guest storage is capped at 65,536 entries (22 MiB of
 entry payload); a full cache keeps hashing normally. Hint consumption depends
 only on input length, so different buffer alignments cannot change tape order.
-The interpreted `compute_advice` pass emits cache misses and remains correct;
-use the native planner to obtain the row savings.
+The interpreted `compute_advice` pass runs the same planner: it keeps its
+advice words in memory, fills in the prefix hints when validation has finished
+and then writes the tape, so both producers give the same hints.
 
 The feature is disabled by default. On the combined #23–#35 branch, with native
 advice and all other settings held fixed, it reduces live rows from

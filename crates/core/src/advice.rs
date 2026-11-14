@@ -26,7 +26,7 @@ macro_rules! advice_u64 {
         #[cfg(all(target_arch = "riscv64", feature = "compute_advice"))]
         {
             let v: u64 = $body;
-            jolt::AdviceWriter::get().write_u64(v);
+            $crate::advice::write_tape_word(v);
             v
         }
         #[cfg(all(target_arch = "riscv64", not(feature = "compute_advice")))]
@@ -60,6 +60,86 @@ macro_rules! advice_assert_eq {
 }
 
 pub(crate) use {advice_assert_eq, advice_u64};
+
+/// Pass-1 sink of one advice word: straight to the host, or into the planned
+/// tape when trie-prefix hints have to be patched at the end of the run.
+#[cfg(all(target_arch = "riscv64", feature = "compute_advice"))]
+#[inline(always)]
+pub(crate) fn write_tape_word(value: u64) {
+    #[cfg(feature = "keccak-prefix-cache")]
+    planned::write_word(value);
+    #[cfg(not(feature = "keccak-prefix-cache"))]
+    jolt::AdviceWriter::get().write_u64(value);
+}
+
+/// Pass-1 tape with a trie-prefix plan (riscv64 `compute_advice` build with
+/// `keccak-prefix-cache`).
+///
+/// A prefix hint depends on the rest of the run: a sponge state is worth
+/// storing only if the same prefix is hashed again later. The pass-1 guest
+/// therefore keeps its advice words in memory in FIFO order, with a zero
+/// placeholder for every trie-hash hint, lets the planner the native recorder
+/// uses fill the placeholders once validation has finished, and only then
+/// hands the words to the host through the usual advice write. The proven
+/// guest reads the same FIFO as before and checks every hint it uses.
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "compute_advice",
+    feature = "keccak-prefix-cache"
+))]
+pub mod planned {
+    use crate::keccak_prefix_params::{MAX_INPUT_LEN, RATE};
+    use crate::prefix_plan::PrefixPlan;
+    use alloc::vec::Vec;
+
+    struct Recording {
+        bytes: Vec<u8>,
+        prefixes: PrefixPlan,
+    }
+
+    static mut RECORDING: Option<Recording> = None;
+
+    fn slot() -> &'static mut Option<Recording> {
+        // SAFETY: the guest is a single hart without interrupts and no caller
+        // holds this reference across another call into this module.
+        unsafe { &mut *core::ptr::addr_of_mut!(RECORDING) }
+    }
+
+    fn recording() -> &'static mut Recording {
+        slot().get_or_insert_with(|| Recording {
+            bytes: Vec::new(),
+            prefixes: PrefixPlan::new(),
+        })
+    }
+
+    pub(super) fn write_word(value: u64) {
+        recording().bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Reserve the hint word of one eligible trie hash and remember its prefix.
+    pub fn record_prefix(bytes: &[u8]) {
+        assert!((RATE..=MAX_INPUT_LEN).contains(&bytes.len()));
+        let recording = recording();
+        let offset = recording.bytes.len();
+        recording.bytes.extend_from_slice(&0u64.to_le_bytes());
+        recording.prefixes.record(bytes, offset);
+    }
+
+    /// Fill in the hints and write the whole tape to the host. Call once,
+    /// after the last advice site of the run.
+    pub fn flush() {
+        let Some(mut recording) = slot().take() else {
+            return;
+        };
+        recording.prefixes.finish(&mut recording.bytes);
+        let mut writer = jolt::AdviceWriter::get();
+        for word in recording.bytes.chunks_exact(8) {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(word);
+            writer.write_u64(u64::from_le_bytes(bytes));
+        }
+    }
+}
 
 #[cfg(all(feature = "native-advice", not(target_arch = "riscv64")))]
 pub mod native {
@@ -333,7 +413,7 @@ mod hooks {
     #[no_mangle]
     #[inline(always)]
     pub extern "C" fn jeth_advice_write_u64(value: u64) {
-        jolt::AdviceWriter::get().write_u64(value);
+        super::write_tape_word(value);
     }
 
     #[cfg(not(feature = "compute_advice"))]
