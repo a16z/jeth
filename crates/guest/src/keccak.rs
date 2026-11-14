@@ -877,13 +877,7 @@ mod tests {
 #[cfg(all(feature = "guest", feature = "keccak-prefix-cache"))]
 pub(crate) unsafe fn mpt_keccak256_into(bytes: *const u8, len: usize, out: *mut u8) {
     if prefix_eligible(len) {
-        let saved = prefix::hash_global(bytes, len, out);
-        #[cfg(feature = "keccak-census")]
-        {
-            super::KECCAK_PERMS -= saved as u64;
-        }
-        #[cfg(not(feature = "keccak-census"))]
-        let _ = saved;
+        prefix::hash_global(bytes, len, out);
     } else {
         keccak256_into(bytes, len, out);
     }

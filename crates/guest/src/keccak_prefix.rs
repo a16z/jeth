@@ -242,7 +242,7 @@ impl PrefixCache {
 /// The guest is single-hart and the shim never calls itself. Cache ownership is
 /// confined to this function; pointers into the cache never escape it.
 #[cfg(all(feature = "guest", target_arch = "riscv64"))]
-pub(super) unsafe fn hash_global(bytes: *const u8, len: usize, out: *mut u8) -> usize {
+pub(super) unsafe fn hash_global(bytes: *const u8, len: usize, out: *mut u8) {
     #[cfg(feature = "compute_advice")]
     let hint = {
         // The interpreted fallback needs no cache search or future knowledge.
@@ -252,13 +252,15 @@ pub(super) unsafe fn hash_global(bytes: *const u8, len: usize, out: *mut u8) -> 
     #[cfg(not(feature = "compute_advice"))]
     let hint = jolt::AdviceReader::get().read_u64() as usize;
     if hint == 0 {
+        // The plain sponge counts its own permutations.
         super::keccak256_into(bytes, len, out);
-        return 0;
+        return;
     }
     static mut CACHE: Option<PrefixCache> = None;
     let slot = &mut *core::ptr::addr_of_mut!(CACHE);
     let cache = slot.get_or_insert_with(|| PrefixCache::new(MAX_ENTRIES));
-    cache.hash_with_hint(bytes, len, out, hint)
+    let reused = cache.hash_with_hint(bytes, len, out, hint);
+    super::count_permutations((len / RATE + 1 - reused) as u64);
 }
 
 #[cfg(test)]

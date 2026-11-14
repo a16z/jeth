@@ -260,7 +260,8 @@ pub unsafe extern "C" fn jeth_mpt_keccak256(bytes: *const u8, len: usize, output
     {
         KECCAK_CALLS += 1;
         KECCAK_BYTES += len as u64;
-        KECCAK_PERMS += (len / 136) as u64 + 1;
+        // The hash itself adds the permutations it executes, as in
+        // `native_keccak256`; reused prefix blocks run none.
         KECCAK_UNALIGNED += (bytes as usize & 7 != 0) as u64;
     }
     keccak::mpt_keccak256_into(bytes, len, output);
