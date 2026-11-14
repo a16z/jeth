@@ -265,9 +265,9 @@ impl CodeMap {
         #[cfg(feature = "lazy-analysis")]
         {
             let raw: B256IndexMap<Bytes> = codes.map(|(hash, code)| (hash, code.clone())).collect();
-            // At most every witness code is analyzed; reserve once.
+            // Bound the eager hint; analyze and grow only as code is requested.
             let analyzed = RefCell::new(B256IndexMap::with_capacity_and_hasher(
-                raw.len(),
+                raw.len().min(1024),
                 Default::default(),
             ));
             CodeMap::Lazy { raw, analyzed }
@@ -391,6 +391,13 @@ impl WordBloom {
         }
     }
 
+    #[inline]
+    fn accrue_positions(&mut self, positions: &[usize; 3]) {
+        for &position in positions {
+            self.0[position / 64] |= 1u64 << (position % 64);
+        }
+    }
+
     fn accrue_bloom(&mut self, other: &Self) {
         for (dst, src) in self.0.iter_mut().zip(&other.0) {
             *dst |= *src;
@@ -402,6 +409,18 @@ impl WordBloom {
         // accrue_hash places bits in the bloom's byte order on either endianness.
         Bloom::from(unsafe { core::mem::transmute::<[u64; 32], [u8; 256]>(self.0) })
     }
+}
+
+#[inline]
+fn bloom_positions(hash: &B256) -> [usize; 3] {
+    [0, 2, 4].map(|i| {
+        let bit = usize::from(u16::from_be_bytes([hash[i], hash[i + 1]])) & 2047;
+        bit ^ if cfg!(target_endian = "little") {
+            2040
+        } else {
+            1984
+        }
+    })
 }
 
 /// Receipt root + block bloom; `hash_address` supplies `keccak256(address)`
@@ -425,8 +444,10 @@ pub(crate) fn receipt_root_bloom(
             for log in receipt.logs() {
                 logs_bloom.accrue_hash(&hash_address(log.address));
                 for &topic in log.topics() {
-                    let hash = topics.entry(topic).or_insert_with(|| keccak256(topic));
-                    logs_bloom.accrue_hash(hash);
+                    let positions = topics
+                        .entry(topic)
+                        .or_insert_with(|| bloom_positions(&keccak256(topic)));
+                    logs_bloom.accrue_positions(positions);
                 }
             }
             bloom.accrue_bloom(&logs_bloom);
@@ -661,6 +682,62 @@ mod tests {
     use super::*;
     use alloy_consensus::TxType;
     use alloy_primitives::Log;
+
+    #[cfg(feature = "lazy-analysis")]
+    #[test]
+    fn lazy_code_capacity_is_bounded_and_grows_on_demand() {
+        for count in [0, 1, 1023, 1024, 1025, 2049] {
+            let codes: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut key = [0u8; 32];
+                    key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    (
+                        B256::from(key),
+                        Bytes::from(alloc::vec![0x60, (i % 256) as u8, 0]),
+                    )
+                })
+                .collect();
+            let map = CodeMap::build(codes.iter().map(|(hash, bytes)| (*hash, bytes)));
+            let CodeMap::Lazy { raw, analyzed } = &map else {
+                panic!("lazy feature required")
+            };
+            assert_eq!(raw.len(), count);
+            assert!(analyzed.borrow().is_empty());
+            assert!(analyzed.borrow().capacity() <= 1024);
+            for (hash, bytes) in &codes {
+                assert_eq!(map.get(hash).unwrap(), Bytecode::new_raw(bytes.clone()));
+                assert_eq!(map.get(hash).unwrap(), Bytecode::new_raw(bytes.clone()));
+            }
+            assert_eq!(analyzed.borrow().len(), count);
+            assert!(map.get(&B256::repeat_byte(0xff)).is_err());
+        }
+    }
+
+    #[test]
+    fn cached_bloom_positions_match_hash_bits() {
+        for bit in 0..2048u16 {
+            for repeated in [false, true] {
+                let mut bytes = [0u8; 32];
+                for (i, value) in [
+                    bit,
+                    if repeated { bit } else { (bit + 683) & 2047 },
+                    if repeated { bit } else { (bit + 1367) & 2047 },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    bytes[2 * i..2 * i + 2].copy_from_slice(&value.to_be_bytes());
+                }
+                let hash = B256::from(bytes);
+                let mut expected = WordBloom::default();
+                expected.accrue_hash(&hash);
+                let mut actual = WordBloom::default();
+                actual.accrue_positions(&bloom_positions(&hash));
+                actual.accrue_positions(&bloom_positions(&hash));
+                assert_eq!(actual.into_bloom(), expected.into_bloom());
+            }
+        }
+    }
 
     #[test]
     fn direct_receipt_logs_match_canonical_rlp_boundaries() {

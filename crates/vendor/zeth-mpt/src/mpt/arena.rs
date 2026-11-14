@@ -508,7 +508,10 @@ impl<M: Memoization> Node<M> {
 /// The source consists of four initialized aligned words and the destination
 /// has five writable aligned words, with owned scratch slack after the item.
 #[inline(always)]
-unsafe fn write_direct_digest_at<const D: usize>(dst: *mut u64, src: *const u64) {
+unsafe fn write_direct_digest_at<const D: usize, const EMPTY_TAIL: bool>(
+    dst: *mut u64,
+    src: *const u64,
+) {
     let [a, b, c, d] = [
         load_word::<0>(src),
         load_word::<1>(src),
@@ -532,22 +535,54 @@ unsafe fn write_direct_digest_at<const D: usize>(dst: *mut u64, src: *const u64)
         write_volatile(dst.add(1), (a >> (64 - shift)) | (b << shift));
         write_volatile(dst.add(2), (b >> (64 - shift)) | (c << shift));
         write_volatile(dst.add(3), (c >> (64 - shift)) | (d << shift));
-        write_volatile(dst.add(4), d >> (64 - shift));
+        let tail = d >> (64 - shift);
+        // Only sparse plain branches request pre-filled empty tail bytes.
+        // shift is in 8..=56 here; the low shift bits are live digest bytes.
+        let tail = if EMPTY_TAIL {
+            tail | (0x8080808080808080u64 << shift)
+        } else {
+            tail
+        };
+        write_volatile(dst.add(4), tail);
     }
 }
 
 #[inline(always)]
-unsafe fn write_direct_digest(dst: *mut u64, alignment: usize, src: *const u64) {
+unsafe fn write_direct_digest<const EMPTY_TAIL: bool>(
+    dst: *mut u64,
+    alignment: usize,
+    src: *const u64,
+) {
     match alignment {
-        0 => write_direct_digest_at::<0>(dst, src),
-        1 => write_direct_digest_at::<1>(dst, src),
-        2 => write_direct_digest_at::<2>(dst, src),
-        3 => write_direct_digest_at::<3>(dst, src),
-        4 => write_direct_digest_at::<4>(dst, src),
-        5 => write_direct_digest_at::<5>(dst, src),
-        6 => write_direct_digest_at::<6>(dst, src),
-        7 => write_direct_digest_at::<7>(dst, src),
+        0 => write_direct_digest_at::<0, EMPTY_TAIL>(dst, src),
+        1 => write_direct_digest_at::<1, EMPTY_TAIL>(dst, src),
+        2 => write_direct_digest_at::<2, EMPTY_TAIL>(dst, src),
+        3 => write_direct_digest_at::<3, EMPTY_TAIL>(dst, src),
+        4 => write_direct_digest_at::<4, EMPTY_TAIL>(dst, src),
+        5 => write_direct_digest_at::<5, EMPTY_TAIL>(dst, src),
+        6 => write_direct_digest_at::<6, EMPTY_TAIL>(dst, src),
+        7 => write_direct_digest_at::<7, EMPTY_TAIL>(dst, src),
         _ => unreachable!(),
+    }
+}
+
+/// Preserve every byte before cursor and fill only the rest of its scratch
+/// word with empty-item bytes. An aligned cursor needs no tail preparation.
+#[inline(always)]
+fn prime_empty_tail(buf: &mut Scratch, cursor: usize, alignment: usize) {
+    debug_assert_eq!(cursor & 7, alignment);
+    if alignment != 0 {
+        let bits = alignment * 8;
+        let keep = u64::MAX >> (64 - bits);
+        // SAFETY: callers have a cursor within the bounded node encoding;
+        // Scratch is initialized, aligned, and owns the entire containing word.
+        unsafe {
+            let dst = buf.0.as_mut_ptr().add(cursor & !7).cast::<u64>();
+            write_volatile(
+                dst,
+                (read_volatile(dst) & keep) | (0x8080808080808080u64 << bits),
+            );
+        }
     }
 }
 
@@ -560,6 +595,7 @@ fn write_plain_children<M: Memoization, const HEADER: usize>(
     cursor: &mut usize,
     children: &Children<M>,
 ) -> bool {
+    prime_empty_tail(buf, *cursor, HEADER);
     macro_rules! child {
         ($i:literal) => {
             if !write_plain_ref(buf, cursor, children.get($i), (HEADER + $i) & 7) {
@@ -597,21 +633,15 @@ fn write_plain_ref<M: Memoization>(
     let words = match slot {
         Slot::Empty => {
             if alignment == 0 {
-                // SAFETY: position-derived alignment is zero and Scratch has
-                // room for this word. All bytes after this item are overwritten
-                // by later items or excluded from the final hashed prefix.
+                // SAFETY: this aligned word is owned scratch, including its
+                // tail slack. At nonzero alignment the previous step already
+                // filled the remaining word with 0x80 bytes.
                 unsafe {
-                    write_volatile(buf.0.as_mut_ptr().add(*cursor).cast::<u64>(), 0x80);
+                    write_volatile(
+                        buf.0.as_mut_ptr().add(*cursor).cast::<u64>(),
+                        0x8080808080808080,
+                    );
                 }
-            } else if alignment == 1 {
-                // SAFETY: preserve the one preceding byte in an initialized
-                // aligned Scratch word; only future bytes may be clobbered.
-                unsafe {
-                    let dst = buf.0.as_mut_ptr().add(*cursor - 1).cast::<u64>();
-                    write_volatile(dst, (read_volatile(dst) & 0xff) | 0x8000);
-                }
-            } else {
-                buf.0[*cursor] = EMPTY_STRING_CODE;
             }
             *cursor += 1;
             return true;
@@ -620,7 +650,7 @@ fn write_plain_ref<M: Memoization>(
             // SAFETY: checked slot position fixes alignment and bounds;
             // Digest holds four initialized aligned source words.
             unsafe {
-                write_direct_digest(
+                write_direct_digest::<true>(
                     buf.0.as_mut_ptr().add(*cursor & !7).cast(),
                     alignment,
                     digest.as_ptr().cast(),
@@ -665,6 +695,9 @@ fn write_plain_ref<M: Memoization>(
         );
     }
     *cursor += DIGEST_RLP_LENGTH;
+    // The cached-reference writer may clobber its unused tail arbitrarily.
+    // Restore the same empty-tail invariant as the direct digest writer.
+    prime_empty_tail(buf, *cursor, (alignment + 1) & 7);
     true
 }
 
@@ -711,7 +744,7 @@ fn write_dense_ref<M: Memoization, const OFFSET: usize, const ALIGN: usize>(
             // SAFETY: private instantiations have OFFSET = 3 + 33*i,
             // ALIGN = OFFSET modulo eight, and i < 16. Digest is aligned.
             unsafe {
-                write_direct_digest_at::<ALIGN>(
+                write_direct_digest_at::<ALIGN, false>(
                     buf.0.as_mut_ptr().add(OFFSET & !7).cast(),
                     digest.as_ptr().cast(),
                 );
@@ -843,7 +876,11 @@ mod tests {
                 let mut scratch = Scratch::new();
                 scratch.0.fill(0x5a);
                 unsafe {
-                    write_direct_digest(scratch.0.as_mut_ptr().cast(), offset, words.as_ptr());
+                    write_direct_digest::<false>(
+                        scratch.0.as_mut_ptr().cast(),
+                        offset,
+                        words.as_ptr(),
+                    );
                 }
                 assert!(scratch.0[..offset].iter().all(|b| *b == 0x5a));
                 assert_eq!(&scratch.0[offset..offset + 33], expected.as_slice());
@@ -999,6 +1036,82 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod empty_padding_tests {
+    use super::{
+        super::{memoize::Cache, node::Digest},
+        *,
+    };
+    #[test]
+    fn empty_tail_preserves_prefix_and_stays_inside_its_word() {
+        for cursor in (0..40usize).chain([511, 512, 531, 1023, 1024]) {
+            let mut scratch = Scratch::new();
+            scratch.0.fill(0xa5);
+            prime_empty_tail(&mut scratch, cursor, cursor & 7);
+            let end = (cursor + 7) & !7;
+            assert!(scratch.0[..cursor].iter().all(|&b| b == 0xa5));
+            assert!(scratch.0[cursor..end]
+                .iter()
+                .all(|&b| b == EMPTY_STRING_CODE));
+            assert!(scratch.0[end..].iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn padded_digest_preserves_all_live_bytes_and_initializes_empty_tail() {
+        for offset in 0..8usize {
+            for seed in 0..64u8 {
+                let mut bytes = [0u8; 32];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = seed.wrapping_add((i * 7) as u8);
+                }
+                let mut words = [0u64; 4];
+                for i in 0..4 {
+                    words[i] = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                }
+                let mut scratch = Scratch::new();
+                scratch.0.fill(0xa5);
+                unsafe {
+                    write_direct_digest::<true>(
+                        scratch.0.as_mut_ptr().cast(),
+                        offset,
+                        words.as_ptr(),
+                    );
+                }
+                assert!(scratch.0[..offset].iter().all(|&b| b == 0xa5));
+                assert_eq!(scratch.0[offset], DIGEST_ITEM_PREFIX);
+                assert_eq!(&scratch.0[offset + 1..offset + 33], &bytes);
+                let end = offset + 33;
+                let word_end = (end + 7) & !7;
+                assert!(scratch.0[end..word_end]
+                    .iter()
+                    .all(|&b| b == EMPTY_STRING_CODE));
+                assert!(scratch.0[word_end..].iter().all(|&b| b == 0xa5));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_padding_matches_reference_for_every_child_mask() {
+        for mask in 0..=u16::MAX {
+            let mut children = Children::<Cache>::default();
+            for index in 0..16u8 {
+                if mask & (1 << index) != 0 {
+                    *children.slot_mut(index) = Slot::Digest(Digest(B256::from([index; 32])));
+                }
+            }
+            let mut node = Node::Branch(children, Cache::default());
+            let expected = node.rlp_nodes()[0].clone();
+            let mut scratch = Scratch::new();
+            scratch.0.fill(0xa5);
+            node.memoize_arena(&mut scratch);
+            let actual = node.rlp_encoded();
+            assert_eq!(actual.as_slice(), expected.as_ref());
+            assert_eq!(&scratch.0[..actual.len()], actual.as_slice());
         }
     }
 }

@@ -113,6 +113,9 @@ fn decode_node_zc_into<M: Memoization>(
     if try_plain_branch_into(payload, out) {
         return Ok(());
     }
+    if try_leaf_into(source, payload, out) {
+        return Ok(());
+    }
     let items = count_items(payload)?;
     match items {
         // branch node: 17-item node [ v0 ... v15, value ]
@@ -156,6 +159,37 @@ fn decode_node_zc_into<M: Memoization>(
         }
         _ => Err(alloy_rlp::Error::Custom("unexpected list length")),
     }
+}
+
+// Accept only a complete, canonical two-string leaf. Every other payload
+// follows the original parser, retaining its validation and error ordering.
+#[inline]
+fn try_leaf_into<M: Memoization>(
+    source: &Bytes,
+    payload: &[u8],
+    out: &mut MaybeUninit<Node<M>>,
+) -> bool {
+    let mut items = payload;
+    let Ok(compact) = decode_string(&mut items) else {
+        return false;
+    };
+    if compact.is_empty() || compact.len() > 33 || !matches!(compact[0] >> 4, 2 | 3) {
+        return false;
+    }
+    if compact.len() == 33 && compact[0] >> 4 == 3 {
+        return false;
+    }
+    let Ok(value) = decode_string(&mut items) else {
+        return false;
+    };
+    if !items.is_empty() {
+        return false;
+    }
+    let Ok((path, true)) = decode_path(&mut &payload[..]) else {
+        return false;
+    };
+    out.write(Node::Leaf(path, source.slice_ref(value), M::default()));
+    true
 }
 
 /// [`Header::decode`] with the long-form length read byte-wise: alloy copies
@@ -797,6 +831,87 @@ mod tests {
     use super::{super::memoize::Cache, *};
     use alloc::{vec, vec::Vec};
     use alloy_rlp::{Decodable, PayloadView};
+
+    #[test]
+    fn leaf_fast_path_checks_flags_headers_and_exact_consumption() {
+        for length in [1, 2, 31, 32, 33] {
+            for first in 0..=255u8 {
+                let mut path = vec![0x55; length];
+                path[0] = first;
+                let path_item = alloy_rlp::encode(path.as_slice());
+                for value_len in [0, 1, 55, 56, 64] {
+                    let value = vec![0xa5; value_len];
+                    let mut payload = path_item.clone();
+                    payload.extend(alloy_rlp::encode(value.as_slice()));
+                    for extra in [false, true] {
+                        let mut data = payload.clone();
+                        if extra {
+                            data.push(EMPTY_STRING_CODE);
+                        }
+                        let source = Bytes::from(data);
+                        let mut slot = MaybeUninit::new(Node::<Cache>::Null);
+                        let accepted = try_leaf_into(&source, &source, &mut slot);
+                        assert_eq!(
+                            accepted,
+                            !extra
+                                && matches!(first >> 4, 2 | 3)
+                                && !(length == 33 && first >> 4 == 3)
+                        );
+                        let actual = unsafe { slot.assume_init() };
+                        if accepted {
+                            let mut encoded = Vec::new();
+                            Header {
+                                list: true,
+                                payload_length: source.len(),
+                            }
+                            .encode(&mut encoded);
+                            encoded.extend_from_slice(&source);
+                            let expected =
+                                alloy_rlp::decode_exact::<Node<Cache>>(&encoded).unwrap();
+                            assert_eq!(actual, expected);
+                        } else {
+                            assert!(matches!(actual, Node::Null));
+                        }
+                    }
+                }
+            }
+        }
+        for payload in [
+            vec![0x81, 0x20, 0x80],
+            vec![0x20, 0x81, 0x01],
+            vec![0x20, 0xc0],
+            vec![0x20, 0xb8, 0x38],
+        ] {
+            let source = Bytes::from(payload);
+            let mut slot = MaybeUninit::new(Node::<Cache>::Null);
+            assert!(!try_leaf_into(&source, &source, &mut slot));
+            assert!(matches!(unsafe { slot.assume_init() }, Node::Null));
+        }
+    }
+
+    #[test]
+    fn oversized_leaf_keeps_original_rejection() {
+        let mut compact = vec![0x55; 33];
+        compact[0] = 0x30;
+        let mut payload = alloy_rlp::encode(compact.as_slice());
+        payload.push(EMPTY_STRING_CODE);
+        let mut encoded = Vec::new();
+        Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut encoded);
+        encoded.extend_from_slice(&payload);
+        let source = Bytes::from(encoded);
+        let actual = std::panic::catch_unwind(|| {
+            let mut slot = MaybeUninit::<Node<Cache>>::uninit();
+            decode_node_zc_exact_into(&source, &mut slot)
+        });
+        let reference =
+            std::panic::catch_unwind(|| alloy_rlp::decode_exact::<Node<Cache>>(&source));
+        assert!(actual.is_err());
+        assert!(reference.is_err());
+    }
 
     #[test]
     fn plain_branch_recognition_checks_every_child() {

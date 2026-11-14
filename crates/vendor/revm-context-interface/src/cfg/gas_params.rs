@@ -564,12 +564,18 @@ impl GasParams {
     #[inline]
     pub fn memory_cost(&self, len: usize) -> u64 {
         let len = len as u64;
+        let square = len.saturating_mul(len);
+        let reduction = self.get(GasId::memory_quadratic_reduction());
+        // Preserve configurable gas tables and the saturating square. The
+        // standard divisor is a power of two, so its quotient needs no divide.
+        let quadratic = if reduction == 512 {
+            square >> 9
+        } else {
+            square.saturating_div(reduction)
+        };
         self.get(GasId::memory_linear_cost())
             .saturating_mul(len)
-            .saturating_add(
-                (len.saturating_mul(len))
-                    .saturating_div(self.get(GasId::memory_quadratic_reduction())),
-            )
+            .saturating_add(quadratic)
     }
 
     /// Initcode word cost
@@ -1317,6 +1323,56 @@ impl GasId {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn memory_quotient_specialization_preserves_saturation_and_overrides() {
+        let mut lengths = vec![
+            0usize,
+            1,
+            31,
+            32,
+            511,
+            512,
+            513,
+            u32::MAX as usize,
+            (u32::MAX as usize).saturating_add(1),
+            usize::MAX,
+        ];
+        let mut seed = 0x4ad9_b2c1_8073_6ef5u64;
+        for _ in 0..256 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lengths.push(seed as usize);
+        }
+        for linear in [0, 1, 3, u64::MAX] {
+            for reduction in [1, 2, 511, 512, 513, u64::MAX] {
+                let mut params = GasParams::default();
+                params.override_gas(
+                    [
+                        (GasId::memory_linear_cost(), linear),
+                        (GasId::memory_quadratic_reduction(), reduction),
+                    ]
+                    .into_iter(),
+                );
+                for &len in &lengths {
+                    let n = len as u64;
+                    let expected = linear
+                        .saturating_mul(n)
+                        .saturating_add(n.saturating_mul(n).saturating_div(reduction));
+                    assert_eq!(params.memory_cost(len), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn memory_quotient_zero_divisor_keeps_original_panic() {
+        let mut params = GasParams::default();
+        params.override_gas([(GasId::memory_quadratic_reduction(), 0)].into_iter());
+        let _ = params.memory_cost(0);
+    }
 
     #[cfg(test)]
     mod log2floor_tests {
