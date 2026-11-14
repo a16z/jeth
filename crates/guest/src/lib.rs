@@ -35,6 +35,12 @@ fn keccak_stats(label: &str) {
             KECCAK_PERMS,
             KECCAK_UNALIGNED
         );
+        #[cfg(feature = "keccak-prefix-audit")]
+        jolt::println!(
+            "prefix-audit[{}]: checked={}",
+            label,
+            keccak::PREFIX_AUDITED
+        );
     }
 }
 #[cfg(not(all(feature = "guest", feature = "keccak-census")))]

@@ -13,6 +13,9 @@ edition = "2021"
 bn254-pairing-residue = ["jeth-core/bn254-pairing-residue"]
 # Bounded cache of guest-computed trie-hash prefixes; advice is checked.
 keccak-prefix-cache = ["jeth-core/keccak-prefix-cache"]
+# Test build only: every trie hash served through the prefix cache is also
+# computed by the plain sponge and the two digests must be equal.
+keccak-prefix-audit = ["keccak-prefix-cache"]
 default = ["keccak-census", "keccak-prefix-cache"]
 guest = ["jeth-core/code-library"]
 # Keccak census: per-call counters + `keccak[phase]` println lines in the

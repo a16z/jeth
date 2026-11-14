@@ -877,11 +877,30 @@ mod tests {
 #[cfg(all(feature = "guest", feature = "keccak-prefix-cache"))]
 pub(crate) unsafe fn mpt_keccak256_into(bytes: *const u8, len: usize, out: *mut u8) {
     if prefix_eligible(len) {
+        // Audit builds hash the input with the plain sponge first (the digest
+        // slot is written only afterwards) and require the same digest.
+        #[cfg(feature = "keccak-prefix-audit")]
+        let plain = {
+            let mut plain = [0u64; DIGEST_WORDS];
+            keccak256_into(bytes, len, plain.as_mut_ptr().cast());
+            plain
+        };
         prefix::hash_global(bytes, len, out);
+        #[cfg(feature = "keccak-prefix-audit")]
+        {
+            let mut served = [0u64; DIGEST_WORDS];
+            core::ptr::copy_nonoverlapping(out, served.as_mut_ptr().cast::<u8>(), 32);
+            assert!(served == plain, "trie hash differs from the plain sponge");
+            PREFIX_AUDITED += 1;
+        }
     } else {
         keccak256_into(bytes, len, out);
     }
 }
+
+/// Audit builds: trie hashes checked against the plain sponge so far.
+#[cfg(all(feature = "guest", feature = "keccak-prefix-audit"))]
+pub(crate) static mut PREFIX_AUDITED: u64 = 0;
 
 #[cfg(feature = "keccak-prefix-cache")]
 pub(crate) fn prefix_eligible(len: usize) -> bool {

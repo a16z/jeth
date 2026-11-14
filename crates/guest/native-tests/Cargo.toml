@@ -21,6 +21,7 @@ publish = false
 [features]
 # Bounded cache of guest-computed trie-hash prefixes; advice is checked.
 keccak-prefix-cache = []
+keccak-prefix-audit = []
 compute_advice = []
 guest = []
 keccak-census = []

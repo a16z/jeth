@@ -311,6 +311,153 @@ mod tests {
         assert!(reused > 512);
     }
 
+    /// The message family of the planner replay above with its planned hints.
+    fn planned_messages() -> (Vec<Vec<u8>>, Vec<u64>) {
+        let mut plan = crate::prefix_plan::PrefixPlan::new();
+        let mut tape = Vec::new();
+        let mut messages = Vec::new();
+        for n in 0..512usize {
+            let len = RATE + (n * 53) % (MAX_INPUT_LEN - RATE + 1);
+            let mut message = vec![0u8; len];
+            for (i, byte) in message.iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(37) + (n % (3 + i / RATE))) as u8;
+            }
+            let offset = tape.len();
+            tape.extend_from_slice(&0u64.to_le_bytes());
+            plan.record(&message, offset);
+            messages.push(message);
+        }
+        plan.finish(&mut tape);
+        let hints = tape
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        (messages, hints)
+    }
+
+    struct Replay {
+        cache: PrefixCache,
+        completed: usize,
+        reused: usize,
+    }
+
+    /// Hashes `messages` in order with `hints` as the advice tape, dispatching
+    /// as the guest does (a zero hint is the plain sponge). Stops at the first
+    /// hash the guest would not complete: a hint the cache rejects, or a read
+    /// past the end of the tape. Every completed digest is compared with the
+    /// independent hash outside the unwind boundary, so a wrong digest fails
+    /// the test instead of counting as a rejection.
+    fn replay(messages: &[Vec<u8>], hints: &[u64]) -> Replay {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut state = Replay {
+            cache: PrefixCache::new(MAX_ENTRIES),
+            completed: 0,
+            reused: 0,
+        };
+        for (n, message) in messages.iter().enumerate() {
+            let Some(&hint) = hints.get(n) else {
+                break;
+            };
+            let mut words = vec![0u64; message.len().div_ceil(8) + 2];
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8)
+            };
+            let bytes = &mut bytes[n % 8..];
+            bytes[..message.len()].copy_from_slice(message);
+            let mut output = [0u64; 4];
+            let out = output.as_mut_ptr().cast::<u8>();
+            let cache = &mut state.cache;
+            let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+                if hint == 0 {
+                    super::super::keccak256_into(bytes.as_ptr(), message.len(), out);
+                    0
+                } else {
+                    cache.hash_with_hint(bytes.as_ptr(), message.len(), out, hint as usize)
+                }
+            }));
+            let Ok(reused) = outcome else {
+                break;
+            };
+            let digest: Vec<_> = output.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!(
+                digest.as_slice(),
+                Keccak256::digest(message).as_slice(),
+                "digest of message {n}"
+            );
+            state.completed += 1;
+            state.reused += reused;
+        }
+        state
+    }
+
+    #[test]
+    fn empty_plan_hashes_every_message_plainly() {
+        let (messages, hints) = planned_messages();
+        let outcome = replay(&messages, &vec![0; hints.len()]);
+        assert_eq!(outcome.completed, messages.len());
+        assert_eq!((outcome.reused, outcome.cache.entries.len()), (0, 0));
+    }
+
+    #[test]
+    fn truncated_plan_stops_at_the_missing_hint() {
+        let (messages, hints) = planned_messages();
+        for keep in [0, 1, hints.len() / 2, hints.len() - 1] {
+            assert_eq!(replay(&messages, &hints[..keep]).completed, keep);
+        }
+    }
+
+    #[test]
+    fn hint_naming_another_prefix_of_equal_length_is_rejected() {
+        let (messages, hints) = planned_messages();
+        let honest = replay(&messages, &hints);
+        assert_eq!(honest.completed, messages.len());
+        assert!(honest.reused > 512);
+        let depth = |id: u64| honest.cache.entries[id as usize - 1].depth;
+        let mut tried = 0;
+        for (n, &hint) in hints.iter().enumerate() {
+            let id = hint & 0xffff_ffff;
+            if id == 0 {
+                continue;
+            }
+            // An entry stored earlier (smaller ID) holds a different prefix of
+            // the same number of blocks: the planner stores each prefix once.
+            let Some(other) = (1..id).rev().find(|&other| depth(other) == depth(id)) else {
+                continue;
+            };
+            let mut forged = hints.clone();
+            forged[n] = (hint & !0xffff_ffff) | other;
+            assert_eq!(replay(&messages, &forged).completed, n, "hint {n}");
+            tried += 1;
+            if tried == 32 {
+                break;
+            }
+        }
+        assert!(tried >= 8);
+    }
+
+    #[test]
+    fn corrupted_hints_abort_or_leave_every_digest_intact() {
+        let (messages, hints) = planned_messages();
+        let mut aborted = 0;
+        for n in (0..hints.len()).step_by(7) {
+            for forged_hint in [
+                hints[n] ^ 1,
+                hints[n] ^ (1 << 32),
+                hints[n] ^ (7 << 32),
+                hints[n] | 0xffff_ffff,
+                hints[n].wrapping_add(1 << 20),
+                u64::MAX,
+            ] {
+                let mut forged = hints.clone();
+                forged[n] = forged_hint;
+                // `replay` fails on any wrong digest; a rejected hint only
+                // shortens the run.
+                aborted += usize::from(replay(&messages, &forged).completed < messages.len());
+            }
+        }
+        assert!(aborted > 0);
+    }
+
     fn run(cache: &mut PrefixCache, msg: &[u8], hint: Option<usize>) -> ([u8; 32], usize) {
         let mut words = vec![0u64; msg.len().div_ceil(8) + 1];
         let bytes = unsafe {
