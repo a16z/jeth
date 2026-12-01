@@ -1,15 +1,15 @@
 ## Contributing flow
 
-branch → PR → CI green (`.github/workflows/ci.yml`) → merge; no direct pushes to main.
+branch → PR → `pr-ci` green → merge; no direct pushes to main.
 The repository's home is `a16z/jeth`: open pull requests there as drafts, and merge one only
 with the owner's explicit authorization.
 
-CI: first-party rustfmt, Clippy (default features, `--all-features`, then each crate alone),
-`cargo nextest run --workspace` (Jolt is a public git dependency pinned by rev), typos,
-and Python lint. The workspace test run builds default features only: tests that compile
-only with a cargo feature run in the `features` matrix of `ci.yml`, one job per entry
-(`name`, and the `args` passed to `cargo nextest run`). A PR that adds such tests adds
-their entry.
+PRs to `main` run first-party rustfmt, Python lint and spelling in `pr-ci.yml`.
+Pushes to `main` run Clippy (default features, `--all-features`, then each crate alone),
+host and architecture tests, and the native advice build in `ci.yml`. The workspace test
+run builds default features only. Tests that compile only with a cargo feature run in the
+`features` matrix, one job per entry (`name` and the `args` passed to `cargo nextest run`).
+A PR that adds such tests adds their entry.
 `~/.git-hooks/pre-commit` runs Clippy with `-D warnings` and the workspace lint
 policy; its repository hook runs the Python gate when Python or lint config is staged.
 

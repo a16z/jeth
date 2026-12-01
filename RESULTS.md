@@ -380,17 +380,10 @@ just jeth cycles compare <base>/cycles.json <head>/cycles.json
   revisions in one checkout, one after the other, with the harness binary copied out of
   `target/`, as `cycles.yml` does; `guest_elf_sha256` is then comparable as well.
 
-`.github/workflows/cycles.yml` runs the harness on every pull request (the merge commit, then
-its base) and on every push to main, and writes the table to the job summary and the `cycles`
-artifact. It only reports; nothing gates on it.
-
-- To gate on a threshold, give `jeth cycles compare` a flag that exits nonzero above a chosen
-  total Δ %, and add the `cycles` job to the `needs` of the `ci` job in `ci.yml`.
-- To post the table as a sticky pull-request comment, add a second workflow triggered by
-  `workflow_run` on `Cycles` that downloads the `cycles` artifact and posts its markdown with
-  `pull-requests: write`. That workflow must not check out or run pull-request code, and must
-  treat the artifact as untrusted text. `cycles.yml` keeps its read-only token because it runs
-  the pull request's code.
+The Cycles workflow reports the new commit on each push to `main`. For a comparison,
+run Cycles manually, select the branch or tag to measure, and supply a full `base_sha`
+from this repository. Both modes write their results to the job summary and the
+`cycles` artifact.
 
 ## Notes & caveats
 
