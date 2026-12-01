@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
 
@@ -14,35 +12,13 @@ permissions:
   contents: read
 
 jobs:
-  fmt:
-    name: rustfmt
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: "1.95"
-          components: rustfmt
-      # rustfmt directly: covers the crates/guest workspace too and
-      # needs no dependency fetch (vendor/ is upstream code and is excluded).
-      - name: rustfmt --check
-        run: |
-          git ls-files 'crates/*.rs' ':!crates/vendor/**' \
-            | xargs rustfmt --check --edition 2021
-
-      - if: always()
-        run: echo "rustfmt wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
-
   clippy:
     name: clippy
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
+    timeout-minutes: 45
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
@@ -51,7 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all --all-targets -q --message-format=short -- -D warnings
       # The run above compiles only the default features and the `cfg(not(feature))`
       # branches; this one compiles the code every other feature gates.
@@ -65,17 +40,14 @@ jobs:
           for crate in $crates; do
             cargo clippy -p "$crate" --all-targets -q --message-format=short -- -D warnings
           done
-      - if: always()
-        run: echo "clippy wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   test:
     name: host unit tests
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 60 }}
+    timeout-minutes: 60
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
@@ -86,18 +58,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo nextest run --workspace --locked --no-fail-fast
-      - if: always()
-        run: echo "test wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   features:
     # `test` builds the default features, so a test that compiles only with a
-    # cargo feature never runs there. Each entry runs one such feature set in
-    # its own job, beside `test` and outside its pull-request cap.
+    # cargo feature never runs there.
     name: feature tests (${{ matrix.name }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 60 }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -115,7 +83,6 @@ jobs:
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
@@ -127,10 +94,7 @@ jobs:
         with:
           key: ${{ matrix.name }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo nextest run --locked --no-fail-fast ${{ matrix.args }}
-      - if: always()
-        run: echo "feature tests (${{ matrix.name }}) wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   recorder:
     # crates/native-advice is a member of the guest's workspace (crates/guest), outside
@@ -139,11 +103,10 @@ jobs:
     # native binary.
     name: native advice recorder
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 30 }}
+    timeout-minutes: 30
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
@@ -152,10 +115,7 @@ jobs:
         with:
           workspaces: crates/guest
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked -q --message-format=short --manifest-path crates/native-advice/Cargo.toml
-      - if: always()
-        run: echo "recorder wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   riscv64:
     # The riscv64-only containing-word accesses (inline-asm loads/stores) in the
@@ -163,7 +123,7 @@ jobs:
     # their lib tests on riscv64 Linux under qemu (optimized, assertions on).
     name: riscv64 vendored tests (qemu)
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 30 }}
+    timeout-minutes: 30
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C link-self-contained=yes -C target-feature=+crt-static
@@ -171,7 +131,6 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
       CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
     steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
@@ -191,7 +150,6 @@ jobs:
             crates/vendor/zeth-mpt
             crates/guest/native-tests
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: lib tests (riscv64gc-unknown-linux-musl)
         run: |
           run() {
@@ -207,40 +165,3 @@ jobs:
             --target riscv64gc-unknown-linux-musl \
             --manifest-path crates/vendor/revm-interpreter/Cargo.toml \
             --features push-jump-fusion
-      - if: always()
-        run: echo "riscv64 wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
-
-  typos:
-    name: typos
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
-
-      - if: always()
-        run: echo "typos wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
-
-  lint:
-    name: python lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: scripts/lint/python.sh
-      - if: always()
-        run: echo "python lint wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
-
-  ci:
-    # always(), not !cancelled(): a skipped required check counts as passing, and
-    # a cancelled run must still reach the exit 1 below.
-    if: always()
-    needs: [fmt, clippy, test, features, recorder, riscv64, typos, lint]
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
-        run: exit 1
