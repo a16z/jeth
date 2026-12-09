@@ -114,6 +114,11 @@ binary!(eq, EQ, |a: U256, b: &mut U256| *b =
     U256::from(super::bitwise::equal_word(&a, b)));
 binary!(bitand, AND, |a: U256, b: &mut U256| *b = a & *b);
 binary!(bitor, OR, |a: U256, b: &mut U256| *b = a | *b);
+binary!(bitxor, XOR, |a: U256, b: &mut U256| *b = a ^ *b);
+binary!(slt, SLT, |a: U256, b: &mut U256| *b =
+    U256::from(super::bitwise::signed_less_word(&a, b)));
+binary!(sgt, SGT, |a: U256, b: &mut U256| *b =
+    U256::from(super::bitwise::signed_less_word(b, &a)));
 binary!(
     shl,
     SHL,
@@ -432,6 +437,25 @@ pub(crate) fn caller<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
         .caller_address()
         .into_word()
         .into();
+    if !stack.unwrap_or(&mut context.interpreter.stack).push(value) {
+        return fail::<LOCAL, _>(
+            context.interpreter,
+            *remaining,
+            InstructionResult::StackOverflow,
+        );
+    }
+    Flow::Continue(ip)
+}
+
+#[inline(always)]
+pub(crate) fn callvalue<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, W>,
+    remaining: &mut u64,
+    stack: Option<&mut W::Stack>,
+) -> Flow {
+    charge!(context, remaining, CALLVALUE);
+    let value = context.interpreter.input.call_value();
     if !stack.unwrap_or(&mut context.interpreter.stack).push(value) {
         return fail::<LOCAL, _>(
             context.interpreter,

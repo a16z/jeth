@@ -33,6 +33,7 @@ macro_rules! cached_dispatch {
     (memory::mload, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure mload, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (memory::mstore, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure mstore, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (system::caller, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure caller, $ip, $interpreter, $host, $remaining, $stack, $table) };
+    (system::callvalue, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure callvalue, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (system::calldatasize, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure calldatasize, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (system::returndatasize, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure returndatasize, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (system::gas, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure gas, $ip, $interpreter, $host, $remaining, $stack, $table) };
@@ -49,6 +50,9 @@ macro_rules! cached_dispatch {
     (bitwise::iszero, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure iszero, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (bitwise::bitand, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure bitand, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (bitwise::bitor, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure bitor, $ip, $interpreter, $host, $remaining, $stack, $table) };
+    (bitwise::bitxor, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure bitxor, $ip, $interpreter, $host, $remaining, $stack, $table) };
+    (bitwise::slt, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure slt, $ip, $interpreter, $host, $remaining, $stack, $table) };
+    (bitwise::sgt, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure sgt, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (bitwise::not, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure not, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (bitwise::shl, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure shl, $ip, $interpreter, $host, $remaining, $stack, $table) };
     (bitwise::shr, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => { cached_dispatch!(@pure shr, $ip, $interpreter, $host, $remaining, $stack, $table) };
@@ -568,11 +572,14 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         DIV => arithmetic::div,
         SIGNEXTEND => arithmetic::signextend,
         SLT => bitwise::slt,
+        SGT => bitwise::sgt,
         OR => bitwise::bitor,
+        XOR => bitwise::bitxor,
         NOT => bitwise::not,
         SHL => bitwise::shl,
         SHR => bitwise::shr,
         CALLER => system::caller,
+        CALLVALUE => system::callvalue,
         CALLDATALOAD => system::calldataload,
         CALLDATASIZE => system::calldatasize,
         RETURNDATASIZE => system::returndatasize,
@@ -782,6 +789,54 @@ mod tests {
             result = Some(actual);
         }
         result.unwrap()
+    }
+
+    #[test]
+    fn signed_compare_xor_and_callvalue_kernels_match_plain() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let words = [
+            U256::ZERO,
+            U256::from(1),
+            U256::MAX,
+            U256::from_limbs([0, 0, 0, 1 << 63]),
+            U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, i64::MAX as u64]),
+            U256::from_limbs([1, 0, 0, 1 << 63]),
+            U256::from_limbs([0, 1, 0, 0]),
+        ];
+        for opcode in [SLT, SGT, XOR] {
+            for a in words {
+                for b in words {
+                    for gas in 0..=4 {
+                        compare_cached_values_at(
+                            &[opcode, STOP],
+                            gas,
+                            &[a, b],
+                            SpecId::OSAKA,
+                            false,
+                            0,
+                        );
+                    }
+                }
+            }
+            for height in [0, 1] {
+                let values = vec![U256::from(2); height];
+                compare_cached_values_at(&[opcode, STOP], 100, &values, SpecId::OSAKA, false, 0);
+            }
+        }
+        for height in [0, 1, 1023, 1024] {
+            let values = vec![U256::from(2); height];
+            for gas in 0..=3 {
+                compare_cached_values_at(
+                    &[CALLVALUE, STOP],
+                    gas,
+                    &values,
+                    SpecId::OSAKA,
+                    false,
+                    0,
+                );
+            }
+        }
     }
 
     #[test]

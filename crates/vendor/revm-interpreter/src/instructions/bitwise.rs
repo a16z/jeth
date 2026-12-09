@@ -98,6 +98,19 @@ pub(crate) fn less_word(left: &U256, right: &U256) -> bool {
     }
 }
 
+// Two's-complement ordering: the high limbs decide as signed integers when they
+// differ; equal high limbs mean equal signs, where the unsigned order is the answer.
+#[inline(always)]
+pub(crate) fn signed_less_word(left: &U256, right: &U256) -> bool {
+    let a = left.as_limbs()[3];
+    let b = right.as_limbs()[3];
+    if a != b {
+        (a as i64) < (b as i64)
+    } else {
+        less_word(left, right)
+    }
+}
+
 /// Implements the CLZ instruction - count leading zeros.
 pub fn clz<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
@@ -309,6 +322,29 @@ mod tests {
         InstructionContext, Interpreter,
     };
     use primitives::{hardfork::SpecId, uint, U256};
+
+    #[test]
+    fn signed_less_word_matches_signed_comparison() {
+        use crate::instructions::i256::i256_cmp;
+        use core::cmp::Ordering;
+        let limbs = [0u64, 1, i64::MAX as u64, 1 << 63, (1 << 63) + 1, u64::MAX];
+        for &high_a in &limbs {
+            for &high_b in &limbs {
+                for &low_a in &limbs {
+                    for &low_b in &limbs {
+                        let a = U256::from_limbs([low_a, 0, low_b, high_a]);
+                        let b = U256::from_limbs([low_b, low_a, 0, high_b]);
+                        let order = i256_cmp(&a, &b);
+                        assert_eq!(super::signed_less_word(&a, &b), order == Ordering::Less);
+                        assert_eq!(super::signed_less_word(&b, &a), order == Ordering::Greater);
+                    }
+                }
+            }
+        }
+        assert!(super::signed_less_word(&U256::MAX, &U256::ZERO));
+        assert!(!super::signed_less_word(&U256::ZERO, &U256::MAX));
+        assert!(!super::signed_less_word(&U256::ZERO, &U256::ZERO));
+    }
 
     #[test]
     fn equality_limb_shortcut_matches_full_width_reference() {
