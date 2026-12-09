@@ -10,6 +10,7 @@ use ark_ff::{BigInt, PrimeField, Zero};
 mod residue;
 use reth_evm::revm::precompile::PrecompileHalt;
 
+mod affine;
 #[path = "bn254_pairing/generator.rs"]
 mod generator;
 
@@ -86,7 +87,7 @@ fn read_g2(bytes: &[u8]) -> Result<G2Affine, PrecompileHalt> {
         return Ok(G2Affine::identity());
     }
     let p = G2Affine::new_unchecked(x, y);
-    if !p.is_on_curve() || !p.is_in_correct_subgroup_assuming_on_curve() {
+    if !p.is_on_curve() || !affine::in_subgroup(&p) {
         return Err(PrecompileHalt::Bn254AffineGFailedToCreate);
     }
     Ok(p)
@@ -108,7 +109,7 @@ impl Cache {
         if !needed || point.is_zero() {
             return Ok(None);
         }
-        let prepared = Prepared::from(point);
+        let prepared = affine::prepare(&point).unwrap_or_else(|| Prepared::from(point));
         let entry = Entry {
             bytes: *bytes,
             prepared: prepared.clone(),
