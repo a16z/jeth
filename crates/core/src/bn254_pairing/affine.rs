@@ -146,11 +146,25 @@ fn line(t: &G2Affine, q: &G2Affine, lines: &mut Vec<EllCoeff<Config>>) -> Option
     Some(G2Affine::new_unchecked(x, slope * (t.x - x) - t.y))
 }
 
+/// An addition step of the Miller loop: [`line`] for two points the loop
+/// holds as different. Nothing when their abscissas are equal: the points are
+/// then equal or opposite and have no chord, and [`line`] alone would take
+/// the tangent of equal points, which is the line of a doubling step. No
+/// point of G2 reaches this case; the check makes that independent of the
+/// caller.
+fn chord(t: &G2Affine, q: &G2Affine, lines: &mut Vec<EllCoeff<Config>>) -> Option<G2Affine> {
+    if t.x == q.x {
+        return None;
+    }
+    line(t, q, lines)
+}
+
 /// The Miller-loop lines of a finite point of G2, in the order the library's
 /// preparation emits them. Each line is the library's line divided by its
 /// coefficient at y, a nonzero element of Fq2, and the final exponentiation
 /// sends such factors to one, so every pairing check decides as before.
-/// Nothing when a step is degenerate: the caller then uses the library.
+/// Nothing when a step is degenerate (a doubling with no finite sum, or an
+/// addition of two points with one abscissa): the caller then uses the library.
 pub(super) fn prepare(point: &G2Affine) -> Option<G2Prepared<Config>> {
     let mut lines = Vec::with_capacity(Config::ATE_LOOP_COUNT.len() + 24);
     let negative = -*point;
@@ -158,8 +172,8 @@ pub(super) fn prepare(point: &G2Affine) -> Option<G2Prepared<Config>> {
     for bit in Config::ATE_LOOP_COUNT.iter().rev().skip(1) {
         r = line(&r, &r, &mut lines)?;
         match *bit {
-            1 => r = line(&r, point, &mut lines)?,
-            -1 => r = line(&r, &negative, &mut lines)?,
+            1 => r = chord(&r, point, &mut lines)?,
+            -1 => r = chord(&r, &negative, &mut lines)?,
             _ => {}
         }
     }
@@ -169,8 +183,8 @@ pub(super) fn prepare(point: &G2Affine) -> Option<G2Prepared<Config>> {
         r.y = -r.y;
     }
     q2.y = -q2.y;
-    r = line(&r, &q1, &mut lines)?;
-    let _ = line(&r, &q2, &mut lines)?;
+    r = chord(&r, &q1, &mut lines)?;
+    let _ = chord(&r, &q2, &mut lines)?;
     Some(G2Prepared {
         ell_coeffs: lines,
         infinity: false,
@@ -221,6 +235,37 @@ mod tests {
             assert_eq!(lines.ell_coeffs.len(), 87);
             assert_eq!(Bn254::multi_pairing([p], [lines]), Bn254::pairing(p, q));
         }
+    }
+
+    #[test]
+    fn addition_step_refuses_equal_abscissas() {
+        let g = G2Affine::generator();
+        let twice = add(g, g);
+        let mut lines = Vec::new();
+        assert!(chord(&g, &g, &mut lines).is_none());
+        assert!(chord(&g, &-g, &mut lines).is_none());
+        assert!(lines.is_empty());
+        // The doubling step still takes the tangent of the same pair.
+        assert_eq!(line(&g, &g, &mut lines), Some(twice));
+        assert_eq!(lines.len(), 1);
+        // Different abscissas: the chord, and the line `line` gives.
+        let mut direct = Vec::new();
+        let sum = chord(&g, &twice, &mut lines);
+        assert_eq!(sum, line(&g, &twice, &mut direct));
+        assert_eq!(sum, Some(add(g, twice)));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], direct[0]);
+    }
+
+    #[test]
+    fn preparation_refuses_a_point_with_a_degenerate_addition_step() {
+        // (0, 1) has order three on y² = x³ + 1: its tangent is horizontal, so
+        // twice the point is its opposite. The step formulas do not read the
+        // curve constant, so the running point is this point or its opposite
+        // at every step and the first addition step meets equal abscissas.
+        let point = G2Affine::new_unchecked(Fq2::ZERO, Fq2::ONE);
+        assert_eq!(add(point, point), -point);
+        assert!(prepare(&point).is_none());
     }
 
     #[test]
