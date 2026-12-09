@@ -2,7 +2,7 @@
 //! the guest checks every byte of its prefix before using it. No state or digest
 //! supplied by the prover is trusted. A full cache simply stops admitting entries.
 
-use super::{absorb_permute, copy_words, merge_final_block, permute, store_digest};
+use super::{absorb_permute, copy_words, merge_final_block, permute, permute_final, store_digest};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -233,7 +233,7 @@ impl PrefixCache {
             };
         }
         merge_final_block::<true>(state, bytes.add(depth * RATE), len % RATE);
-        permute(state);
+        permute_final(state);
         store_digest(state, out);
         reused
     }

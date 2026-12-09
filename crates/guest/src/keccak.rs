@@ -8,7 +8,9 @@
 //! 8-aligned middle blocks read straight from the caller's memory. The first
 //! block of every message is written into the still-zero rate lanes, and the
 //! padded final block is XORed lane-wise into the state by the shim itself;
-//! both then run the plain permutation.
+//! both then run the plain permutation. The last permutation of a message is
+//! the digest-only variant (funct3 2, `Keccak256FinalPermutation`): it leaves
+//! only the four digest lanes valid, which is all [`store_digest`] reads.
 //!
 //! Row discipline (one Jolt row per RV64 instruction, sub-word accesses expand
 //! to 4–9 rows, misaligned `LD`/`SD` trap): every memory access below is an
@@ -100,6 +102,29 @@ unsafe fn permute(state: *mut u64) {
             ".insn r {opcode}, {funct3}, {funct7}, x0, {rs1}, x0",
             opcode = const INLINE_OPCODE,
             funct3 = const KECCAK256_FUNCT3,
+            funct7 = const KECCAK256_FUNCT7,
+            rs1 = in(reg) state,
+            options(nostack)
+        );
+    }
+    #[cfg(not(feature = "guest"))]
+    f1600(state);
+}
+
+/// Keccak-f[1600] for the last permutation of a digest: only the four digest
+/// lanes at `state` (8-aligned) are valid afterwards. On the guest the other
+/// 21 lanes keep their input values (`Keccak256FinalPermutation`, whose last
+/// round computes and stores the digest lanes alone, 83 rows fewer).
+#[inline(always)]
+unsafe fn permute_final(state: *mut u64) {
+    #[cfg(feature = "guest")]
+    {
+        use jolt_inlines_keccak256::KECCAK256_FUNCT7;
+        use jolt_inlines_keccak256::{INLINE_OPCODE, KECCAK256_FINAL_PERMUTE_FUNCT3};
+        core::arch::asm!(
+            ".insn r {opcode}, {funct3}, {funct7}, x0, {rs1}, x0",
+            opcode = const INLINE_OPCODE,
+            funct3 = const KECCAK256_FINAL_PERMUTE_FUNCT3,
             funct7 = const KECCAK256_FUNCT7,
             rs1 = in(reg) state,
             options(nostack)
@@ -473,7 +498,7 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
             135 => merge_short_block::<135>(state, src),
             _ => unreachable!(),
         }
-        permute(state);
+        permute_final(state);
     } else {
         count_permutations((rem / RATE_BYTES) as u64 + 1);
         // First block: absorbing into the zero state is a copy.
@@ -500,7 +525,7 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
             }
         }
         merge_final_block::<true>(state, src, rem);
-        permute(state);
+        permute_final(state);
     }
     store_digest(state, out);
 }
