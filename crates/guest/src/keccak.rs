@@ -342,6 +342,14 @@ unsafe fn count_permutations(n: u64) {
     let _ = n;
 }
 
+/// Keccak-f[1600] on the 25 lanes at `state` (8-aligned) for a caller that
+/// runs its own sponge; counted like a permutation of a hash.
+#[cfg(feature = "guest")]
+pub(crate) unsafe fn permute_lanes(state: *mut u64) {
+    count_permutations(1);
+    permute(state);
+}
+
 /// Keccak-256 of the `len` bytes at `bytes`, written to the 32 bytes at `out`.
 /// Either pointer may have any alignment; `out` is written only after the
 /// whole input has been read.

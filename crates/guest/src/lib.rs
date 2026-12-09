@@ -316,6 +316,17 @@ mod cs {
     }
 }
 
+/// Keccak-f[1600] for jeth-core's recovery challenges, which squeeze more
+/// than one digest from a sponge block.
+///
+/// # Safety
+/// `state` points to 25 initialized, writable, 8-aligned lanes.
+#[cfg(feature = "guest")]
+#[no_mangle]
+pub unsafe extern "C" fn jeth_keccak_f1600(state: *mut u64) {
+    keccak::permute_lanes(state);
+}
+
 /// Trie-node hashing shared by witness authentication and final-root encoding.
 /// Separate from native_keccak256 so advice-only bookkeeping cannot enter the
 /// cache or consume/produce its advice.

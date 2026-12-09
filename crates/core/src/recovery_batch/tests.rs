@@ -165,6 +165,42 @@ fn transcript_binds_count_order_and_every_component() {
 }
 
 #[test]
+fn first_challenge_of_a_block_is_keccak_of_its_message() {
+    let digest = keccak256(b"digest");
+    for block in [0u64, 1, 79] {
+        let mut bytes = [0u8; 72];
+        bytes[..32].copy_from_slice(CHALLENGE_DOMAIN);
+        bytes[32..64].copy_from_slice(digest.as_slice());
+        bytes[64..].copy_from_slice(&block.to_le_bytes());
+        assert_eq!(
+            challenge(digest, 4 * block as usize).e(),
+            scalar(keccak256(bytes).0).e()
+        );
+    }
+}
+
+#[test]
+fn challenge_block_matches_a_known_answer() {
+    // Computed with an independent Keccak-f[1600] that reproduces SHA3-256
+    // and a full rate block of SHAKE256.
+    let state = challenge_block(&B256::repeat_byte(0x11), 1);
+    assert_eq!(state[0], 0xa074_0afc_d42e_0cc2);
+    assert_eq!(state[4], 0x5bc8_fe04_d7d7_c406);
+    assert_eq!(state[15], 0x8e26_ea3f_634b_cb76);
+}
+
+#[test]
+fn challenges_of_neighbouring_indices_differ() {
+    let digest = keccak256(b"digest");
+    let all: Vec<_> = (0..9).map(|index| challenge(digest, index).e()).collect();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[..i] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
 fn nonce_abscissa_reduces_to_r() {
     let mut prepared = 0;
     for (sig, recid, message) in randomized_signatures() {

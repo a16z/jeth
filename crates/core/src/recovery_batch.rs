@@ -166,8 +166,12 @@ impl Batch {
         let mut terms = Vec::with_capacity(2 * self.equations.len() + 1);
         let mut keys = KeyIndex::new(self.equations.len());
         let mut generator_scalar = Secp256k1Fr::zero();
+        let mut block = [0; 25];
         for (index, equation) in self.equations.iter().enumerate() {
-            let lambda = challenge(digest, index);
+            if index.is_multiple_of(4) {
+                block = challenge_block(&digest, (index / 4) as u64);
+            }
+            let lambda = challenge_from(&block, index % 4);
             terms.push((lambda.mul(&equation.s), equation.nonce.clone()));
             // Equations sharing a key point (one sender, several signatures)
             // share one term carrying the sum of their scalars: the verified
@@ -234,13 +238,123 @@ impl KeyIndex {
     }
 }
 
+const CHALLENGE_DOMAIN: &[u8; 32] = b"jeth/recovery-batch/v2/challenge";
+
+/// Keccak-f[1600] on 25 lanes: the guest binary's inline.
+#[cfg(target_arch = "riscv64")]
+fn keccak_f1600(state: &mut [u64; 25]) {
+    extern "C" {
+        fn jeth_keccak_f1600(state: *mut u64);
+    }
+    // SAFETY: the hook reads and writes exactly the 25 aligned lanes it is given.
+    unsafe { jeth_keccak_f1600(state.as_mut_ptr()) }
+}
+
+/// Keccak-f[1600] on 25 lanes: portable form for native builds.
+#[cfg(not(target_arch = "riscv64"))]
+fn keccak_f1600(state: &mut [u64; 25]) {
+    const ROUND: [u64; 24] = [
+        0x0000_0000_0000_0001,
+        0x0000_0000_0000_8082,
+        0x8000_0000_0000_808a,
+        0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a,
+        0x0000_0000_0000_0088,
+        0x0000_0000_8000_8009,
+        0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b,
+        0x8000_0000_0000_008b,
+        0x8000_0000_0000_8089,
+        0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002,
+        0x8000_0000_0000_0080,
+        0x0000_0000_0000_800a,
+        0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8080,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8008,
+    ];
+    const ROTATION: [u32; 24] = [
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+    ];
+    const LANE: [usize; 24] = [
+        10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+    ];
+    for constant in ROUND {
+        let mut parity = [0u64; 5];
+        for (x, column) in parity.iter_mut().enumerate() {
+            *column = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+        }
+        for x in 0..5 {
+            let correction = parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                state[x + 5 * y] ^= correction;
+            }
+        }
+        let mut carried = state[1];
+        for (lane, rotation) in LANE.into_iter().zip(ROTATION) {
+            let next = state[lane];
+            state[lane] = carried.rotate_left(rotation);
+            carried = next;
+        }
+        for y in 0..5 {
+            let mut row = [0u64; 5];
+            row.copy_from_slice(&state[5 * y..5 * y + 5]);
+            for (x, lane) in row.iter().enumerate() {
+                state[5 * y + x] = lane ^ (!row[(x + 1) % 5] & row[(x + 2) % 5]);
+            }
+        }
+        state[0] ^= constant;
+    }
+}
+
+/// The sponge state that carries the challenges 4 * `block` to 4 * `block` + 3.
+///
+/// It is Keccak-f[1600] of the one padded rate block of the 72-byte message
+/// domain, transcript digest, block number (rate 136 bytes, the padding of
+/// Keccak-256). The first sixteen rate lanes are read as four challenges of
+/// four lanes each; the first of them is Keccak-256 of the message. All
+/// sixteen lanes are output of one sponge with a 512-bit capacity, so each
+/// challenge is 256 bits of a random oracle on the transcript digest, as when
+/// every challenge had a hash of its own.
+fn challenge_block(digest: &B256, block: u64) -> [u64; 25] {
+    let mut bytes = [0u8; 72];
+    bytes[..32].copy_from_slice(CHALLENGE_DOMAIN);
+    bytes[32..64].copy_from_slice(digest.as_slice());
+    bytes[64..].copy_from_slice(&block.to_le_bytes());
+    let mut state = [0u64; 25];
+    for (lane, chunk) in state.iter_mut().zip(bytes.chunks_exact(8)) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        *lane = u64::from_le_bytes(word);
+    }
+    // Padding: 0x01 after the message (byte 72), 0x80 in the last rate byte (135).
+    state[9] = 0x01;
+    state[16] = 0x80 << 56;
+    keccak_f1600(&mut state);
+    state
+}
+
+/// Challenge `slot` (0 to 3) of a state from [`challenge_block`].
+fn challenge_from(state: &[u64; 25], slot: usize) -> Secp256k1Fr {
+    let mut bytes = [0u8; 32];
+    for (chunk, lane) in bytes
+        .chunks_exact_mut(8)
+        .zip(&state[4 * slot..4 * slot + 4])
+    {
+        chunk.copy_from_slice(&lane.to_le_bytes());
+    }
+    scalar(bytes)
+}
+
+#[cfg(test)]
 fn challenge(digest: B256, index: usize) -> Secp256k1Fr {
-    const DOMAIN: &[u8] = b"jeth/recovery-batch/v1/challenge";
-    let mut bytes = [0; DOMAIN.len() + 40];
-    bytes[..DOMAIN.len()].copy_from_slice(DOMAIN);
-    bytes[DOMAIN.len()..DOMAIN.len() + 32].copy_from_slice(digest.as_slice());
-    bytes[DOMAIN.len() + 32..].copy_from_slice(&(index as u64).to_le_bytes());
-    scalar(keccak256(bytes).0)
+    challenge_from(&challenge_block(&digest, (index / 4) as u64), index % 4)
 }
 
 /// One GLV half of a term: the biased 128-bit magnitude, its unsigned top
