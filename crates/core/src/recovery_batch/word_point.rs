@@ -174,6 +174,15 @@ pub(super) fn add_finite(left: &Point, right: &Point) -> Point {
     Point::new_unchecked(result_x, result_y)
 }
 
+/// Complete addition: either operand can be infinity.
+#[inline(always)]
+pub(super) fn add_any(left: &Point, right: &Point) -> Point {
+    if right.is_infinity() {
+        return left.clone();
+    }
+    add_finite(left, right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

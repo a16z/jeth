@@ -2,7 +2,7 @@
 
 mod word_point;
 
-use word_point::{add_finite, Point, WordField};
+use word_point::{add_any, add_finite, Point, WordField};
 
 use crate::advice::advice_u64;
 use crate::crypto::{prepare_recovery, N};
@@ -173,7 +173,7 @@ impl Batch {
         terms.push((generator_scalar, Secp256k1Point::generator()));
         #[cfg(target_arch = "riscv64")]
         jolt::start_cycle_tracking("recovery_msm");
-        assert!(pippenger(&terms).is_infinity(), "invalid recovery batch");
+        assert!(sums_to_infinity(&terms), "invalid recovery batch");
         #[cfg(target_arch = "riscv64")]
         jolt::end_cycle_tracking("recovery_msm");
     }
@@ -243,24 +243,119 @@ struct Term {
     negated: Point,
 }
 
-/// Minimize the affine addition work after the GLV split. A bucket's first
-/// insertion is a copy; it cancels the corresponding running-sum addition
-/// in this estimate, leaving one weighted-result addition per live bucket.
+/// Affine additions of the window method on `points` GLV halves. A bucket's
+/// first insertion is a copy; it cancels the corresponding running-sum
+/// addition in this estimate, leaving one weighted-result addition per live
+/// bucket.
+fn window_cost(points: usize, width: usize) -> usize {
+    let windows = 128usize.div_ceil(width);
+    let lower = windows - 1;
+    let top_bits = 128 - lower * width;
+    let lower_points = points - (points >> width);
+    let top_points = points - (points >> top_bits);
+    lower * (lower_points + (1 << (width - 1))) + top_points + (1 << top_bits) + lower * width
+}
+
+/// Minimize the affine addition work after the GLV split.
 fn window_width(terms: usize) -> usize {
-    let points = 2 * terms;
     (4usize..=12)
-        .min_by_key(|&width| {
-            let windows = 128usize.div_ceil(width);
-            let lower = windows - 1;
-            let top_bits = 128 - lower * width;
-            let lower_points = points - (points >> width);
-            let top_points = points - (points >> top_bits);
-            lower * (lower_points + (1 << (width - 1)))
-                + top_points
-                + (1 << top_bits)
-                + lower * width
-        })
+        .min_by_key(|&width| window_cost(2 * terms, width))
         .unwrap()
+}
+
+/// GLV halves of `terms`: magnitudes below 2^128 and the points that carry
+/// their signs. A half whose point is infinity gets the scalar zero.
+fn glv_halves(terms: &[(Secp256k1Fr, Secp256k1Point)]) -> (Vec<u128>, Vec<Point>) {
+    let mut scalars = Vec::with_capacity(2 * terms.len());
+    let mut points = Vec::with_capacity(2 * terms.len());
+    for (scalar, point) in terms {
+        let [k1, k2] = scalar.glv_decompose();
+        for ((negative, magnitude), point) in [(k1, point.clone()), (k2, point.endomorphism())] {
+            let point = Point::new_unchecked(WordField(point.x()), WordField(point.y()));
+            scalars.push(if point.is_infinity() { 0 } else { magnitude });
+            points.push(if negative { point.neg() } else { point });
+        }
+    }
+    (scalars, points)
+}
+
+/// Longest chain worth advising for `terms` terms: fifteen sixteenths of the
+/// window method's additions, since a chain step carries a few more rows.
+#[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+fn chain_limit(terms: usize) -> usize {
+    (15 * window_cost(2 * terms, window_width(terms))).div_ceil(16)
+}
+
+/// Steps of a subtraction chain over `scalars` (Bos and Coster: the largest
+/// scalar minus the second largest), one word a step, or nothing when the
+/// chain would reach `limit` steps. Fewer than two nonzero scalars need no
+/// step.
+#[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+fn chain_plan(scalars: &[u128], limit: usize) -> Vec<u64> {
+    let mut heap: alloc::collections::BinaryHeap<(u128, u32)> = scalars
+        .iter()
+        .enumerate()
+        .filter(|&(_, &scalar)| scalar != 0)
+        .map(|(index, &scalar)| (scalar, index as u32))
+        .collect();
+    let mut plan = Vec::new();
+    while let Some((largest, from)) = heap.pop() {
+        let Some(&(second, into)) = heap.peek() else {
+            break;
+        };
+        if plan.len() >= limit {
+            return Vec::new();
+        }
+        plan.push(u64::from(from) | u64::from(into) << 32);
+        if largest != second {
+            heap.push((largest - second, from));
+        }
+    }
+    plan
+}
+
+/// One chain step, `from` in the low half of `word` and `into` in the high
+/// half: `from` keeps the difference of the two scalars and `into` takes the
+/// sum of the two points. With s_from >= s_into and from != into,
+/// (s_from - s_into)·P_from + s_into·(P_into + P_from) equals
+/// s_from·P_from + s_into·P_into, so Σ s·P does not change. An index out of
+/// range panics at the slice.
+fn chain_step(scalars: &mut [u128], points: &mut [Point], word: u64) {
+    let from = word as u32 as usize;
+    let into = (word >> 32) as usize;
+    assert!(from != into, "recovery chain pair");
+    let (moved, kept) = (scalars[from], scalars[into]);
+    assert!(moved >= kept, "recovery chain order");
+    scalars[from] = moved - kept;
+    points[into] = add_any(&points[into], &points[from]);
+}
+
+/// Whether Σ scalar·point over `terms` is the point at infinity.
+///
+/// The advice is a list of chain steps. Every step keeps Σ s·P over the GLV
+/// halves (`chain_step`), whatever the list, and the result is accepted only
+/// when every half ends with a zero scalar or the point at infinity, which
+/// makes the sum infinity. The list therefore decides the cost and nothing
+/// else. An honest list ends that way: its last half has a nonzero scalar
+/// below 2^128, less than the group order, so its point must be infinity when
+/// the sum is. An empty list selects the window method.
+fn sums_to_infinity(terms: &[(Secp256k1Fr, Secp256k1Point)]) -> bool {
+    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+    let plan = chain_plan(&glv_halves(terms).0, chain_limit(terms.len()));
+    let steps = advice_u64!(plan.len() as u64);
+    if steps == 0 {
+        return pippenger(terms).is_infinity();
+    }
+    let (mut scalars, mut points) = glv_halves(terms);
+    for step in 0..steps {
+        let word = advice_u64!(plan[step as usize]);
+        let _ = step;
+        chain_step(&mut scalars, &mut points, word);
+    }
+    scalars
+        .iter()
+        .zip(&points)
+        .all(|(&scalar, point)| scalar == 0 || point.is_infinity())
 }
 
 /// Pippenger MSM over the GLV-split terms with signed window digits.

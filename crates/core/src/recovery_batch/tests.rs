@@ -436,3 +436,42 @@ fn specialized_windows_match_binary_scalar_multiplication() {
     }
     check!(4, 5, 6, 7, 8, 9, 10, 11, 12);
 }
+
+fn zero_sum_terms() -> Vec<(Secp256k1Fr, Secp256k1Point)> {
+    let a = scalar([0xd3; 32]);
+    let b = scalar([0x79; 32]);
+    let total = a.add(&b.dbl());
+    let g = Secp256k1Point::generator();
+    alloc::vec![(a, g.clone()), (b, g.double()), (total.neg(), g)]
+}
+
+#[test]
+fn chain_accepts_a_zero_sum_and_rejects_its_neighbor() {
+    let mut terms = zero_sum_terms();
+    let limit = chain_limit(terms.len());
+    assert!(!chain_plan(&glv_halves(&terms).0, limit).is_empty());
+    assert!(sums_to_infinity(&terms));
+    terms[2].0 = terms[2].0.add(&scalar(U256::from(1).to_be_bytes()));
+    assert!(!chain_plan(&glv_halves(&terms).0, limit).is_empty());
+    assert!(!sums_to_infinity(&terms));
+}
+
+#[test]
+#[should_panic(expected = "recovery chain order")]
+fn chain_step_rejects_a_larger_subtrahend() {
+    let (mut scalars, mut points) = glv_halves(&zero_sum_terms());
+    assert_ne!(scalars[0], scalars[1]);
+    let (small, large) = if scalars[0] < scalars[1] {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    chain_step(&mut scalars, &mut points, small | large << 32);
+}
+
+#[test]
+#[should_panic(expected = "recovery chain pair")]
+fn chain_step_rejects_a_self_pair() {
+    let (mut scalars, mut points) = glv_halves(&zero_sum_terms());
+    chain_step(&mut scalars, &mut points, 1 | 1 << 32);
+}
