@@ -187,8 +187,6 @@ fn recovered_equation(i: u64) -> Equation {
     equation
 }
 
-/// An equation signed by `signing_key` over message `z`; equations from one
-/// signing key share their key point.
 fn signed_equation(signing_key: &SigningKey, z: u64) -> Equation {
     let msg = U256::from(z).to_be_bytes();
     let (sig, recid) = signing_key.sign_prehash_recoverable(&msg);
@@ -219,6 +217,16 @@ fn shared_key_equations_verify() {
 fn forged_equation_behind_a_shared_key_must_panic() {
     let mut equations = shared_key_batch();
     equations[2].message[31] ^= 1;
+    Batch { equations }.verify();
+}
+
+#[test]
+#[should_panic(expected = "invalid recovery batch")]
+fn negated_shared_key_must_panic() {
+    let mut equations = shared_key_batch();
+    equations[2].key = equations[2].key.neg();
+    assert_eq!(equations[0].key.x().e(), equations[2].key.x().e());
+    assert_ne!(equations[0].key.y().e(), equations[2].key.y().e());
     Batch { equations }.verify();
 }
 

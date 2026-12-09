@@ -24,6 +24,9 @@ pub mod code_library;
 pub mod container;
 #[cfg(feature = "secp-inline")]
 mod crypto;
+// The block overlay supplies the final accounts; this view is kept for its tests.
+#[cfg(test)]
+mod final_state;
 #[cfg(feature = "guest-instrument")]
 mod instrument;
 mod keccak_memo;
@@ -35,6 +38,12 @@ mod keccak_memo;
     )
 ))]
 mod keccak_prefix_params;
+#[cfg(any(
+    all(feature = "secp-inline", target_arch = "riscv64"),
+    feature = "kzg-residue",
+    test
+))]
+mod kzg;
 #[cfg(any(all(feature = "p256-inline", target_arch = "riscv64"), test))]
 mod p256;
 #[cfg(all(
@@ -97,7 +106,6 @@ pub fn from_container(
     Ok((block, signers, witness))
 }
 
-/// Decode JEF bytes whose backing allocation outlives validation.
 pub fn decode_container(bytes: &'static [u8]) -> Result<BlockInput, container::ContainerError> {
     let view = container::ContainerReader::read(bytes)?;
     if view.library_id_lo != code_library::LIBRARY_ID_LO {

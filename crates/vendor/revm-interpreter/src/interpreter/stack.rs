@@ -48,6 +48,18 @@ impl Clone for Stack {
 }
 
 impl StackTr for Stack {
+    #[cfg(feature = "push-jump-fusion")]
+    #[inline(always)]
+    fn can_elide_test_result(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "push-jump-fusion")]
+    #[inline(always)]
+    fn can_elide_push_pop(&self) -> bool {
+        self.data.len() < STACK_LIMIT
+    }
+
     #[inline]
     fn take_for_run(&mut self) -> Option<Self> {
         Some(core::mem::replace(self, Self::invalid()))

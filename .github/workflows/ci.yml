@@ -25,7 +25,7 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
-      # rustfmt directly: covers the standalone crates/guest package too and
+      # rustfmt directly: covers the crates/guest workspace too and
       # needs no dependency fetch (vendor/ is upstream code and is excluded).
       - name: rustfmt --check
         run: |
@@ -53,13 +53,24 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all --all-targets -q --message-format=short -- -D warnings
-      - run: cargo clippy -p jeth-core --all-targets --features native-advice,code-library -q --message-format=short -- -D warnings
+      # The run above compiles only the default features and the `cfg(not(feature))`
+      # branches; this one compiles the code every other feature gates.
+      - run: cargo clippy --all --all-targets --all-features -q --message-format=short -- -D warnings
+      # A workspace-wide run gives each member the features its dependents enable
+      # (jeth-host turns on jeth-core's `std`); alone, a member compiles without them.
+      - name: clippy per crate
+        run: |
+          meta=$(cargo metadata --no-deps --format-version 1)
+          crates=$(jq -er '.packages[].name' <<<"$meta")
+          for crate in $crates; do
+            cargo clippy -p "$crate" --all-targets -q --message-format=short -- -D warnings
+          done
       - if: always()
         run: echo "clippy wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   test:
     name: host unit tests
-    runs-on: ubicloud-standard-2-arm
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 60 }}
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
@@ -88,6 +99,72 @@ jobs:
           --features bigint-inline,jolt-inlines-bigint/host bigint::tests
       - if: always()
         run: echo "test wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
+
+  features:
+    # `test` builds the default features, so a test that compiles only with a
+    # cargo feature never runs there. Each entry runs one such feature set in
+    # its own job, beside `test` and outside its pull-request cap.
+    name: feature tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: secp-inline
+            args: -p jeth-core --features secp-inline
+          - name: bn254-pairing-residue
+            args: -p jeth-core --lib --features bn254-pairing-residue
+          - name: kzg-residue
+            args: -p jeth-core --lib --features kzg-residue
+          - name: native-advice
+            args: -p jeth-core --features native-advice,secp-inline,code-library,bigint-inline
+          - name: native-advice-residue
+            args: -p jeth-core --lib --features native-advice,bn254-pairing-residue,kzg-residue recorded_native_advice
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: "1.95"
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo nextest run --locked --no-fail-fast ${{ matrix.args }}
+      - if: always()
+        run: echo "feature tests (${{ matrix.name }}) wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
+
+  recorder:
+    # crates/native-advice is a member of the guest's workspace (crates/guest), outside
+    # the root workspace: no other job here compiles it, checks that workspace's
+    # lockfile or links the vendored revm-interpreter's `jeth_mul_mod` hook into a
+    # native binary.
+    name: native advice recorder
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 30 }}
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/guest
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked -q --message-format=short --manifest-path crates/native-advice/Cargo.toml
+      - if: always()
+        run: echo "recorder wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
   riscv64:
     # The riscv64-only containing-word accesses (inline-asm loads/stores) in the
@@ -133,6 +210,12 @@ jobs:
           for c in vendor/foldhash vendor/hashbrown vendor/alloy-primitives vendor/revm-interpreter vendor/zeth-mpt guest/native-tests; do
             run "$c"
           done
+      - name: jump fusion tests (riscv64gc-unknown-linux-musl)
+        run: |
+          cargo nextest run --locked --lib --no-fail-fast --release \
+            --target riscv64gc-unknown-linux-musl \
+            --manifest-path crates/vendor/revm-interpreter/Cargo.toml \
+            --features push-jump-fusion
       - if: always()
         run: echo "riscv64 wall $(( $(date +%s) - JOB_START ))s" >> "$GITHUB_STEP_SUMMARY"
 
@@ -164,7 +247,7 @@ jobs:
     # always(), not !cancelled(): a skipped required check counts as passing, and
     # a cancelled run must still reach the exit 1 below.
     if: always()
-    needs: [fmt, clippy, test, riscv64, typos, lint]
+    needs: [fmt, clippy, test, features, recorder, riscv64, typos, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -12,9 +12,15 @@ required-features = ["native-advice", "secp-inline", "code-library", "bigint-inl
 bn254-pairing-residue = ["secp-inline"]
 # Bounded cache of guest-computed trie-hash prefixes; advice is checked.
 keccak-prefix-cache = ["zeth-mpt/keccak-prefix-cache"]
+# KZG pairing check from a root witness that the guest reads from the advice tape and verifies,
+# in place of the final exponentiation (src/kzg/residue.rs). The compute-advice pass writes
+# flag 0, so a guest traced with the feature reads one more advice word per check and still runs
+# the final exponentiation. Only a native recording (`native-advice`) writes the witness, and no
+# `jeth` command builds the recorder with this feature.
+kzg-residue = ["secp-inline"]
 std = []
 # Record untrusted advice while executing the validation logic natively.
-native-advice = ["std", "zeth-mpt/native-advice", "jolt-inlines-secp256k1?/host"]
+native-advice = ["std", "zeth-mpt/native-advice", "jolt-inlines-secp256k1?/host", "jolt-inlines-bigint?/host"]
 # Host-only state-touch census (`jeth touches`): counting DB wrapper + opcode
 # inspector around the same validation loop. Never enabled by the guest.
 census = ["std"]
@@ -61,6 +67,7 @@ revm-interpreter = { version = "35.0.1", default-features = false, features = ["
 stateless.workspace = true
 tries.workspace = true
 zeth-mpt.workspace = true
+jolt-inlines-sdk = { workspace = true, optional = true, features = ["elliptic-curve"] }
 jolt-inlines-secp256k1 = { workspace = true, optional = true }
 jolt-inlines-sha2 = { workspace = true, optional = true }
 jolt-inlines-blake2 = { workspace = true, optional = true }
@@ -85,11 +92,12 @@ reth-primitives-traits.workspace = true
 revm-database-interface.workspace = true
 revm-state.workspace = true
 
-# bn254 G1 GLV scalar multiplication for the ecmul precompile (src/bn254.rs):
-# the registry 0.5 crates revm-precompile's arkworks backend already compiles.
+# The registry 0.5 arkworks crates that revm-precompile's arkworks backend already compiles.
 ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
+ark-bls12-381 = { version = "0.5.0", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5.0", default-features = false }
 ark-ff = { version = "0.5.0", default-features = false }
+ark-serialize = { version = "0.5.0", default-features = false }
 
 alloy-consensus.workspace = true
 alloy-eips.workspace = true

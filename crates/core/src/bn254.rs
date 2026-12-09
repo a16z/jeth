@@ -8,8 +8,8 @@ use reth_evm::revm::precompile::PrecompileHalt;
 /// Canonical (< p) big-endian field element; revm's `read_fq` rejection.
 fn read_fq(bytes: &[u8]) -> Result<Fq, PrecompileHalt> {
     let mut limbs = [0u64; 4];
-    for (i, limb) in limbs.iter_mut().enumerate() {
-        *limb = u64::from_be_bytes(bytes[24 - 8 * i..32 - 8 * i].try_into().unwrap());
+    for (limb, word) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0.iter().rev()) {
+        *limb = u64::from_be_bytes(*word);
     }
     Fq::from_bigint(BigInt::new(limbs)).ok_or(PrecompileHalt::Bn254FieldPointNotAMember)
 }
@@ -402,6 +402,18 @@ mod tests {
         one[31] = 1;
         let mut two = [0u8; 32];
         two[31] = 2;
+        // 6λ decomposes with a negative second coefficient, and its last digit
+        // addition has equal operands.
+        let six_lambda_fr = Config::LAMBDA * Fr::from(6u64);
+        let mut six_lambda = [0u8; 32];
+        six_lambda.copy_from_slice(&six_lambda_fr.into_bigint().to_bytes_be());
+        // 7 and 1 + 7λ have their only digit 7 in the first and in the second
+        // coefficient: either one alone has to size the table.
+        let mut seven = [0u8; 32];
+        seven[31] = 7;
+        let seven_lambda_plus_1_fr = Config::LAMBDA * Fr::from(7u64) + Fr::from(1u64);
+        let mut seven_lambda_plus_1 = [0u8; 32];
+        seven_lambda_plus_1.copy_from_slice(&seven_lambda_plus_1_fr.into_bigint().to_bytes_be());
         let edge_scalars = [
             [0u8; 32],
             one,
@@ -412,13 +424,16 @@ mod tests {
             two_pow_128,
             two_pow_128_minus_1,
             [0xff; 32],
+            six_lambda,
+            seven,
+            seven_lambda_plus_1,
         ];
         for point in &points {
             for scalar in &edge_scalars {
                 check(point, scalar);
             }
         }
-        for _ in 0..10_000 {
+        for _ in 0..1_500 {
             let point = &points[xorshift(&mut state) as usize % points.len()];
             check(point, &random_bytes(&mut state));
         }

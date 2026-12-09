@@ -98,12 +98,24 @@ macro_rules! inline_dispatch {
             let canonical = true $( && instruction_table[$opcode as usize].is(
                 crate::Instruction::new(crate::instructions::$module::$name $(::<$n, $wire, H>)?)
             ))+;
+            // The fused handlers replace three table entries, so `canonical`
+            // is false with them installed and the plain loop runs.
+            #[cfg(feature = "push-jump-fusion")]
+            {
+                self.fuse_push_jumps =
+                    u64::from(crate::instructions::fusion::matches(instruction_table));
+            }
             let ip = self.bytecode.ip();
-            if canonical && self.gas.remaining() <= i64::MAX as u64 {
+            let action = if canonical && self.gas.remaining() <= i64::MAX as u64 {
                 self.run_plain_action::<H, true>(instruction_table, host, ip)
             } else {
                 self.run_plain_action::<H, false>(instruction_table, host, ip)
+            };
+            #[cfg(feature = "push-jump-fusion")]
+            {
+                self.fuse_push_jumps = 0;
             }
+            action
         }
 
         // Extract the large action after the loop. Its return destination
@@ -225,6 +237,10 @@ pub struct Interpreter<WIRE: InterpreterTypes = EthInterpreter> {
     pub runtime_flag: WIRE::RuntimeFlag,
     /// Extended functionality and customizations.
     pub extend: WIRE::Extend,
+    #[cfg(feature = "push-jump-fusion")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    // Word-sized 0/1 flag avoids sub-word guest loads in each PUSH2.
+    pub(crate) fuse_push_jumps: u64,
 }
 
 impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
@@ -289,6 +305,8 @@ impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
             input,
             runtime_flag: RuntimeFlags { is_static, spec_id },
             extend: Default::default(),
+            #[cfg(feature = "push-jump-fusion")]
+            fuse_push_jumps: 0,
         }
     }
 
@@ -314,7 +332,13 @@ impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
             input: input_ref,
             runtime_flag,
             extend,
+            #[cfg(feature = "push-jump-fusion")]
+            fuse_push_jumps,
         } = self;
+        #[cfg(feature = "push-jump-fusion")]
+        {
+            *fuse_push_jumps = 0;
+        }
         *bytecode_ref = bytecode;
         *gas = Gas::new_with_regular_gas_and_reservoir(gas_limit, reservoir_remaining_gas);
         if stack.data().capacity() == 0 {
@@ -486,6 +510,10 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         instruction_table: &InstructionTable<IW, H>,
         host: &mut H,
     ) {
+        #[cfg(feature = "push-jump-fusion")]
+        {
+            self.fuse_push_jumps = 0;
+        }
         let ip = self.bytecode.ip();
         // SAFETY: In analysis we are doing padding of bytecode so that we are sure that last
         // byte instruction is STOP so we are safe to just increment program_counter bcs on last instruction
