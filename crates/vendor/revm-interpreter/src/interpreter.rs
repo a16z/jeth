@@ -174,6 +174,24 @@ macro_rules! inline_dispatch {
                             halt => halt,
                         }
                     }
+                    PUSH2 if INLINE => {
+                        // PUSH2 with a following JUMP or JUMPI runs as one step when
+                        // all of its parts succeed; otherwise nothing has changed and
+                        // the ordinary PUSH2 kernel runs.
+                        let fused = crate::instructions::cached::push2_jump(
+                            next,
+                            InstructionContext { interpreter: &mut *self, host: &mut *host },
+                            &mut remaining,
+                            &mut stack,
+                        );
+                        match fused {
+                            Some(flow) => flow,
+                            None => cached_dispatch!(
+                                stack::push::<2>, next, self, host,
+                                &mut remaining, &mut stack, instruction_table
+                            ),
+                        }
+                    }
                     $( $opcode if INLINE => cached_dispatch!($module::$name $(::<$n>)?, next, self, host, &mut remaining, &mut stack, instruction_table), )+
                     _ => {
                         let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
@@ -1480,6 +1498,65 @@ mod tests {
             ),
         ] {
             let action = compare_cached_path(&code, gas, 0, SpecId::OSAKA, false);
+            assert_eq!(action.instruction_result(), Some(result));
+        }
+    }
+
+    #[test]
+    fn cached_push2_jump_step_matches_uncached_at_every_boundary() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let codes: [&[u8]; 9] = [
+            // Unconditional: accepted target, a target that is not a JUMPDEST, one past the end.
+            &[PUSH2, 0, 6, JUMP, STOP, STOP, JUMPDEST, STOP],
+            &[PUSH2, 0, 5, JUMP, STOP, STOP, JUMPDEST, STOP],
+            &[PUSH2, 1, 6, JUMP, STOP, STOP, JUMPDEST, STOP],
+            // Conditional, the condition taken from the initial stack.
+            &[PUSH2, 0, 6, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            &[PUSH2, 0, 5, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            &[PUSH2, 1, 6, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            // The destination is the instruction after the JUMPI.
+            &[PUSH2, 0, 4, JUMPI, JUMPDEST, STOP],
+            // Another successor, and a PUSH2 cut short by the end of the code.
+            &[PUSH2, 0, 6, ADD, STOP, STOP, JUMPDEST, STOP],
+            &[PUSH2, 0, 6],
+        ];
+        let one = U256::from(1u64);
+        let high_limb_only = U256::from_limbs([0, 0, 0, 1]);
+        let mut stacks: Vec<Vec<U256>> = vec![
+            vec![],
+            vec![U256::ZERO],
+            vec![one],
+            vec![high_limb_only],
+            vec![U256::MAX],
+        ];
+        for (height, top) in [(1023, U256::ZERO), (1023, one), (1024, one)] {
+            let mut values = vec![one; height];
+            values[height - 1] = top;
+            stacks.push(values);
+        }
+        for code in codes {
+            for values in &stacks {
+                for gas in (0..=16u64).chain([100]) {
+                    compare_cached_values_at(code, gas, values, SpecId::OSAKA, false, 0);
+                }
+            }
+        }
+        // Exact gas of the fused steps: 3 + 8 + 1 and 3 + 10 (+ 1 when taken).
+        for (code, values, gas, result) in [
+            (codes[0], vec![], 12, InstructionResult::Stop),
+            (codes[0], vec![], 11, InstructionResult::OutOfGas),
+            (codes[1], vec![], 100, InstructionResult::InvalidJump),
+            (codes[3], vec![one], 14, InstructionResult::Stop),
+            (codes[3], vec![one], 13, InstructionResult::OutOfGas),
+            (codes[3], vec![U256::ZERO], 13, InstructionResult::Stop),
+            (codes[3], vec![U256::ZERO], 12, InstructionResult::OutOfGas),
+            (codes[3], vec![high_limb_only], 14, InstructionResult::Stop),
+            (codes[3], vec![], 100, InstructionResult::StackUnderflow),
+            (codes[4], vec![one], 100, InstructionResult::InvalidJump),
+            (codes[4], vec![U256::ZERO], 100, InstructionResult::Stop),
+        ] {
+            let action = compare_cached_values_at(code, gas, &values, SpecId::OSAKA, false, 0);
             assert_eq!(action.instruction_result(), Some(result));
         }
     }

@@ -340,6 +340,84 @@ fn jump_to<const LOCAL: bool, W: InterpreterTypes>(
     Flow::from_ip(interpreter.bytecode.jump_target(target))
 }
 
+const PUSH2_JUMP_COST: u64 = super::static_gas(crate::bytecode::opcode::PUSH2, SpecId::FRONTIER)
+    + super::static_gas(crate::bytecode::opcode::JUMP, SpecId::FRONTIER);
+const PUSH2_JUMPI_COST: u64 = super::static_gas(crate::bytecode::opcode::PUSH2, SpecId::FRONTIER)
+    + super::static_gas(crate::bytecode::opcode::JUMPI, SpecId::FRONTIER);
+const JUMPDEST_COST: u64 = super::static_gas(crate::bytecode::opcode::JUMPDEST, SpecId::FRONTIER);
+const _: () = assert!(
+    super::static_gas_is_spec_independent(crate::bytecode::opcode::PUSH2)
+        && super::static_gas_is_spec_independent(crate::bytecode::opcode::JUMP)
+        && super::static_gas_is_spec_independent(crate::bytecode::opcode::JUMPI)
+        && super::static_gas_is_spec_independent(crate::bytecode::opcode::JUMPDEST)
+        && PUSH2_JUMP_COST <= i64::MAX as u64
+        && PUSH2_JUMPI_COST <= i64::MAX as u64
+        && JUMPDEST_COST <= i64::MAX as u64
+);
+
+/// PUSH2 and a following JUMP or JUMPI as one step of the locally cached loop.
+///
+/// `ip` points at the two immediates of the PUSH2. The step is taken only when the
+/// push, the jump and, for a taken jump, the destination would all succeed one by
+/// one; it then leaves exactly their gas, stack and continuation. In every other
+/// case it returns `None` with nothing changed, and the ordinary kernels run and
+/// report the fault in their usual order.
+#[inline(always)]
+pub(crate) fn push2_jump<W: InterpreterTypes, H: ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, W>,
+    remaining: &mut u64,
+    stack: &mut W::Stack,
+) -> Option<Flow> {
+    use crate::bytecode::opcode::{JUMP, JUMPI};
+    // SAFETY: analysed bytecode holds the immediates of every instruction and one
+    // more byte after them (the padding contract stated in `fusion.rs`).
+    let successor = unsafe { *ip.add(2) };
+    let conditional = successor == JUMPI;
+    if !(conditional || successor == JUMP) || !stack.push_then_pop_is_unobservable() {
+        return None;
+    }
+    // The pushed word is the jump target; the condition lies under it, on top now.
+    let (taken, after_jump) = if conditional {
+        let condition = stack.data().last()?;
+        (
+            !super::bitwise::zero_word(condition),
+            crate::gas::sub_const::<PUSH2_JUMPI_COST>(*remaining),
+        )
+    } else {
+        (true, crate::gas::sub_const::<PUSH2_JUMP_COST>(*remaining))
+    };
+    // The loop admits only nonnegative signed budgets, so negative means the
+    // push or the jump would run out of gas.
+    if (after_jump as i64) < 0 {
+        return None;
+    }
+    if !taken {
+        let popped = stack.popn::<1>();
+        debug_assert!(popped.is_some());
+        *remaining = after_jump;
+        // SAFETY: `ip.add(2)` is the JUMPI read above, so one more byte follows it.
+        return Some(Flow::Continue(unsafe { ip.add(3) }));
+    }
+    // SAFETY: the two immediates of this PUSH2.
+    let offset = unsafe { ((*ip as usize) << 8) | (*ip.add(1) as usize) };
+    if !context.interpreter.bytecode.is_valid_legacy_jump(offset) {
+        return None;
+    }
+    let after_dest = crate::gas::sub_const::<JUMPDEST_COST>(after_jump);
+    if (after_dest as i64) < 0 {
+        return None;
+    }
+    if conditional {
+        let popped = stack.popn::<1>();
+        debug_assert!(popped.is_some());
+    }
+    *remaining = after_dest;
+    let target = context.interpreter.bytecode.jump_target(offset);
+    // SAFETY: `target` is a JUMPDEST the jump table accepted; one more byte follows it.
+    Some(Flow::Continue(unsafe { target.add(1) }))
+}
+
 #[inline(always)]
 pub(crate) fn caller<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
     ip: Ip,

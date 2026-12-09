@@ -186,6 +186,14 @@ pub trait StackTr {
         false
     }
 
+    /// Returns true only when a push would succeed and popping that value at
+    /// once leaves the observable stack as it was. The run loop asks before it
+    /// runs PUSH2 and a following JUMP or JUMPI as one step.
+    /// Custom stacks keep the separate push and pop unless they opt in.
+    fn push_then_pop_is_unobservable(&self) -> bool {
+        false
+    }
+
     /// Returns stack length.
     fn len(&self) -> usize;
 
