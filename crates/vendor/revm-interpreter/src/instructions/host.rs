@@ -387,12 +387,38 @@ pub fn log<const N: usize, H: Host + ?Sized>(
 
     let log = Log {
         address: context.interpreter.input.target_address(),
-        data: LogData::new(topics.into_iter().map(B256::from).collect(), data)
+        data: LogData::new(topics_from_words(&topics), data)
             .expect("LogData should have <=4 topics"),
     };
 
     context.host.log(log);
     ip
+}
+
+/// The popped stack words as big-endian topics, in the same order. Equal to
+/// `topics.into_iter().map(B256::from).collect()`, but each topic is written
+/// by the word transfer MSTORE uses instead of one byte store for every byte.
+#[inline]
+fn topics_from_words<const N: usize>(topics: &[U256; N]) -> std::vec::Vec<B256> {
+    let mut list = std::vec::Vec::<B256>::with_capacity(N);
+    if N != 0 {
+        let len = core::hint::black_box(32 * N);
+        // SAFETY: the vector owns capacity for N topics, which is 32 * N bytes
+        // of one-aligned storage, and B256 is a transparent [u8; 32]. The fill
+        // initializes all of them (its opaque length keeps the library fill),
+        // and write i then sets exactly bytes 32 * i to 32 * i + 31, inside
+        // the slice. Every element is initialized before set_len.
+        unsafe {
+            let start = list.as_mut_ptr().cast::<u8>();
+            core::ptr::write_bytes(start, 0, len);
+            let bytes = core::slice::from_raw_parts_mut(start, 32 * N);
+            for (i, topic) in topics.iter().enumerate() {
+                crate::interpreter::words::write_u256_be(bytes, 32 * i, topic);
+            }
+            list.set_len(N);
+        }
+    }
+    list
 }
 
 /// Implements the SELFDESTRUCT instruction.
@@ -452,4 +478,34 @@ pub fn selfdestruct<WIRE: InterpreterTypes, H: Host + ?Sized>(
     }
 
     context.interpreter.halt(InstructionResult::SelfDestruct)
+}
+
+#[cfg(test)]
+mod topic_tests {
+    use super::*;
+
+    #[test]
+    fn topics_from_words_matches_the_byte_conversion() {
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..64usize {
+            let words: [U256; 4] = core::array::from_fn(|i| match (round + i) % 4 {
+                0 => U256::ZERO,
+                1 => U256::MAX,
+                _ => U256::from_limbs([next(), next(), next(), next()]),
+            });
+            let expected: std::vec::Vec<B256> = words.iter().copied().map(B256::from).collect();
+            assert_eq!(topics_from_words(&words).as_slice(), &expected[..]);
+            let three = [words[0], words[1], words[2]];
+            assert_eq!(topics_from_words(&three).as_slice(), &expected[..3]);
+            let one = [words[3]];
+            assert_eq!(topics_from_words(&one).as_slice(), &expected[3..]);
+            assert!(topics_from_words::<0>(&[]).is_empty());
+        }
+    }
 }
