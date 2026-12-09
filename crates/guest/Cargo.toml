@@ -49,6 +49,9 @@ lazy = ["jeth-core/lazy-analysis"]
 # Advice two-pass, pass-1 build (see jeth-core/compute_advice). The two builds
 # are different ELFs; trace.rs builds and runs both.
 compute_advice = ["jeth-core/compute_advice"]
+# Test build only: known-answer check of the recovery-challenge permutation hook
+# against a plain Rust Keccak, once a block (see jeth-core/challenge-self-test).
+challenge-self-test = ["jeth-core/challenge-self-test"]
 
 [dependencies]
 fixed-cache = { version = "0.1.11", default-features = false, optional = true }

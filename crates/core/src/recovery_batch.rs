@@ -113,6 +113,8 @@ pub(crate) fn verify_pubkey(vk: &[u8; 65], sig: &Signature, message: B256) -> Op
 /// Checks every deferred recovery before a successful validation result exists.
 /// A panic, including a forged failure claim, cannot produce a proof.
 pub fn verify() {
+    #[cfg(feature = "challenge-self-test")]
+    challenge_self_test();
     #[cfg(target_arch = "riscv64")]
     jolt::start_cycle_tracking("recovery_batch");
     with_batch(|batch| {
@@ -253,6 +255,13 @@ fn keccak_f1600(state: &mut [u64; 25]) {
 /// Keccak-f[1600] on 25 lanes: portable form for native builds.
 #[cfg(not(target_arch = "riscv64"))]
 fn keccak_f1600(state: &mut [u64; 25]) {
+    keccak_f1600_plain(state);
+}
+
+/// Keccak-f[1600] on 25 lanes in plain Rust: the native permutation, and the
+/// reference of [`challenge_self_test`] on the guest.
+#[cfg(any(not(target_arch = "riscv64"), feature = "challenge-self-test"))]
+fn keccak_f1600_plain(state: &mut [u64; 25]) {
     const ROUND: [u64; 24] = [
         0x0000_0000_0000_0001,
         0x0000_0000_0000_8082,
@@ -350,6 +359,68 @@ fn challenge_from(state: &[u64; 25], slot: usize) -> Secp256k1Fr {
         chunk.copy_from_slice(&lane.to_le_bytes());
     }
     scalar(bytes)
+}
+
+/// Known-answer check of the challenge path this binary runs.
+///
+/// An honest batch verifies under any challenge function, so no row count and
+/// no public output can tell a wrong permutation hook from the right one. For
+/// four (digest, block) pairs this takes the state of [`challenge_block`] (on
+/// the guest: through the `jeth_keccak_f1600` hook) and compares its sixteen
+/// challenge lanes, and the four challenges [`challenge_from`] reads from
+/// them, with a reference that pads the 72-byte message byte by byte and runs
+/// the plain Rust permutation. Three lanes of the reference are pinned to the
+/// values of an independent implementation. Panics on any difference.
+#[cfg(any(test, feature = "challenge-self-test"))]
+pub fn challenge_self_test() {
+    for (fill, block) in [(0x11u8, 1u64), (0x00, 0), (0xa5, 79), (0xff, u64::MAX)] {
+        let digest = B256::repeat_byte(fill);
+        let state = challenge_block(&digest, block);
+        let mut padded = [0u8; 200];
+        padded[..32].copy_from_slice(CHALLENGE_DOMAIN);
+        padded[32..64].copy_from_slice(digest.as_slice());
+        padded[64..72].copy_from_slice(&block.to_le_bytes());
+        padded[72] = 0x01;
+        padded[135] = 0x80;
+        let mut reference = [0u64; 25];
+        for (lane, chunk) in reference.iter_mut().zip(padded.chunks_exact(8)) {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            *lane = u64::from_le_bytes(word);
+        }
+        keccak_f1600_plain(&mut reference);
+        if fill == 0x11 {
+            assert!(
+                reference[0] == 0xa074_0afc_d42e_0cc2
+                    && reference[4] == 0x5bc8_fe04_d7d7_c406
+                    && reference[15] == 0x8e26_ea3f_634b_cb76,
+                "the plain permutation misses its known answer"
+            );
+        }
+        assert!(
+            state[..16] == reference[..16],
+            "challenge lanes differ from the plain permutation"
+        );
+        for slot in 0..4 {
+            let mut bytes = [0u8; 32];
+            for (chunk, lane) in bytes
+                .chunks_exact_mut(8)
+                .zip(&reference[4 * slot..4 * slot + 4])
+            {
+                chunk.copy_from_slice(&lane.to_le_bytes());
+            }
+            assert!(
+                challenge_from(&state, slot).e() == scalar(bytes).e(),
+                "a challenge differs from the plain permutation"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn challenge_self_test_passes_natively() {
+    challenge_self_test();
 }
 
 #[cfg(test)]

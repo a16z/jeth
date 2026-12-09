@@ -25,6 +25,10 @@ native-advice = ["std", "zeth-mpt/native-advice", "jolt-inlines-secp256k1?/host"
 # inspector around the same validation loop. Never enabled by the guest.
 census = ["std"]
 code-library = []
+# The guest checks its recovery-challenge path against a plain Rust Keccak once a
+# block and panics on a difference (`recovery_batch::challenge_self_test`). Test
+# builds only: it costs rows.
+challenge-self-test = []
 # Deferred tx, precompile, and authorization recovery using the secp256k1 inlines.
 secp-inline = ["dep:jolt-inlines-sdk", "dep:jolt-inlines-secp256k1", "alloy-consensus/crypto-backend"]
 # SHA256 (0x02) precompile on the Jolt SHA-256 inline (guest builds only; the native build keeps
