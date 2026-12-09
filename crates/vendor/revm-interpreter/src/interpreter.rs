@@ -1316,7 +1316,10 @@ mod tests {
                             // A practically unbounded gas budget can authorize an
                             // impossible native allocation; exercise saturation at
                             // bounded budgets and full-width gas at small offsets.
-                            if offset == U256::from(usize::MAX) && gas > 100 && limit == u64::MAX {
+                            // Without the `memory_limit` feature no limit
+                            // rejects that offset before the allocation.
+                            let unbounded = limit == u64::MAX || !cfg!(feature = "memory_limit");
+                            if offset == U256::from(usize::MAX) && gas > 100 && unbounded {
                                 continue;
                             }
                             let make = || {
