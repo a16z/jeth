@@ -172,6 +172,95 @@ impl<T: alloy_rlp::Decodable + alloy_rlp::Encodable> RlpTrie<T> {
     }
 }
 
+impl RlpTrie<TrieAccount> {
+    /// `get` for account leaves, through `decode_account`.
+    pub fn get_account(&self, key: impl AsRef<[u8]>) -> alloy_rlp::Result<Option<TrieAccount>> {
+        self.inner.get(key).map(decode_account).transpose()
+    }
+}
+
+/// Same result as `alloy_rlp::decode_exact::<TrieAccount>` on every input.
+/// The usual leaf (a list of nonce, balance and two 32-byte strings, nothing
+/// after it) has its two hashes moved by words; any other input goes to the
+/// library decoder, which also produces every error.
+fn decode_account(bytes: &[u8]) -> alloy_rlp::Result<TrieAccount> {
+    match decode_account_words(bytes) {
+        Some(account) => Ok(account),
+        None => alloy_rlp::decode_exact(bytes),
+    }
+}
+
+#[inline]
+fn decode_account_words(bytes: &[u8]) -> Option<TrieAccount> {
+    let mut payload = bytes;
+    let header = alloy_rlp::Header::decode(&mut payload).ok()?;
+    if !header.list || header.payload_length != payload.len() {
+        return None;
+    }
+    let nonce = <u64 as alloy_rlp::Decodable>::decode(&mut payload).ok()?;
+    let balance = <U256 as alloy_rlp::Decodable>::decode(&mut payload).ok()?;
+    // Two strings of exactly 32 bytes, each behind the one-byte prefix 0xa0.
+    if payload.len() != 66 {
+        return None;
+    }
+    let (first, second) = payload.split_at(33);
+    let (Some((&0xa0, storage_root)), Some((&0xa0, code_hash))) =
+        (first.split_first(), second.split_first())
+    else {
+        return None;
+    };
+    let storage_root = zeth_mpt::le_words_32(storage_root);
+    let code_hash = zeth_mpt::le_words_32(code_hash);
+    let mut out = core::mem::MaybeUninit::<TrieAccount>::uninit();
+    let place = out.as_mut_ptr();
+    // SAFETY: every field of `TrieAccount` is written exactly once before
+    // `assume_init`; the pointers come from `addr_of_mut!` on the one live
+    // allocation, and `write_hash` writes the 32 bytes of a `B256` field.
+    unsafe {
+        core::ptr::addr_of_mut!((*place).nonce).write(nonce);
+        core::ptr::addr_of_mut!((*place).balance).write(balance);
+        write_hash::<{ core::mem::offset_of!(TrieAccount, storage_root) % 8 == 0 }>(
+            core::ptr::addr_of_mut!((*place).storage_root),
+            storage_root,
+        );
+        write_hash::<{ core::mem::offset_of!(TrieAccount, code_hash) % 8 == 0 }>(
+            core::ptr::addr_of_mut!((*place).code_hash),
+            code_hash,
+        );
+        Some(out.assume_init())
+    }
+}
+
+/// Write a hash given as four little-endian words. `ALIGNED` says the field
+/// sits at a multiple of 8 inside a struct aligned to 8, so four word stores
+/// are valid; otherwise the write is left to the compiler as unaligned.
+///
+/// # Safety
+/// `place` must be valid for a write of 32 bytes, and 8-aligned when
+/// `ALIGNED` is true.
+#[expect(
+    clippy::inline_always,
+    reason = "The constant selects one store sequence at each of the two call sites."
+)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "The aligned write runs only when `ALIGNED` says the place is 8-aligned."
+)]
+#[inline(always)]
+unsafe fn write_hash<const ALIGNED: bool>(place: *mut B256, words: [u64; 4]) {
+    const { assert!(core::mem::align_of::<TrieAccount>() >= 8) };
+    let words = words.map(u64::to_le);
+    if ALIGNED {
+        // SAFETY: the caller gives a place valid for 32 bytes and, with
+        // `ALIGNED` true, 8-aligned.
+        unsafe { place.cast::<[u64; 4]>().write(words) };
+    } else {
+        // SAFETY: the caller gives a place valid for 32 bytes; the write
+        // needs no alignment.
+        unsafe { place.cast::<[u64; 4]>().write_unaligned(words) };
+    }
+}
+
 /// Freeze each completed encoding while retaining the unused slab tail.
 /// BytesMut's split/freeze API owns the shared backing allocation; subsequent
 /// writes cannot mutate the immutable Bytes already installed in trie leaves.
@@ -369,7 +458,7 @@ impl StatelessTrie for SparseState {
                 hash_address_words(words, &self.address_hashes)
             }
         };
-        match self.state.get(hashed_address.0)? {
+        match self.state.get_account(hashed_address.0)? {
             None => Ok(None),
             Some(account) => {
                 // record the storage anchor for byte-walk reads; no
@@ -547,6 +636,110 @@ impl StatelessTrie for SparseState {
         #[cfg(feature = "premeasure")]
         crate::premeasure::POST_ROOT.record();
         Ok(root)
+    }
+}
+
+#[cfg(test)]
+mod account_decode_tests {
+    use super::*;
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn same(bytes: &[u8]) {
+        let want = alloy_rlp::decode_exact::<TrieAccount>(bytes);
+        let got = decode_account(bytes);
+        assert_eq!(got, want, "input {bytes:02x?}");
+    }
+
+    #[test]
+    fn account_decode_matches_library_decoder() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let nonces = [0u64, 1, 127, 128, 255, 256, u64::MAX];
+        for round in 0..2000u32 {
+            let nonce = match round % 9 {
+                n @ 0..=6 => nonces[n as usize],
+                _ => next(&mut seed) >> (next(&mut seed) % 64),
+            };
+            let balance = match round % 5 {
+                0 => U256::ZERO,
+                1 => U256::MAX,
+                2 => U256::from(next(&mut seed) & 0xff),
+                _ => {
+                    U256::from_limbs([
+                        next(&mut seed),
+                        next(&mut seed),
+                        next(&mut seed),
+                        next(&mut seed),
+                    ]) >> (next(&mut seed) % 256) as usize
+                }
+            };
+            let hash = |seed: &mut u64| {
+                B256::from(U256::from_limbs([
+                    next(seed),
+                    next(seed),
+                    next(seed),
+                    next(seed),
+                ]))
+            };
+            let account = TrieAccount {
+                nonce,
+                balance,
+                storage_root: if round % 7 == 0 {
+                    EMPTY_ROOT_HASH
+                } else {
+                    hash(&mut seed)
+                },
+                code_hash: if round % 3 == 0 {
+                    KECCAK256_EMPTY
+                } else {
+                    hash(&mut seed)
+                },
+            };
+            let good = alloy_rlp::encode(account);
+            assert_eq!(decode_account(&good).as_ref(), Ok(&account));
+            assert_eq!(decode_account_words(&good).as_ref(), Some(&account));
+            same(&good);
+
+            // Every prefix, one extra byte, and one changed byte at each place.
+            for cut in 0..good.len() {
+                same(&good[..cut]);
+            }
+            let mut long = good.clone();
+            long.push(next(&mut seed) as u8);
+            same(&long);
+            for at in 0..good.len() {
+                let mut bad = good.clone();
+                bad[at] ^= 1 << (next(&mut seed) % 8);
+                same(&bad);
+                bad[at] = next(&mut seed) as u8;
+                same(&bad);
+            }
+            // The same bytes at each address modulo 8.
+            for shift in 1..8usize {
+                let mut moved = alloc::vec![0u8; shift];
+                moved.extend_from_slice(&good);
+                assert_eq!(decode_account(&moved[shift..]).as_ref(), Ok(&account));
+            }
+        }
+    }
+
+    #[test]
+    fn account_decode_rejects_what_the_library_rejects() {
+        for bytes in [
+            &[][..],
+            &[0x80][..],
+            &[0xc0][..],
+            &[0xc2, 0x80, 0x80][..],
+            &[0xf8, 0x44, 0x80, 0x80][..],
+        ] {
+            same(bytes);
+            assert!(decode_account(bytes).is_err());
+        }
     }
 }
 
