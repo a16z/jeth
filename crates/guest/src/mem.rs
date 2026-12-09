@@ -158,17 +158,61 @@ unsafe fn store_le_partial(d: *mut u8, v: u64, n: usize) {
     }
 }
 
+/// The 20 bytes at `s` (any alignment) as three little-endian words, the
+/// third masked to its four live bytes. Loads only aligned words that hold a
+/// live source byte: the fourth window word exists only when the source
+/// starts more than four bytes into its first word.
+#[inline(always)]
+unsafe fn gather_20(s: *const u8) -> (u64, u64, u64) {
+    let off = (s as usize) & 7;
+    let window = ((s as usize) & !7) as *const u64;
+    let w0 = load_word::<0>(window);
+    let w1 = load_word::<1>(window);
+    let w2 = load_word::<2>(window);
+    if off == 0 {
+        return (w0, w1, w2 & 0xffff_ffff);
+    }
+    let shift = (off * 8) as u32;
+    let mut c = w2 >> shift;
+    if off > 4 {
+        c |= load_word::<3>(window) << (64 - shift);
+    }
+    let a = gather(w0, w1, shift);
+    let b = gather(w1, w2, shift);
+    (a, b, c & 0xffff_ffff)
+}
+
+/// The 32 bytes at `s` (any alignment) as four little-endian words. Loads
+/// only aligned words that hold a live source byte: the fifth window word
+/// exists exactly when the source is not 8-aligned.
+#[inline(always)]
+unsafe fn gather_32(s: *const u8) -> (u64, u64, u64, u64) {
+    let off = (s as usize) & 7;
+    let window = ((s as usize) & !7) as *const u64;
+    let w0 = load_word::<0>(window);
+    let w1 = load_word::<1>(window);
+    let w2 = load_word::<2>(window);
+    let w3 = load_word::<3>(window);
+    if off == 0 {
+        return (w0, w1, w2, w3);
+    }
+    let shift = (off * 8) as u32;
+    let w4 = load_word::<4>(window);
+    let a = gather(w0, w1, shift);
+    let b = gather(w1, w2, shift);
+    let c = gather(w2, w3, shift);
+    let d = gather(w3, w4, shift);
+    (a, b, c, d)
+}
+
 pub(crate) unsafe fn memcpy_impl(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
     }
     // The final source load and destination edge accesses are containing-word
     // operations under the guest memory contract described above.
-    if n == 20 && (src as usize) & 7 == 0 {
-        let source = src as *const u64;
-        let a = load_word::<0>(source);
-        let b = load_word::<1>(source);
-        let c = load_word::<2>(source) & 0xffff_ffff;
+    if n == 20 {
+        let (a, b, c) = gather_20(src);
         let offset = (dst as usize) & 7;
         let target = ((dst as usize) & !7) as *mut u64;
         if offset == 0 {
@@ -199,17 +243,18 @@ pub(crate) unsafe fn memcpy_impl(dst: *mut u8, src: *const u8, n: usize) -> *mut
         }
         return dst;
     }
-    // The source loads are in bounds. Destination containing-word accesses
-    // rely on the same single-hart guest memory contract as the fallback.
-    if n == 32 && (src as usize) & 7 == 0 {
+    // Source and destination edge accesses are containing-word operations
+    // under the same single-hart guest memory contract as the fallback.
+    if n == 32 {
+        let (a, b, c, d) = gather_32(src);
         let offset = (dst as usize) & 7;
-        if offset != 0 {
-            let source = src as *const u64;
-            let a = load_word::<0>(source);
-            let b = load_word::<1>(source);
-            let c = load_word::<2>(source);
-            let d = load_word::<3>(source);
-            let target = ((dst as usize) & !7) as *mut u64;
+        let target = ((dst as usize) & !7) as *mut u64;
+        if offset == 0 {
+            store_word::<0>(target, a);
+            store_word::<1>(target, b);
+            store_word::<2>(target, c);
+            store_word::<3>(target, d);
+        } else {
             let shift = offset * 8;
             let back = 64 - shift;
             let prefix_mask = (1u64 << shift) - 1;
@@ -220,8 +265,8 @@ pub(crate) unsafe fn memcpy_impl(dst: *mut u8, src: *const u8, n: usize) -> *mut
             store_word::<2>(target, (b >> back) | (c << shift));
             store_word::<3>(target, (c >> back) | (d << shift));
             store_word::<4>(target, (last & !prefix_mask) | (d >> back));
-            return dst;
         }
+        return dst;
     }
     if n <= 8 {
         let v = load_le_partial(src, n);
