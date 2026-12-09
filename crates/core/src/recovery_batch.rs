@@ -124,26 +124,36 @@ pub fn verify() {
 }
 
 impl Batch {
+    /// Digest of every equation of the batch, in order.
+    ///
+    /// A point is absorbed as its abscissa and the parity of its ordinate. On
+    /// the curve that pair fixes the point: the two ordinates of an abscissa
+    /// are opposite and of different parity, and none is zero because the
+    /// group order is odd. The failure sentinel (0, 0) is the only accepted
+    /// key with abscissa zero, since 7 is not a square in the base field.
+    /// Every nonce and every key is checked on the curve before it enters the
+    /// batch. `r` is not absorbed: `prepare_recovery` sets the nonce abscissa
+    /// to `r` or `r + n`, so the abscissa fixes `r`.
     fn transcript(&self) -> B256 {
-        const DOMAIN: &[u8] = b"jeth/recovery-batch/v1/tuples";
+        const DOMAIN: &[u8] = b"jeth/recovery-batch/v2/tuples";
         // One-shot keccak uses the guest inline; alloy's streaming hasher does not.
-        let mut bytes = Vec::with_capacity(DOMAIN.len() + 8 + 224 * self.equations.len());
+        let mut bytes = Vec::with_capacity(DOMAIN.len() + 8 + 129 * self.equations.len());
         bytes.extend_from_slice(DOMAIN);
         bytes.extend_from_slice(&(self.equations.len() as u64).to_le_bytes());
         for equation in &self.equations {
-            for limb in equation.nonce.to_u64_arr() {
+            for limb in equation.nonce.x().e() {
                 bytes.extend_from_slice(&limb.to_le_bytes());
             }
             bytes.extend_from_slice(&equation.message);
-            for limb in equation.r.e() {
-                bytes.extend_from_slice(&limb.to_le_bytes());
-            }
             for limb in equation.s.e() {
                 bytes.extend_from_slice(&limb.to_le_bytes());
             }
-            for limb in equation.key.to_u64_arr() {
+            for limb in equation.key.x().e() {
                 bytes.extend_from_slice(&limb.to_le_bytes());
             }
+            let nonce_odd = equation.nonce.y().e()[0] & 1;
+            let key_odd = equation.key.y().e()[0] & 1;
+            bytes.push((nonce_odd | key_odd << 1) as u8);
         }
         keccak256(bytes)
     }

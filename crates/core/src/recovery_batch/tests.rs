@@ -153,15 +153,32 @@ fn transcript_binds_count_order_and_every_component() {
     for field in 0..5 {
         let mut changed = a.clone();
         match field {
-            0 => changed.nonce = b.nonce.neg(),
+            0 => changed.nonce = a.nonce.neg(),
             1 => changed.message[0] ^= 1,
-            2 => changed.r = b.r.neg(),
-            3 => changed.s = b.s.neg(),
-            _ => changed.key = b.key.clone(),
+            2 => changed.s = b.s.neg(),
+            3 => changed.key = b.key.clone(),
+            _ => changed.key = a.key.neg(),
         }
         check(alloc::vec![changed, b.clone()]);
     }
     assert_ne!(lambda, challenge(batch.transcript(), 1).e());
+}
+
+#[test]
+fn nonce_abscissa_reduces_to_r() {
+    let mut prepared = 0;
+    for (sig, recid, message) in randomized_signatures() {
+        let Some(equation) = prepare_recovery(&sig, recid, &message) else {
+            continue;
+        };
+        let mut x = U256::from_limbs(equation.nonce.x().e());
+        if x >= N {
+            x -= N;
+        }
+        assert_eq!(*x.as_limbs(), equation.r.e());
+        prepared += 1;
+    }
+    assert!(prepared > 0);
 }
 
 fn key_point(key: &VerifyingKey) -> Secp256k1Point {
