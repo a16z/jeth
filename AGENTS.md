@@ -1,15 +1,18 @@
 ## Contributing flow
 
-branch → PR → `pr-ci` green → merge; no direct pushes to main.
-The repository's home is `a16z/jeth`: open pull requests there as drafts, and merge one only
-with the owner's explicit authorization.
+branch → one commit on `origin/main` → independent review of that commit →
+`wt -y land <sha>`, which runs the `pre-merge` checks in `.config/wt.toml` and pushes the
+commit to `main`. Open no pull request and push no work branch.
+The repository's home is `a16z/jeth`: land a change there only with the owner's explicit
+authorization.
 
-PRs to `main` run first-party rustfmt, Python lint and spelling in `pr-ci.yml`.
-Pushes to `main` run Clippy (default features, `--all-features`, then each crate alone),
+The `pre-merge` checks run first-party rustfmt, Python lint and spelling; `lint.yml` runs the
+same checks on pushes to `main` and on pull requests from forks.
+Pushes to `main` also run Clippy (default features, `--all-features`, then each crate alone),
 host and architecture tests, and the native advice build in `ci.yml`. The workspace test
 run builds default features only. Tests that compile only with a cargo feature run in the
 `features` matrix, one job per entry (`name` and the `args` passed to `cargo nextest run`).
-A PR that adds such tests adds their entry.
+A change that adds such tests adds their entry.
 `~/.git-hooks/pre-commit` runs Clippy with `-D warnings` and the workspace lint
 policy; its repository hook runs the Python gate when Python or lint config is staged.
 
@@ -26,7 +29,7 @@ The root `justfile` wraps these commands; `just` lists its recipes.
 
 Vendor crates are excluded from fmt and Clippy. Guest lint: skip; guest built only via Jolt CLI.
 For Rust behavior changes, run the affected tests locally with
-`just test -p <crate>` before opening a PR.
+`just test -p <crate>` before the merge.
 
 ## Review
 
@@ -36,7 +39,7 @@ test bloat: a PR adds no comment that [Comments](#comments) deletes and no test 
 
 - Read every comment and test the diff adds or changes; list each instance as a finding with its `file:line`. It is fixed before merge; on a fork PR the contributor fixes it.
 - The Comments and Tests rules and this check cover all jeth-written code, including jeth's changes inside `crates/vendor/`; the fmt and Clippy exclusions do not exempt them. Text imported unchanged from an upstream release is out of scope, so the diff against upstream stays readable: leave upstream comments and tests as they are unless a jeth change alters what they describe or assert.
-- A PR that claims a cycle win cites expanded-cycle counts over the frozen block set: the Cycles workflow's table (job summary or `cycles` artifact), or `just cycles` for base and head at one checkout path (RESULTS.md → Cycle-count harness). An ad hoc run is not evidence.
+- A change that claims a cycle win cites expanded-cycle counts over the frozen block set: the Cycles workflow's table (job summary or `cycles` artifact), or `just cycles` for base and head at one checkout path (RESULTS.md → Cycle-count harness). An ad hoc run is not evidence.
 
 ## Comments
 
@@ -63,7 +66,7 @@ A comment must carry information the code cannot; when unsure, leave it out.
 - Write about one focused test per stated behavior, each with a failure signal no existing test gives; search existing tests first. Not every low-impact edit needs a test, and missing branch coverage alone is not a missing test.
 - Assert against independent ground truth: spec vectors (EIP-152, RIP-7212, Wycheproof), an upstream reference implementation (`sha3`, `sha2`, `k256`, arkworks, revm), mainnet block data under `fixtures/` (a block input; pinned header hashes, state roots and receipts roots), or an algebraic property. Never a second in-repo implementation of the rule under test.
 - Leave out implementation mirrors (mock-everything tests, internal-call assertions, expected values recomputed with the logic under test), tests whose only failure mode is a refactor, more cases of one path with different literals and no distinct failure signal, assertions on log text or ordering no contract requires, and self-validation of one small change. Different boundaries, failure modes, fixed bugs or contracts are not duplicates.
-- Keep no old-vs-new equivalence test and no `#[cfg(test)]` copy of superseded code as the oracle; transition validation belongs in the PR, not the suite.
+- Keep no old-vs-new equivalence test and no `#[cfg(test)]` copy of superseded code as the oracle; transition validation belongs in the review, not the suite.
 - Before handoff, remove scaffolding: development probes, `#[ignore]` tests with no stated run condition, diagnostic counters, and any parity or benchmark harness written to validate one change. A diagnostic worth keeping becomes a `jeth` subcommand or a script under `scripts/` with a documented command.
 - `crates/guest` is `test = false`: its `#[cfg(test)]` modules run only through `crates/guest/native-tests`, which includes each tested module by `#[path]`. Add a new tested guest module there; run them with `just test --manifest-path crates/guest/native-tests/Cargo.toml`.
 - CI's `riscv64` job runs the lib tests of `crates/vendor/{foldhash,hashbrown,alloy-primitives,revm-interpreter,zeth-mpt}` and `crates/guest/native-tests` on `riscv64gc-unknown-linux-musl` under qemu; no other job runs them, and native runs skip their `target_arch = "riscv64"` code. Test jeth's changes in those crates with unit tests (the job passes `--lib`). No CI job runs tests in `crates/vendor/ark-ff` or `crates/vendor/alloy-eip7702`.

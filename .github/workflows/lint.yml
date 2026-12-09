@@ -1,18 +1,21 @@
-name: PR CI
+name: Lint
 
 on:
+  push:
+    branches: [main]
+  # jeth's own changes land without a pull request; this trigger serves pull requests from forks.
   pull_request:
     branches: [main]
 
 concurrency:
-  group: pr-ci-${{ github.ref }}
+  group: lint-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  pr-ci:
+  lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -21,13 +24,12 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
-      # cargo fmt at the root misses the separate guest workspace and includes vendored revm-bytecode.
-      - name: Check Rust formatting
-        run: |
-          git ls-files -z 'crates/*.rs' ':!crates/vendor/**' |
-            xargs -0 rustfmt --check --edition 2021
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: just
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: false
+      - run: just fmt-check
       - run: scripts/lint/python.sh
       - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1

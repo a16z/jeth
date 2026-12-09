@@ -1,0 +1,10 @@
+# `wt hook pre-merge -y` runs these on the commit about to land (`wt -y land <sha>` runs them, then
+# pushes): every check the pull-request workflow ran.
+[[pre-merge]]
+fmt = "just fmt-check"
+
+[[pre-merge]]
+python = "scripts/lint/python.sh"
+
+[[pre-merge]]
+typos = "typos"

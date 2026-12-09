@@ -7,6 +7,9 @@ set positional-arguments
 default:
     @just --list
 
+# `fmt` and `fmt-check` name files for rustfmt: `cargo fmt` at the root misses the separate
+# guest workspace and includes vendored revm-bytecode.
+
 # Format Rust under crates/ (vendor/ excluded) and the Python scripts.
 fmt:
     git ls-files 'crates/*.rs' ':!crates/vendor/**' | xargs rustfmt --edition 2021
