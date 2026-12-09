@@ -221,12 +221,16 @@ pub fn sload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     static_gas!(context.interpreter, SLOAD);
     popn_top!([], index, context.interpreter);
     let spec_id = context.interpreter.runtime_flag.spec_id();
-    let target = context.interpreter.input.target_address();
 
     if spec_id.is_enabled_in(BERLIN) {
         let additional_cold_cost = context.host.gas_params().cold_storage_additional_cost();
         let skip_cold = context.interpreter.gas.remaining() < additional_cold_cost;
-        let res = context.host.sload_skip_cold_load(target, *index, skip_cold);
+        // The address and the key are borrowed; neither is copied on a warm load.
+        let res = context.host.sload_skip_cold_load_at(
+            context.interpreter.input.target_address_ref(),
+            &*index,
+            skip_cold,
+        );
         match res {
             Ok(storage) => {
                 if storage.is_cold {
@@ -239,6 +243,7 @@ pub fn sload<WIRE: InterpreterTypes, H: Host + ?Sized>(
             Err(LoadError::DBError) => return context.interpreter.halt_fatal(),
         }
     } else {
+        let target = context.interpreter.input.target_address();
         let Some(storage) = context.host.sload(target, *index) else {
             return context.interpreter.halt_fatal();
         };

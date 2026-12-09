@@ -25,6 +25,10 @@ impl InputsTr for InputsImpl {
         self.target_address
     }
 
+    fn target_address_ref(&self) -> &Address {
+        &self.target_address
+    }
+
     fn caller_address(&self) -> Address {
         self.caller_address
     }

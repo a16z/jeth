@@ -622,6 +622,25 @@ impl<
     }
 
     #[inline]
+    fn sload_skip_cold_load_at(
+        &mut self,
+        address: &Address,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<StorageValue>, LoadError> {
+        self.journal_mut()
+            .sload_skip_cold_load_at(address, key, skip_cold_load)
+            .map_err(|e| {
+                cold_path();
+                let (ret, err) = e.into_parts();
+                if let Some(err) = err {
+                    *self.error() = Err(err.into());
+                }
+                ret
+            })
+    }
+
+    #[inline]
     fn load_account_info_skip_cold_load(
         &mut self,
         address: Address,

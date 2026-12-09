@@ -365,6 +365,18 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
     }
 
     #[inline]
+    fn sload_skip_cold_load_at(
+        &mut self,
+        address: &Address,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<StorageValue>, JournalLoadError<<Self::Database as Database>::Error>>
+    {
+        self.inner
+            .sload_assume_account_present_at(&mut self.database, address, key, skip_cold_load)
+    }
+
+    #[inline]
     fn sstore_skip_cold_load(
         &mut self,
         address: Address,

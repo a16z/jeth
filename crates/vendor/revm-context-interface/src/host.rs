@@ -114,6 +114,18 @@ pub trait Host {
         skip_cold_load: bool,
     ) -> Result<StateLoad<StorageValue>, LoadError>;
 
+    /// Sload with the address and the key borrowed. Same result and same state
+    /// changes as [`Host::sload_skip_cold_load`] for the same values.
+    #[inline]
+    fn sload_skip_cold_load_at(
+        &mut self,
+        address: &Address,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<StorageValue>, LoadError> {
+        self.sload_skip_cold_load(*address, *key, skip_cold_load)
+    }
+
     /// Sload, calls `ContextTr::journal_mut().sload(address, key)`
     fn sload(&mut self, address: Address, key: StorageKey) -> Option<StateLoad<StorageValue>> {
         self.sload_skip_cold_load(address, key, false).ok()

@@ -4,7 +4,7 @@ use bytecode::Bytecode;
 use context_interface::{
     context::{SStoreResult, SelfDestructResult, StateLoad},
     journaled_state::{
-        account::{JournaledAccount, JournaledAccountTr},
+        account::{sload_present_account, JournaledAccount, JournaledAccountTr},
         entry::{JournalEntryTr, SelfdestructionRevertStatus},
         AccountLoad, JournalCheckpoint, JournalLoadError, TransferError,
     },
@@ -1067,6 +1067,37 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             .map(|s| s.map(|s| s.present_value))
     }
 
+    /// Loads storage slot of an account that is already in the state, with the
+    /// address and the key borrowed.
+    ///
+    /// Same result, same slot state and same journal entry as
+    /// [`Self::sload_assume_account_present`] for the same values. The account
+    /// handle is not built, so the address is not copied.
+    #[inline]
+    pub fn sload_assume_account_present_at<DB: Database>(
+        &mut self,
+        db: &mut DB,
+        address: &Address,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<StorageValue>, JournalLoadError<DB::Error>> {
+        let Some(account) = self.state.get_mut(address) else {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        };
+
+        sload_present_account(
+            address,
+            account,
+            &mut self.journal,
+            self.warm_addresses.access_list(),
+            self.transaction_id,
+            db,
+            key,
+            skip_cold_load,
+        )
+        .map(|s| s.map(|s| s.present_value))
+    }
+
     /// Stores storage slot.
     ///
     /// If account is not present it will load from database
@@ -1275,6 +1306,73 @@ mod tests {
                                 });
                             assert_eq!(got, expected);
                             assert_eq!(actual, reference);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_address_sload_matches_the_handle_path() {
+        let address = Address::from([0x5a; 20]);
+        let other = Address::from([0x5b; 20]);
+        let keys = [U256::ZERO, U256::from(7), U256::MAX];
+        for present in [false, true] {
+            for created in [false, true] {
+                for prewarmed in 0..3 {
+                    for transaction_id in [0, 1, 2] {
+                        let mut reference = JournalInner::<JournalEntry>::new();
+                        reference.transaction_id = transaction_id;
+                        if present {
+                            let mut account = Account::default();
+                            if created {
+                                account.mark_created();
+                            }
+                            let mut slot = state::EvmStorageSlot::new(U256::from(13), 1);
+                            slot.present_value = U256::from(19);
+                            account.storage.insert(keys[1], slot);
+                            reference.state.insert(address, account);
+                        }
+                        if prewarmed != 0 {
+                            let listed = if prewarmed == 1 { address } else { other };
+                            reference
+                                .warm_addresses
+                                .set_access_list(HashMap::from_iter([(
+                                    listed,
+                                    HashSet::from_iter([keys[2]]),
+                                )]));
+                        }
+                        let mut actual = reference.clone();
+                        let mut reference_db = EmptyDB::default();
+                        let mut actual_db = EmptyDB::default();
+                        for skip in [true, false, true] {
+                            for key in keys {
+                                let expected = reference
+                                    .sload_assume_account_present(
+                                        &mut reference_db,
+                                        address,
+                                        key,
+                                        skip,
+                                    )
+                                    .map(|value| (value.is_cold, value.data))
+                                    .map_err(|error| {
+                                        matches!(error, JournalLoadError::ColdLoadSkipped)
+                                    });
+                                let got = actual
+                                    .sload_assume_account_present_at(
+                                        &mut actual_db,
+                                        &address,
+                                        &key,
+                                        skip,
+                                    )
+                                    .map(|value| (value.is_cold, value.data))
+                                    .map_err(|error| {
+                                        matches!(error, JournalLoadError::ColdLoadSkipped)
+                                    });
+                                assert_eq!(got, expected);
+                                assert_eq!(actual, reference);
+                            }
                         }
                     }
                 }

@@ -60,6 +60,20 @@ pub trait JournalTr {
         _skip_cold_load: bool,
     ) -> Result<StateLoad<StorageValue>, JournalLoadError<<Self::Database as Database>::Error>>;
 
+    /// Loads the storage value from Journal state, with the address and the
+    /// key borrowed. Same result and same state changes as
+    /// [`JournalTr::sload_skip_cold_load`] for the same values.
+    #[inline]
+    fn sload_skip_cold_load_at(
+        &mut self,
+        address: &Address,
+        key: &StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<StorageValue>, JournalLoadError<<Self::Database as Database>::Error>>
+    {
+        self.sload_skip_cold_load(*address, *key, skip_cold_load)
+    }
+
     /// Stores the storage value in Journal state.
     fn sstore(
         &mut self,

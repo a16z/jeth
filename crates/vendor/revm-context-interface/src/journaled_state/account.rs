@@ -134,6 +134,108 @@ unsafe fn copy_fixed(src: *const u8, dst: *mut u8, len: usize) {
     unsafe { core::ptr::copy_nonoverlapping(src, dst, core::hint::black_box(len)) }
 }
 
+/// Slot lookup shared by the account handle and by the lookup that borrows
+/// the address. The address is read only when the slot is cold or absent.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sload_slot<'s, DB: Database, ENTRY: JournalEntryTr>(
+    address: &Address,
+    account: &'s mut Account,
+    journal_entries: &mut Vec<ENTRY>,
+    access_list: &AddressMap<HashSet<StorageKey>>,
+    transaction_id: usize,
+    db: &mut DB,
+    key: &StorageKey,
+    skip_cold_load: bool,
+) -> Result<StateLoad<&'s mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+    // A retained account's slot table is rehashed at every doubling. When
+    // it is full, grow it by about four instead. Only capacity changes:
+    // keys, values, warmth and journal entries are those of the lookup below.
+    let storage = &mut account.storage;
+    if storage.len() == storage.capacity() {
+        storage.reserve(3 * storage.len() + 16);
+    }
+    let (slot, is_cold) = match account.storage.entry_ref(key) {
+        EntryRef::Occupied(occ) => {
+            let slot = occ.into_mut();
+            // skip load if account is cold.
+            let mut is_cold = false;
+            if slot.is_cold_transaction_id(transaction_id) {
+                // is storage cold
+                is_cold = access_list
+                    .get(address)
+                    .and_then(|v| v.get(key))
+                    .is_none();
+
+                if is_cold && skip_cold_load {
+                    return Err(JournalLoadError::ColdLoadSkipped);
+                }
+                // A warm slot already has this transaction id and a clear
+                // cold flag. Only cold slots need rebasing and marking.
+                slot.mark_warm_with_transaction_id(transaction_id);
+            }
+            (slot, is_cold)
+        }
+        EntryRef::Vacant(vac) => {
+            // is storage cold
+            let is_cold = access_list
+                .get(address)
+                .and_then(|v| v.get(key))
+                .is_none();
+
+            if is_cold && skip_cold_load {
+                return Err(JournalLoadError::ColdLoadSkipped);
+            }
+            // if storage was cleared, we don't need to ping db.
+            let value = if account.status.contains(state::AccountStatus::Created) {
+                StorageValue::ZERO
+            } else {
+                db.storage(*address, *key)?
+            };
+
+            let slot = vac.insert(EvmStorageSlot::new(value, transaction_id));
+            (slot, is_cold)
+        }
+    };
+
+    if is_cold {
+        // add it to journal as cold loaded.
+        journal_entries.push(ENTRY::storage_warmed(*address, *key));
+    }
+
+    Ok(StateLoad::new(slot, is_cold))
+}
+
+/// Loads a storage slot of an account that is already in the state, with the
+/// address and the key borrowed.
+///
+/// Same lookup, warmth rule, database read and journal entry as
+/// [`JournaledAccount::sload_concrete_error`] on a handle built for `address`
+/// from the same parts. No handle is built, so the address is not copied.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn sload_present_account<'s, DB: Database, ENTRY: JournalEntryTr>(
+    address: &Address,
+    account: &'s mut Account,
+    journal_entries: &mut Vec<ENTRY>,
+    access_list: &AddressMap<HashSet<StorageKey>>,
+    transaction_id: usize,
+    db: &mut DB,
+    key: &StorageKey,
+    skip_cold_load: bool,
+) -> Result<StateLoad<&'s mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+    sload_slot(
+        address,
+        account,
+        journal_entries,
+        access_list,
+        transaction_id,
+        db,
+        key,
+        skip_cold_load,
+    )
+}
+
 /// Journaled account contains both mutable account and journal entries.
 ///
 /// Useful to encapsulate account and journal entries together. So when account gets changed, we can add a journal entry for it.
@@ -231,65 +333,16 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         key: &StorageKey,
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        // A retained account's slot table is rehashed at every doubling. When
-        // it is full, grow it by about four instead. Only capacity changes:
-        // keys, values, warmth and journal entries are those of the lookup below.
-        let storage = &mut self.account.storage;
-        if storage.len() == storage.capacity() {
-            storage.reserve(3 * storage.len() + 16);
-        }
-        let (slot, is_cold) = match self.account.storage.entry_ref(key) {
-            EntryRef::Occupied(occ) => {
-                let slot = occ.into_mut();
-                // skip load if account is cold.
-                let mut is_cold = false;
-                if slot.is_cold_transaction_id(self.transaction_id) {
-                    // is storage cold
-                    is_cold = self
-                        .access_list
-                        .get(&self.address)
-                        .and_then(|v| v.get(key))
-                        .is_none();
-
-                    if is_cold && skip_cold_load {
-                        return Err(JournalLoadError::ColdLoadSkipped);
-                    }
-                    // A warm slot already has this transaction id and a clear
-                    // cold flag. Only cold slots need rebasing and marking.
-                    slot.mark_warm_with_transaction_id(self.transaction_id);
-                }
-                (slot, is_cold)
-            }
-            EntryRef::Vacant(vac) => {
-                // is storage cold
-                let is_cold = self
-                    .access_list
-                    .get(&self.address)
-                    .and_then(|v| v.get(key))
-                    .is_none();
-
-                if is_cold && skip_cold_load {
-                    return Err(JournalLoadError::ColdLoadSkipped);
-                }
-                // if storage was cleared, we don't need to ping db.
-                let value = if self.account.status.contains(state::AccountStatus::Created) {
-                    StorageValue::ZERO
-                } else {
-                    self.db.storage(self.address, *key)?
-                };
-
-                let slot = vac.insert(EvmStorageSlot::new(value, self.transaction_id));
-                (slot, is_cold)
-            }
-        };
-
-        if is_cold {
-            // add it to journal as cold loaded.
-            self.journal_entries
-                .push(ENTRY::storage_warmed(self.address, *key));
-        }
-
-        Ok(StateLoad::new(slot, is_cold))
+        sload_slot(
+            &self.address,
+            &mut *self.account,
+            &mut *self.journal_entries,
+            self.access_list,
+            self.transaction_id,
+            &mut *self.db,
+            key,
+            skip_cold_load,
+        )
     }
 
     #[cfg(test)]

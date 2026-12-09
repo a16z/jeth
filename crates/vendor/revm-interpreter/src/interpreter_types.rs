@@ -19,6 +19,8 @@ pub type Ip = *const u8;
 pub trait InputsTr {
     /// Returns target address of the call.
     fn target_address(&self) -> Address;
+    /// Returns target address of the call by reference.
+    fn target_address_ref(&self) -> &Address;
     /// Returns bytecode address of the call. For DELEGATECALL this address will be different from target address.
     /// And if initcode is called this address will be [`None`].
     fn bytecode_address(&self) -> Option<&Address>;
