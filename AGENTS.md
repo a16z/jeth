@@ -3,8 +3,7 @@
 branch → one commit on `origin/main` → independent review of that commit →
 `wt -y land <sha>`, which runs the `pre-merge` checks in `.config/wt.toml` and pushes the
 commit to `main`. Open no pull request and push no work branch.
-The repository's home is `a16z/jeth`: land a change there only with the owner's explicit
-authorization.
+The repository's home is `a16z/jeth`.
 
 The `pre-merge` checks run first-party rustfmt, Python lint and spelling; `lint.yml` runs the
 same checks on pushes to `main` and on pull requests from forks.
