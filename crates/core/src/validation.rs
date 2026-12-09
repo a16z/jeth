@@ -645,6 +645,17 @@ fn receipt_log_length(log: &alloy_primitives::Log) -> usize {
     alloy_rlp::length_of_length(payload_length) + payload_length
 }
 
+/// Append a fixed-size byte string with a length the compiler cannot see.
+/// A constant 20- or 32-byte length makes the compiler expand the copy in
+/// place, and for these one-aligned types on this target that is one byte
+/// load and one byte store for every byte. An opaque length keeps the library
+/// copy, which moves whole words. The bytes appended are the same: black_box
+/// returns its argument.
+#[inline(always)]
+fn append_fixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(core::hint::black_box(bytes));
+}
+
 /// Encode directly into the root builder's Vec, retaining the same canonical
 /// RLP bytes as Log::encode without passing each component through dyn BufMut.
 fn encode_receipt_log(log: &alloy_primitives::Log, out: &mut Vec<u8>) {
@@ -660,11 +671,11 @@ fn encode_receipt_log(log: &alloy_primitives::Log, out: &mut Vec<u8>) {
     };
     log_header.encode(out);
     out.push(0x94);
-    out.extend_from_slice(log.address.as_slice());
+    append_fixed(out, log.address.as_slice());
     topics.encode(out);
     for topic in log.topics() {
         out.push(0xa0);
-        out.extend_from_slice(topic.as_slice());
+        append_fixed(out, topic.as_slice());
     }
     if data.len() == 1 && data[0] < 0x80 {
         out.push(data[0]);
