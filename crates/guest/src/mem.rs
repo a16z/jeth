@@ -206,6 +206,14 @@ unsafe fn gather_32(s: *const u8) -> (u64, u64, u64, u64) {
 }
 
 pub(crate) unsafe fn memcpy_impl(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    memcpy_body(dst, src, n)
+}
+
+/// The copy itself. Always inlined, so the exported `memcpy` symbol holds the
+/// body and its one frame instead of setting up a frame, tearing it down and
+/// jumping to `memcpy_impl`.
+#[inline(always)]
+unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
     }
@@ -502,7 +510,7 @@ mod entry {
 mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-        super::memcpy_impl(dst, src, n)
+        super::memcpy_body(dst, src, n)
     }
     #[no_mangle]
     pub unsafe extern "C" fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8 {
