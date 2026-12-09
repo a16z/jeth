@@ -118,6 +118,22 @@ pub trait JournaledAccountTr {
     fn delegate(&mut self, address: Address);
 }
 
+/// Copies `len` bytes of a fixed-size value through the library copy.
+///
+/// The length is hidden from the compiler so that a 20-byte or 32-byte value
+/// with alignment 1 is moved by one call that works in words, not expanded in
+/// place into single-byte loads and stores. The bytes copied are the same.
+///
+/// # Safety
+///
+/// `src` must be readable and `dst` writable for `len` bytes, and the two
+/// ranges must not overlap.
+#[inline(always)]
+unsafe fn copy_fixed(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: forwarded from the caller; `black_box` returns its argument.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, core::hint::black_box(len)) }
+}
+
 /// Journaled account contains both mutable account and journal entries.
 ///
 /// Useful to encapsulate account and journal entries together. So when account gets changed, we can add a journal entry for it.
@@ -155,6 +171,41 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
             access_list,
             transaction_id,
             db,
+        }
+    }
+
+    /// Creates new JournaledAccount from a borrowed address.
+    ///
+    /// Same value as [`Self::new`]. The 20 address bytes go into the handle
+    /// through the library copy instead of one byte at a time.
+    #[inline]
+    pub fn new_at(
+        address: &Address,
+        account: &'a mut Account,
+        journal_entries: &'a mut Vec<ENTRY>,
+        db: &'a mut DB,
+        access_list: &'a AddressMap<HashSet<StorageKey>>,
+        transaction_id: usize,
+    ) -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        let place = out.as_mut_ptr();
+        // SAFETY: `place` points to storage for one `Self`. Each of the six
+        // fields is written exactly once below and none is read before
+        // `assume_init`. The address field is 20 bytes with alignment 1 and is
+        // filled from a live reference to 20 bytes that cannot overlap the new
+        // local. No field is dropped or overwritten.
+        unsafe {
+            copy_fixed(
+                address.as_slice().as_ptr(),
+                core::ptr::addr_of_mut!((*place).address).cast::<u8>(),
+                Address::len_bytes(),
+            );
+            core::ptr::addr_of_mut!((*place).account).write(account);
+            core::ptr::addr_of_mut!((*place).journal_entries).write(journal_entries);
+            core::ptr::addr_of_mut!((*place).access_list).write(access_list);
+            core::ptr::addr_of_mut!((*place).transaction_id).write(transaction_id);
+            core::ptr::addr_of_mut!((*place).db).write(db);
+            out.assume_init()
         }
     }
 
@@ -573,6 +624,36 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccountTr
 mod tests {
     use super::*;
     use database_interface::EmptyDB;
+
+    #[test]
+    fn new_at_builds_the_same_handle_as_new() {
+        for seed in 0u8..=255 {
+            let mut bytes = [0u8; 20];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = seed.wrapping_mul(31).wrapping_add((i as u8).wrapping_mul(17));
+            }
+            let address = Address::from(bytes);
+            let transaction_id = usize::from(seed) * 3 + 1;
+            let access_list = AddressMap::default();
+            let mut account = Account::default();
+            account.info.nonce = u64::from(seed);
+            let mut entries: Vec<JournalEntry> = Vec::new();
+            let mut db = EmptyDB::default();
+            let handle = JournaledAccount::new_at(
+                &address,
+                &mut account,
+                &mut entries,
+                &mut db,
+                &access_list,
+                transaction_id,
+            );
+            assert_eq!(handle.address, address);
+            assert_eq!(handle.transaction_id, transaction_id);
+            assert_eq!(handle.account.info.nonce, u64::from(seed));
+            assert!(handle.journal_entries.is_empty());
+            assert!(core::ptr::eq(handle.access_list, &access_list));
+        }
+    }
 
     #[test]
     fn borrowed_key_matches_control_warmth_and_gas_inputs() {

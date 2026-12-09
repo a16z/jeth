@@ -1021,8 +1021,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         };
 
         Ok(StateLoad::new(
-            JournaledAccount::new(
-                address,
+            JournaledAccount::new_at(
+                &address,
                 account,
                 &mut self.journal,
                 db,
