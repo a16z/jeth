@@ -457,7 +457,7 @@ mod entry {
 mod exports {
     #[no_mangle]
     pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-        super::entry::__jeth_aligned_copy(dst, src, n)
+        super::memcpy_impl(dst, src, n)
     }
     #[no_mangle]
     pub unsafe extern "C" fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8 {

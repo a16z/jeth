@@ -89,7 +89,6 @@ revm-context-interface = { path = "crates/vendor/revm-context-interface" }
 
 revm-interpreter = { path = "crates/vendor/revm-interpreter" }
 ark-ff = { path = "crates/vendor/ark-ff" }
-revm-bytecode = { path = "crates/vendor/revm-bytecode" }
 
 [workspace.lints.rust]
 # Guest pointer APIs and aligned reads require unsafe; explicit blocks mark each operation.

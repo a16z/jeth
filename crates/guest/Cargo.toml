@@ -76,7 +76,6 @@ alloy-evm = { path = "../vendor/alloy-evm" }
 revm-context = { path = "../vendor/revm-context" }
 revm-context-interface = { path = "../vendor/revm-context-interface" }
 revm-interpreter = { path = "../vendor/revm-interpreter" }
-revm-bytecode = { path = "../vendor/revm-bytecode" }
 alloy-eip7702 = { path = "../vendor/alloy-eip7702" }
 # Fixed foldhash seeds (design law L5): hashbrown iteration order must be
 # identical across the compute_advice/proven ELF pair — upstream seeds from
