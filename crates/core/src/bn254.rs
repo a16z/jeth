@@ -66,7 +66,7 @@ pub(crate) fn g1_mul(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], Precompile
         p
     };
     let k = Fr::from_be_bytes_mod_order(scalar);
-    let product = windowed_glv(p, k);
+    let product = hinted_mul(p, k);
     let mut out = [0u8; 64];
     if let Some((x, y)) = product.xy() {
         write_fq(&mut out[..32], x);
@@ -122,6 +122,342 @@ fn windowed_glv(point: G1Affine, scalar: Fr) -> G1Affine {
         }
     }
     result
+}
+
+/// Advice words of one hinted product: the two Montgomery coordinates of the
+/// product, then sign, low word and high word of u1, u2, v1 and v2.
+const HINT_WORDS: usize = 20;
+/// Bound on |u1| and |u2|. With λ² + λ + 1 = 0 in Fr, a nonzero pair (a, b)
+/// with a + b·λ = 0 in Fr has a² − a·b + b² ≥ r, so a pair below this bound
+/// with a + b·λ = 0 is the zero pair.
+const U_BOUND: u128 = 1 << 100;
+/// Bound on |v1| and |v2|: keeps the digit recoding inside 128 bits.
+const V_BOUND: u128 = 1 << 126;
+
+fn signed_fr((negative, magnitude): (bool, u128)) -> Fr {
+    let value = Fr::from(magnitude);
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
+/// `k·P` checked against an advised product instead of computed.
+///
+/// The prover advises a point R and four short signed integers with
+/// (u1 + u2·λ)·k = v1 + v2·λ in Fr. The guest checks that equation, that R is
+/// on the curve, that (u1, u2) is nonzero and below `U_BOUND`, and that
+/// u1·R + u2·φ(R) − v1·P − v2·φ(P) is the identity, where φ is the curve
+/// endomorphism acting as λ. Then c = u1 + u2·λ is nonzero in Fr and
+/// c·R = (v1 + v2·λ)·P = c·k·P, and the group has prime order r, so R = k·P.
+/// The check is local to the call and uses no challenge. The four scalars
+/// have about 66 bits, so the joint loop has about half the doublings of the
+/// two-scalar loop. Without a hint the guest computes the product as before.
+#[cfg_attr(
+    any(feature = "compute_advice", not(target_arch = "riscv64")),
+    expect(clippy::expect_used, reason = "the flag word is one only with a hint")
+)]
+fn hinted_mul(point: G1Affine, scalar: Fr) -> G1Affine {
+    use crate::advice::advice_u64;
+    if point.is_zero() || scalar.is_zero() {
+        return G1Affine::identity();
+    }
+    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+    let supplied = hint::words(point, scalar);
+    let available = advice_u64!(u64::from(supplied.is_some()));
+    assert!(available <= 1, "product hint flag");
+    if available == 0 {
+        return windowed_glv(point, scalar);
+    }
+    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+    let generated = supplied.expect("generated product hint");
+    let words: [u64; HINT_WORDS] = core::array::from_fn(|_i| advice_u64!(generated[_i]));
+    checked_product(point, scalar, &words)
+}
+
+/// P, 3P, 5P, 7P.
+fn odd_multiples(point: G1Affine) -> [G1Affine; 4] {
+    let twice = affine_add(point, point);
+    let mut table = [point; 4];
+    for i in 1..4 {
+        table[i] = affine_add(table[i - 1], twice);
+    }
+    table
+}
+
+/// Width-four signed digits of a value below 2^127, least significant first.
+fn signed_digits(mut value: u128) -> ([i8; 130], usize) {
+    let mut digits = [0i8; 130];
+    let mut len = 0;
+    while value != 0 {
+        if value & 1 == 1 {
+            let low = (value & 15) as i8;
+            let digit = if low >= 8 { low - 16 } else { low };
+            digits[len] = digit;
+            let step = u128::from(digit.unsigned_abs());
+            value = if digit > 0 {
+                value - step
+            } else {
+                value + step
+            };
+        }
+        value >>= 1;
+        len += 1;
+    }
+    (digits, len)
+}
+
+/// Accepts only R = k·P; see `hinted_mul`. `point` is a finite curve point
+/// and `scalar` is nonzero.
+fn checked_product(point: G1Affine, scalar: Fr, words: &[u64; HINT_WORDS]) -> G1Affine {
+    let coordinate = |at: usize| {
+        let raw = BigInt([words[at], words[at + 1], words[at + 2], words[at + 3]]);
+        assert!(raw < Fq::MODULUS, "noncanonical product advice");
+        Fq::new_unchecked(raw)
+    };
+    let product = G1Affine::new_unchecked(coordinate(0), coordinate(4));
+    assert!(
+        product.is_on_curve() && product.is_in_correct_subgroup_assuming_on_curve(),
+        "product advice off the curve"
+    );
+    let part = |at: usize| {
+        assert!(words[at] <= 1, "product hint sign");
+        (
+            words[at] == 1,
+            u128::from(words[at + 1]) | (u128::from(words[at + 2]) << 64),
+        )
+    };
+    let (u1, u2, v1, v2) = (part(8), part(11), part(14), part(17));
+    assert!(
+        u1.1 < U_BOUND && u2.1 < U_BOUND && (u1.1 | u2.1) != 0 && v1.1 < V_BOUND && v2.1 < V_BOUND,
+        "product hint size"
+    );
+    let lambda = Config::LAMBDA;
+    assert!(
+        (signed_fr(u1) + lambda * signed_fr(u2)) * scalar == signed_fr(v1) + lambda * signed_fr(v2),
+        "product hint scalar relation"
+    );
+    // u1·R + u2·φ(R) − v1·P − v2·φ(P): a stream is added when its flag is
+    // true for a positive digit.
+    let of_product = odd_multiples(product);
+    let of_point = odd_multiples(point);
+    let streams = [
+        (signed_digits(u1.1), of_product, !u1.0),
+        (
+            signed_digits(u2.1),
+            of_product.map(|entry| Config::endomorphism_affine(&entry)),
+            !u2.0,
+        ),
+        (signed_digits(v1.1), of_point, v1.0),
+        (
+            signed_digits(v2.1),
+            of_point.map(|entry| Config::endomorphism_affine(&entry)),
+            v2.0,
+        ),
+    ];
+    let length = streams.iter().map(|stream| stream.0 .1).max().unwrap_or(0);
+    let mut result = G1Affine::identity();
+    for bit in (0..length).rev() {
+        result = affine_add(result, result);
+        for ((digits, _), table, positive) in &streams {
+            let digit = digits[bit];
+            if digit != 0 {
+                let addend = table[(digit.unsigned_abs() / 2) as usize];
+                result = affine_add(
+                    result,
+                    if (digit > 0) == *positive {
+                        addend
+                    } else {
+                        -addend
+                    },
+                );
+            }
+        }
+    }
+    assert!(result.is_zero(), "product hint point relation");
+    product
+}
+
+/// Prover side of the hinted product. Never part of the proven program: a
+/// wrong or missing hint costs the prover its proof or the saving, nothing
+/// else, because `checked_product` decides.
+#[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+mod hint {
+    use super::{signed_fr, Config, Fr, G1Affine, HINT_WORDS, U_BOUND, V_BOUND};
+    use alloy_primitives::U512;
+    use ark_ec::{scalar_mul::glv::GLVConfig, AffineRepr, CurveGroup};
+    use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
+
+    /// Sign and magnitude; zero is never negative.
+    #[derive(Clone, Copy)]
+    struct Int {
+        negative: bool,
+        magnitude: U512,
+    }
+
+    impl Int {
+        fn new(negative: bool, magnitude: U512) -> Self {
+            Self {
+                negative: negative && !magnitude.is_zero(),
+                magnitude,
+            }
+        }
+
+        fn add(self, other: Self) -> Self {
+            if self.negative == other.negative {
+                Self::new(self.negative, self.magnitude + other.magnitude)
+            } else if self.magnitude >= other.magnitude {
+                Self::new(self.negative, self.magnitude - other.magnitude)
+            } else {
+                Self::new(other.negative, other.magnitude - self.magnitude)
+            }
+        }
+
+        fn sub(self, other: Self) -> Self {
+            self.add(Self::new(!other.negative, other.magnitude))
+        }
+
+        fn mul(self, other: Self) -> Self {
+            Self::new(
+                self.negative != other.negative,
+                self.magnitude * other.magnitude,
+            )
+        }
+
+        /// Nearest integer to self / divisor, for a positive divisor.
+        fn div_round(self, divisor: U512) -> Self {
+            let quotient = self.magnitude / divisor;
+            let rest = self.magnitude % divisor;
+            let up = rest > divisor - rest;
+            Self::new(self.negative, quotient + U512::from(u8::from(up)))
+        }
+    }
+
+    /// a + b·ω with ω² + ω + 1 = 0.
+    type Eisenstein = (Int, Int);
+
+    fn product(x: Eisenstein, y: Eisenstein) -> Eisenstein {
+        let last = x.1.mul(y.1);
+        (
+            x.0.mul(y.0).sub(last),
+            x.0.mul(y.1).add(x.1.mul(y.0)).sub(last),
+        )
+    }
+
+    fn difference(x: Eisenstein, y: Eisenstein) -> Eisenstein {
+        (x.0.sub(y.0), x.1.sub(y.1))
+    }
+
+    /// a² − a·b + b², never negative.
+    fn norm(x: Eisenstein) -> U512 {
+        x.0.mul(x.0).sub(x.0.mul(x.1)).add(x.1.mul(x.1)).magnitude
+    }
+
+    /// Nearest Eisenstein integer to x / y for nonzero y.
+    fn quotient(x: Eisenstein, y: Eisenstein) -> Eisenstein {
+        let size = norm(y);
+        let conjugate = (y.0.sub(y.1), Int::new(!y.1.negative, y.1.magnitude));
+        let scaled = product(x, conjugate);
+        (scaled.0.div_round(size), scaled.1.div_round(size))
+    }
+
+    /// The two signed parts of a scalar: s = a + b·λ in Fr.
+    fn split(scalar: Fr) -> Eisenstein {
+        let wide = |value: Fr| {
+            let limbs = value.into_bigint().0;
+            U512::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3], 0, 0, 0, 0])
+        };
+        let ((positive_1, k1), (positive_2, k2)) = Config::scalar_decomposition(scalar);
+        (
+            Int::new(!positive_1, wide(k1)),
+            Int::new(!positive_2, wide(k2)),
+        )
+    }
+
+    fn to_fr(value: Int) -> Option<Fr> {
+        let limbs = value.magnitude.as_limbs();
+        if limbs[4..].iter().any(|&limb| limb != 0) {
+            return None;
+        }
+        let field = Fr::from_bigint(BigInt([limbs[0], limbs[1], limbs[2], limbs[3]]))?;
+        Some(if value.negative { -field } else { field })
+    }
+
+    fn small(value: Int, bound: u128) -> Option<(bool, u128)> {
+        let limbs = value.magnitude.as_limbs();
+        if limbs[2..].iter().any(|&limb| limb != 0) {
+            return None;
+        }
+        let magnitude = u128::from(limbs[0]) | (u128::from(limbs[1]) << 64);
+        (magnitude < bound).then_some((value.negative, magnitude))
+    }
+
+    /// Euclid's algorithm on (modulus, value) in the Eisenstein integers,
+    /// stopped at the first remainder of norm below 2^129. Returns (u, v)
+    /// with u·value − v a multiple of `modulus`.
+    fn reduce(modulus: Eisenstein, value: Eisenstein) -> Option<(Eisenstein, Eisenstein)> {
+        let zero = Int::new(false, U512::ZERO);
+        let one = Int::new(false, U512::from(1u8));
+        let bound = U512::from(1u8) << 129;
+        let (mut r0, mut r1) = (modulus, value);
+        let (mut t0, mut t1) = ((zero, zero), (one, zero));
+        for _ in 0..1024 {
+            if norm(r1) < bound {
+                return Some((t1, r1));
+            }
+            let q = quotient(r0, r1);
+            let r2 = difference(r0, product(q, r1));
+            let t2 = difference(t0, product(q, t1));
+            (r0, r1, t0, t1) = (r1, r2, t1, t2);
+        }
+        None
+    }
+
+    /// (u1, u2, v1, v2) with (u1 + u2·λ)·k = v1 + v2·λ in Fr, or nothing.
+    pub(super) fn short_relation(scalar: Fr) -> Option<[(bool, u128); 4]> {
+        let lambda = Config::LAMBDA;
+        if !(lambda.square() + lambda + Fr::ONE).is_zero() {
+            return None;
+        }
+        // A nonzero pair (a, b) with a + b·λ = 0 in Fr, from the split of
+        // 2^128·λ: its second part cannot be 2^128 itself.
+        let shift = Int::new(false, U512::from(1u8) << 128);
+        let (a, b) = split(lambda * Fr::from(1u128 << 127).double());
+        let modulus = (a, b.sub(shift));
+        if modulus.0.magnitude.is_zero() && modulus.1.magnitude.is_zero() {
+            return None;
+        }
+        if !(to_fr(modulus.0)? + lambda * to_fr(modulus.1)?).is_zero() {
+            return None;
+        }
+        let (u, v) = reduce(modulus, split(scalar))?;
+        let parts = [
+            small(u.0, U_BOUND)?,
+            small(u.1, U_BOUND)?,
+            small(v.0, V_BOUND)?,
+            small(v.1, V_BOUND)?,
+        ];
+        let holds = (signed_fr(parts[0]) + lambda * signed_fr(parts[1])) * scalar
+            == signed_fr(parts[2]) + lambda * signed_fr(parts[3]);
+        (holds && (parts[0].1 | parts[1].1) != 0).then_some(parts)
+    }
+
+    /// The advice words of `checked_product` for a finite point and a
+    /// nonzero scalar. The product is computed without the advice tape.
+    pub(super) fn words(point: G1Affine, scalar: Fr) -> Option<[u64; HINT_WORDS]> {
+        let parts = short_relation(scalar)?;
+        let (x, y) = point.mul_bigint(scalar.into_bigint()).into_affine().xy()?;
+        let mut words = [0u64; HINT_WORDS];
+        words[..4].copy_from_slice(&x.0 .0);
+        words[4..8].copy_from_slice(&y.0 .0);
+        for (chunk, (negative, magnitude)) in words[8..].chunks_exact_mut(3).zip(parts) {
+            chunk[0] = u64::from(negative);
+            chunk[1] = magnitude as u64;
+            chunk[2] = (magnitude >> 64) as u64;
+        }
+        Some(words)
+    }
 }
 
 /// Both inputs are valid curve points. Handle infinity, inverse pairs, and
@@ -316,6 +652,77 @@ mod tests {
         assert_eq!(affine_add(g, -g), zero);
         assert_eq!(affine_add(g, g), g.into_group().double().into_affine());
         assert_eq!(affine_add(-g, -g), (-g).into_group().double().into_affine());
+    }
+
+    #[test]
+    fn endomorphism_acts_as_lambda_and_lambda_is_a_cube_root_of_one() {
+        let lambda = Config::LAMBDA;
+        assert!((lambda.square() + lambda + Fr::ONE).is_zero());
+        let g = G1Affine::generator();
+        assert_eq!(
+            Config::endomorphism_affine(&g),
+            g.mul_bigint(lambda.into_bigint()).into_affine()
+        );
+    }
+
+    #[test]
+    fn product_hint_exists_is_short_and_checks() {
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let g = G1Affine::generator();
+        for round in 0..2_000u64 {
+            let k = Fr::from_be_bytes_mod_order(&random_bytes(&mut state));
+            let point = g.mul_bigint([round + 1]).into_affine();
+            let words = hint::words(point, k).expect("hint for a random scalar");
+            for part in words[8..].chunks_exact(3) {
+                assert!(part[2] < 1 << 8, "hint part above 72 bits");
+            }
+            assert_eq!(
+                checked_product(point, k, &words),
+                point.mul_bigint(k.into_bigint()).into_affine()
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "product hint point relation")]
+    fn product_hint_rejects_another_point() {
+        let g = G1Affine::generator();
+        let k = Fr::from(0x1234_5678_9abc_def0u64).square().square();
+        let mut words = hint::words(g, k).unwrap();
+        let other = affine_add(g.mul_bigint(k.into_bigint()).into_affine(), g);
+        words[..4].copy_from_slice(&other.x.0 .0);
+        words[4..8].copy_from_slice(&other.y.0 .0);
+        let _ = checked_product(g, k, &words);
+    }
+
+    #[test]
+    #[should_panic(expected = "product hint scalar relation")]
+    fn product_hint_rejects_another_relation() {
+        let g = G1Affine::generator();
+        let k = Fr::from(0x1234_5678_9abc_def0u64).square().square();
+        let mut words = hint::words(g, k).unwrap();
+        words[15] ^= 1;
+        let _ = checked_product(g, k, &words);
+    }
+
+    #[test]
+    #[should_panic(expected = "product hint size")]
+    fn product_hint_rejects_zero_multiplier() {
+        let g = G1Affine::generator();
+        let k = Fr::from(5u64);
+        let mut words = hint::words(g, k).unwrap();
+        words[8..].fill(0);
+        let _ = checked_product(g, k, &words);
+    }
+
+    #[test]
+    #[should_panic(expected = "product advice off the curve")]
+    fn product_hint_rejects_point_off_the_curve() {
+        let g = G1Affine::generator();
+        let k = Fr::from(5u64);
+        let mut words = hint::words(g, k).unwrap();
+        words[4..8].copy_from_slice(&(g.y + Fq::ONE).0 .0);
+        let _ = checked_product(g, k, &words);
     }
 
     #[test]
