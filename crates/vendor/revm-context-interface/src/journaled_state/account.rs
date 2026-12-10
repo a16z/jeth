@@ -134,6 +134,53 @@ unsafe fn copy_fixed(src: *const u8, dst: *mut u8, len: usize) {
     unsafe { core::ptr::copy_nonoverlapping(src, dst, core::hint::black_box(len)) }
 }
 
+/// Copies the 20 bytes of an address.
+///
+/// The bytes copied are those of [`copy_fixed`] with length 20. Two
+/// placements are moved here by aligned reads and writes that stay inside the
+/// 20 bytes: both pointers on an 8-byte boundary, and the source four bytes
+/// past one with the destination on one. Every other placement goes through
+/// the library copy as before.
+///
+/// # Safety
+///
+/// `src` must be readable and `dst` writable for 20 bytes, and the two ranges
+/// must not overlap.
+#[inline(always)]
+#[allow(clippy::cast_ptr_alignment, clippy::cast_possible_truncation)]
+unsafe fn copy_address(src: *const u8, dst: *mut u8) {
+    let from = src as usize & 7;
+    if dst as usize & 7 != 0 || from & 3 != 0 {
+        // SAFETY: forwarded from the caller.
+        unsafe { copy_fixed(src, dst, Address::len_bytes()) };
+        return;
+    }
+    // SAFETY: the caller gives 20 readable bytes at `src` and 20 writable
+    // bytes at `dst`. The destination is 8-aligned, so its two doublewords at
+    // offsets 0 and 8 and its word at offset 16 are aligned and cover exactly
+    // bytes 0..20. With `from == 0` the source is read the same way. With
+    // `from == 4` the source word at offset 0 is 4-aligned and the two
+    // doublewords at offsets 4 and 12 are 8-aligned; together they cover
+    // exactly bytes 0..20. The values are taken as little-endian byte strings,
+    // so each destination byte `i` receives source byte `i`: `low` holds
+    // bytes 0..4, `middle` bytes 4..12 and `high` bytes 12..20.
+    unsafe {
+        if from == 0 {
+            dst.cast::<u64>().write(src.cast::<u64>().read());
+            dst.add(8).cast::<u64>().write(src.add(8).cast::<u64>().read());
+            dst.add(16).cast::<u32>().write(src.add(16).cast::<u32>().read());
+        } else {
+            let low = u64::from(u32::from_le(src.cast::<u32>().read()));
+            let middle = u64::from_le(src.add(4).cast::<u64>().read());
+            let high = u64::from_le(src.add(12).cast::<u64>().read());
+            dst.cast::<u64>().write((low | (middle << 32)).to_le());
+            dst.add(8).cast::<u64>().write(((middle >> 32) | (high << 32)).to_le());
+            // The shifted value is below 2^32, so the cast keeps all of it.
+            dst.add(16).cast::<u32>().write(((high >> 32) as u32).to_le());
+        }
+    }
+}
+
 /// Slot lookup shared by the account handle and by the lookup that borrows
 /// the address. The address is read only when the slot is cold or absent.
 #[allow(clippy::too_many_arguments)]
@@ -279,7 +326,7 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
     /// Creates new JournaledAccount from a borrowed address.
     ///
     /// Same value as [`Self::new`]. The 20 address bytes go into the handle
-    /// through the library copy instead of one byte at a time.
+    /// by aligned words or through the library copy, not one byte at a time.
     #[inline]
     pub fn new_at(
         address: &Address,
@@ -297,10 +344,9 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         // filled from a live reference to 20 bytes that cannot overlap the new
         // local. No field is dropped or overwritten.
         unsafe {
-            copy_fixed(
+            copy_address(
                 address.as_slice().as_ptr(),
                 core::ptr::addr_of_mut!((*place).address).cast::<u8>(),
-                Address::len_bytes(),
             );
             core::ptr::addr_of_mut!((*place).account).write(account);
             core::ptr::addr_of_mut!((*place).journal_entries).write(journal_entries);
@@ -705,6 +751,32 @@ mod tests {
             assert_eq!(handle.account.info.nonce, u64::from(seed));
             assert!(handle.journal_entries.is_empty());
             assert!(core::ptr::eq(handle.access_list, &access_list));
+        }
+    }
+
+    #[test]
+    fn copy_address_matches_a_slice_copy_at_every_placement() {
+        #[repr(align(8))]
+        struct Words([u8; 40]);
+
+        for from in 0..8 {
+            for to in 0..8 {
+                for seed in [0u8, 1, 0x5a, 0xff] {
+                    let mut source = Words([0; 40]);
+                    for (i, byte) in source.0.iter_mut().enumerate() {
+                        *byte = seed ^ (i as u8).wrapping_mul(29).wrapping_add(7);
+                    }
+                    let mut copied = Words([!seed; 40]);
+                    let mut expected = [!seed; 40];
+                    expected[to..to + 20].copy_from_slice(&source.0[from..from + 20]);
+                    // SAFETY: both ranges are 20 bytes inside separate
+                    // 40-byte arrays.
+                    unsafe {
+                        copy_address(source.0.as_ptr().add(from), copied.0.as_mut_ptr().add(to));
+                    }
+                    assert_eq!(copied.0, expected, "from {from} to {to} seed {seed}");
+                }
+            }
         }
     }
 
