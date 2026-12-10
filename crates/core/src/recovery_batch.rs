@@ -2,7 +2,7 @@
 
 mod word_point;
 
-use word_point::{add_any, add_finite, Point, WordField};
+use word_point::{add_assign_any, add_finite, Point, WordField};
 
 use crate::advice::advice_u64;
 use crate::crypto::{prepare_recovery, N};
@@ -522,7 +522,10 @@ fn chain_step(scalars: &mut [u128], points: &mut [Point], word: u64) {
     let (moved, kept) = (scalars[from], scalars[into]);
     assert!(moved >= kept, "recovery chain order");
     scalars[from] = moved - kept;
-    points[into] = add_any(&points[into], &points[from]);
+    let [target, source] = points
+        .get_disjoint_mut([into, from])
+        .expect("recovery chain indices");
+    add_assign_any(target, source);
 }
 
 /// Whether Σ scalar·point over `terms` is the point at infinity.
