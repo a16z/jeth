@@ -381,7 +381,9 @@ impl SparseState {
                 )),
                 resolver: RefCell::new(resolver),
                 address_hashes: RefCell::new(AddressMemo::with_capacity(witness.state.len() / 8)),
-                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 8)),
+                // Sizing hint only: a memo regrows once it is 70% full, and one
+                // regrowth costs more than the larger table does to clear.
+                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 4)),
                 last_read: RefCell::new(LastRead::NONE),
             },
             codes,
@@ -449,7 +451,9 @@ impl StatelessTrie for SparseState {
                 )),
                 resolver: RefCell::new(resolver),
                 address_hashes: RefCell::new(AddressMemo::with_capacity(witness.state.len() / 8)),
-                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 8)),
+                // Sizing hint only: a memo regrows once it is 70% full, and one
+                // regrowth costs more than the larger table does to clear.
+                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 4)),
                 last_read: RefCell::new(LastRead::NONE),
             },
             bytecode,
