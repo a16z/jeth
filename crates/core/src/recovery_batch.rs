@@ -125,6 +125,83 @@ pub fn verify() {
     jolt::end_cycle_tracking("recovery_batch");
 }
 
+/// A byte string built eight bytes at a time and hashed in one shot.
+///
+/// `words` holds the finished bytes as little-endian words. `pending` holds
+/// the next `count < 8` bytes in its low bytes; its other bytes are zero.
+struct WordWriter {
+    words: Vec<u64>,
+    pending: u64,
+    count: usize,
+}
+
+impl WordWriter {
+    fn with_capacity(bytes: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(bytes.div_ceil(8)),
+            pending: 0,
+            count: 0,
+        }
+    }
+
+    /// Appends the eight little-endian bytes of `word`.
+    #[inline]
+    fn word(&mut self, word: u64) {
+        let shift = 8 * self.count;
+        self.words.push(self.pending | word << shift);
+        // Keeps the top `count` bytes of `word`; two shifts stay in range at `shift == 0`.
+        self.pending = (word >> 1) >> (63 - shift);
+    }
+
+    /// Appends one byte.
+    #[inline]
+    fn byte(&mut self, byte: u8) {
+        self.pending |= u64::from(byte) << (8 * self.count);
+        self.count += 1;
+        if self.count == 8 {
+            self.words.push(self.pending);
+            self.pending = 0;
+            self.count = 0;
+        }
+    }
+
+    /// Keccak-256 of the bytes appended so far.
+    fn digest(mut self) -> B256 {
+        let len = 8 * self.words.len() + self.count;
+        if self.count != 0 {
+            self.words.push(self.pending);
+        }
+        if cfg!(target_endian = "little") {
+            // SAFETY: `words` owns at least `len` initialized bytes, `u8` has
+            // alignment one, and on a little-endian target the memory of a
+            // word is its little-endian byte string.
+            keccak256(unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), len) })
+        } else {
+            let mut bytes = Vec::with_capacity(8 * self.words.len());
+            for word in &self.words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            keccak256(&bytes[..len])
+        }
+    }
+}
+
+/// The four little-endian words of `bytes`, in order.
+#[inline]
+fn le_words(bytes: &[u8; 32]) -> [u64; 4] {
+    let words = core::ptr::from_ref(bytes).cast::<[u64; 4]>();
+    if cfg!(target_endian = "little") && words as usize & 7 == 0 {
+        // SAFETY: the pointer is aligned for `u64` by the test above, covers
+        // the 32 readable bytes of `bytes`, and every bit pattern is a `u64`.
+        return unsafe { words.read() };
+    }
+    core::array::from_fn(|i| {
+        let mut word = [0; 8];
+        word.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+        u64::from_le_bytes(word)
+    })
+}
+
 impl Batch {
     /// Digest of every equation of the batch, in order.
     ///
@@ -139,25 +216,30 @@ impl Batch {
     fn transcript(&self) -> B256 {
         const DOMAIN: &[u8] = b"jeth/recovery-batch/v2/tuples";
         // One-shot keccak uses the guest inline; alloy's streaming hasher does not.
-        let mut bytes = Vec::with_capacity(DOMAIN.len() + 8 + 129 * self.equations.len());
-        bytes.extend_from_slice(DOMAIN);
-        bytes.extend_from_slice(&(self.equations.len() as u64).to_le_bytes());
+        // The byte string is the same as before; it is only built by words.
+        let mut bytes = WordWriter::with_capacity(DOMAIN.len() + 8 + 129 * self.equations.len());
+        for &byte in DOMAIN {
+            bytes.byte(byte);
+        }
+        bytes.word(self.equations.len() as u64);
         for equation in &self.equations {
             for limb in equation.nonce.x().e() {
-                bytes.extend_from_slice(&limb.to_le_bytes());
+                bytes.word(limb);
             }
-            bytes.extend_from_slice(&equation.message);
+            for word in le_words(&equation.message) {
+                bytes.word(word);
+            }
             for limb in equation.s.e() {
-                bytes.extend_from_slice(&limb.to_le_bytes());
+                bytes.word(limb);
             }
             for limb in equation.key.x().e() {
-                bytes.extend_from_slice(&limb.to_le_bytes());
+                bytes.word(limb);
             }
             let nonce_odd = equation.nonce.y().e()[0] & 1;
             let key_odd = equation.key.y().e()[0] & 1;
-            bytes.push((nonce_odd | key_odd << 1) as u8);
+            bytes.byte((nonce_odd | key_odd << 1) as u8);
         }
-        keccak256(bytes)
+        bytes.digest()
     }
 
     fn verify(&self) {

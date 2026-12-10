@@ -164,6 +164,81 @@ fn transcript_binds_count_order_and_every_component() {
     assert_ne!(lambda, challenge(batch.transcript(), 1).e());
 }
 
+/// The transcript byte string as it was built before the word writer.
+fn transcript_by_bytes(equations: &[Equation]) -> B256 {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"jeth/recovery-batch/v2/tuples");
+    bytes.extend_from_slice(&(equations.len() as u64).to_le_bytes());
+    for equation in equations {
+        for limb in equation.nonce.x().e() {
+            bytes.extend_from_slice(&limb.to_le_bytes());
+        }
+        bytes.extend_from_slice(&equation.message);
+        for limb in equation.s.e() {
+            bytes.extend_from_slice(&limb.to_le_bytes());
+        }
+        for limb in equation.key.x().e() {
+            bytes.extend_from_slice(&limb.to_le_bytes());
+        }
+        let nonce_odd = equation.nonce.y().e()[0] & 1;
+        let key_odd = equation.key.y().e()[0] & 1;
+        bytes.push((nonce_odd | key_odd << 1) as u8);
+    }
+    keccak256(bytes)
+}
+
+#[test]
+fn transcript_by_words_equals_transcript_by_bytes() {
+    // 129 bytes per equation: nine batch sizes meet every byte phase.
+    let mut equations = Vec::new();
+    for i in 0..9 {
+        assert_eq!(
+            Batch {
+                equations: equations.clone()
+            }
+            .transcript(),
+            transcript_by_bytes(&equations)
+        );
+        let mut equation = valid_equation(i + 2);
+        equation.message[31 - i as usize] = 0x80 | i as u8;
+        equations.push(equation);
+    }
+}
+
+#[test]
+fn word_writer_matches_a_byte_vector_at_every_phase() {
+    for lead in 0..9usize {
+        let mut writer = WordWriter::with_capacity(0);
+        let mut bytes = Vec::new();
+        for i in 0..lead {
+            writer.byte(0xa0 + i as u8);
+            bytes.push(0xa0 + i as u8);
+        }
+        for word in [0x8877_6655_4433_2211_u64, u64::MAX, 0, 0x0102_0304_0506_0708] {
+            writer.word(word);
+            bytes.extend_from_slice(&word.to_le_bytes());
+            writer.byte(0xfe);
+            bytes.push(0xfe);
+        }
+        assert_eq!(writer.digest(), keccak256(&bytes));
+    }
+}
+
+#[test]
+fn le_words_reads_little_endian_at_every_alignment() {
+    let mut buffer = [0u8; 48];
+    for (i, byte) in buffer.iter_mut().enumerate() {
+        *byte = 0x11 * (i as u8 % 15) + 1;
+    }
+    for offset in 0..8 {
+        let bytes: &[u8; 32] = buffer[offset..offset + 32].try_into().unwrap();
+        let words = le_words(bytes);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(word.to_le_bytes(), bytes[8 * i..8 * i + 8]);
+        }
+    }
+}
+
 #[test]
 fn first_challenge_of_a_block_is_keccak_of_its_message() {
     let digest = keccak256(b"digest");
