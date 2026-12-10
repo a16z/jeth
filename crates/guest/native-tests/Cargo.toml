@@ -28,6 +28,8 @@ keccak-multiblock = []
 # Count prototype: the fused-tail dispatch, on the native fallbacks.
 keccak-tailblock = ["keccak-multiblock"]
 keccak-shared-restore = ["keccak-tailblock"]
+# Count prototype: the one-block dispatch, on its native model.
+keccak-shortblock = ["keccak-tailblock"]
 compute_advice = []
 guest = []
 keccak-census = []
