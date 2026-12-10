@@ -333,80 +333,6 @@ unsafe fn finish_with_tail(
     }
 }
 
-/// The counts of whole words that take the one-block inline: the counts
-/// with the most calls on the reference block. Every other count keeps the
-/// copying path, so that each compiled copy of the hash expands only these.
-#[cfg(feature = "keccak-shortblock")]
-#[inline(always)]
-const fn short_hot(words: usize) -> bool {
-    matches!(words, 4 | 8 | 10 | 14)
-}
-
-/// The whole hash of a message shorter than one rate block whose `words`
-/// whole 8-byte words are at the 8-aligned `src`: lane `words` of the padded
-/// block (last bytes, `0x01`, and `0x80` at byte 7 when `words == 16`) is
-/// the word at `lane`; the four digest lanes go to the 8-aligned `dst`.
-/// Every read precedes the four writes, so `dst` may overlap `lane` or the
-/// message.
-/// `words` must satisfy `short_hot`. On the guest this is one one-block
-/// inline of `jolt_inlines_keccak256`.
-#[cfg(feature = "keccak-shortblock")]
-#[inline(always)]
-unsafe fn short_block(words: usize, lane: *const u64, src: *const u64, dst: *mut u64) {
-    #[cfg(feature = "guest")]
-    {
-        match words {
-            4 => jolt_inlines_keccak256::keccak256_short_4(lane, src, dst),
-            8 => jolt_inlines_keccak256::keccak256_short_8(lane, src, dst),
-            10 => jolt_inlines_keccak256::keccak256_short_10(lane, src, dst),
-            14 => jolt_inlines_keccak256::keccak256_short_14(lane, src, dst),
-            _ => core::hint::unreachable_unchecked(),
-        }
-    }
-    #[cfg(not(feature = "guest"))]
-    {
-        let mut lanes = [0u64; STATE_WORDS];
-        for (i, word) in lanes.iter_mut().enumerate().take(words) {
-            *word = read_volatile(src.add(i));
-        }
-        lanes[words] = read_volatile(lane);
-        if words < RATE_WORDS - 1 {
-            lanes[RATE_WORDS - 1] = 1 << 63;
-        }
-        f1600(lanes.as_mut_ptr());
-        for (i, word) in lanes.iter().enumerate().take(DIGEST_WORDS) {
-            write_volatile(dst.add(i), *word);
-        }
-    }
-}
-
-/// A whole aligned one-block hash: builds the padded lane, runs the one-block
-/// inline for the count of whole words, and stores the digest lanes after
-/// the last load, straight to an aligned `out` (which may overlap the input).
-#[cfg(feature = "keccak-shortblock")]
-#[inline(always)]
-unsafe fn short_aligned(src: *const u8, rem: usize, out: *mut u8) {
-    let mut buf = MaybeUninit::<[u64; DIGEST_WORDS]>::uninit();
-    let buf = buf.as_mut_ptr().cast::<u64>();
-    let words = rem >> 3;
-    let r = rem & 7;
-    // The word at src + 8 * words holds stream bytes only when r > 0.
-    let data = if r != 0 {
-        load_word::<0>(src.cast::<u64>().add(words))
-    } else {
-        0
-    };
-    let pad = 1u64 << (8 * r);
-    let top = ((rem >> 7) as u64) << 63;
-    write_volatile(buf, (data & (pad - 1)) | pad | top);
-    let direct = out as usize & 7 == 0;
-    let dst = if direct { out.cast::<u64>() } else { buf };
-    short_block(words, buf, src.cast(), dst);
-    if !direct {
-        store_digest(buf, out);
-    }
-}
-
 #[inline(always)]
 unsafe fn put<const XOR: bool>(p: *mut u64, v: u64) {
     if XOR {
@@ -621,13 +547,6 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
     let mut rem = len;
     if rem < RATE_BYTES {
         count_permutations(1);
-        #[cfg(feature = "keccak-shortblock")]
-        {
-            if src as usize & 7 == 0 && short_hot(rem >> 3) {
-                short_aligned(src, rem, out);
-                return;
-            }
-        }
         // Every possible short length selects the same padding grammar with
         // constant lane counts. The range guard above makes the fallback dead.
         match rem {

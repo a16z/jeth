@@ -44,11 +44,6 @@ keccak-tailblock = ["keccak-multiblock"]
 # With it: a hash resumed from the prefix cache continues from the stored
 # state in place (the fused tails only read it) when it stores nothing more.
 keccak-shared-restore = ["keccak-tailblock"]
-# Count prototype, off by default: an 8-aligned message shorter than one rate
-# block is hashed by one inline chosen by its count of whole words (the
-# one-block inlines of jolt-inlines-keccak256, funct7 0x0B to 0x0D), which
-# reads the words from the caller. Same host-tool rule.
-keccak-shortblock = ["keccak-tailblock", "jolt-inlines-keccak256/shortblock"]
 default = ["keccak-prefix-cache", "bn254-miller-residue", "keccak-tailblock", "keccak-shared-restore"]
 guest = ["jeth-core/code-library"]
 # Keccak census: per-call counters + `keccak[phase]` println lines in the
