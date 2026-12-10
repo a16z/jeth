@@ -47,6 +47,19 @@ fn with_batch<T>(f: impl FnOnce(&mut Batch) -> T) -> T {
     }
 }
 
+/// Room taken when the first equation of a batch arrives. The size is not
+/// part of any result: a batch with more equations grows as a vector does.
+const FIRST_ROOM: usize = 512;
+
+fn defer(equation: Equation) {
+    with_batch(|batch| {
+        if batch.equations.capacity() == 0 {
+            batch.equations.reserve_exact(FIRST_ROOM);
+        }
+        batch.equations.push(equation);
+    });
+}
+
 pub(crate) fn scalar(bytes: [u8; 32]) -> Secp256k1Fr {
     let mut value = U256::from_be_bytes(bytes);
     if value >= N {
@@ -85,7 +98,7 @@ pub(crate) fn recover(sig: &[u8; 64], recid: u8, message: &[u8; 32]) -> Option<[
     let Ok(key) = key else { unreachable!() };
     equation.key = key;
     let result = address(&equation.key);
-    with_batch(|batch| batch.equations.push(equation));
+    defer(equation);
     result
 }
 
@@ -106,7 +119,7 @@ pub(crate) fn verify_pubkey(vk: &[u8; 65], sig: &Signature, message: B256) -> Op
     let mut equation = prepare_recovery(&sig_bytes, u8::from(sig.v()), &message.0)?;
     equation.key = key;
     let sender = Address::from_slice(&keccak256(&vk[1..])[12..]);
-    with_batch(|batch| batch.equations.push(equation));
+    defer(equation);
     Some(sender)
 }
 
