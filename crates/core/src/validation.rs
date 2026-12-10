@@ -425,6 +425,23 @@ fn bloom_positions(hash: &B256) -> [usize; 3] {
     })
 }
 
+/// The topic by value. A `B256` is align 1, so a plain copy out of a slice
+/// loads its 32 bytes one at a time. A topic that lies on a word boundary is
+/// read as four words instead; any other topic takes the plain copy. The value
+/// returned is the same on either path.
+#[inline]
+fn topic_value(topic: &B256) -> B256 {
+    let words = core::ptr::from_ref(topic).cast::<[u64; 4]>();
+    if words as usize & 7 != 0 {
+        return *topic;
+    }
+    // SAFETY: `words` is word aligned (tested just above) and points at the 32
+    // readable bytes of `topic`. Both arrays occupy 32 bytes with no padding
+    // or invalid bit patterns, and native-endian words keep the byte order the
+    // bytes have in memory.
+    B256::from(unsafe { core::mem::transmute::<[u64; 4], [u8; 32]>(words.read()) })
+}
+
 /// Receipt root + block bloom; `hash_address` supplies `keccak256(address)`
 /// for log emitters (the trie's execution-time memo), topics are memoized here.
 pub(crate) fn receipt_root_bloom(
@@ -444,7 +461,8 @@ pub(crate) fn receipt_root_bloom(
             let mut logs_bloom = WordBloom::default();
             for log in receipt.logs() {
                 logs_bloom.accrue_hash(&hash_address(log.address));
-                for &topic in log.topics() {
+                for topic in log.topics() {
+                    let topic = topic_value(topic);
                     let positions = topics
                         .entry(topic)
                         .or_insert_with(|| bloom_positions(&keccak256(topic)));
@@ -752,6 +770,44 @@ mod tests {
                 actual.accrue_positions(&bloom_positions(&hash));
                 assert_eq!(actual.into_bloom(), expected.into_bloom());
             }
+        }
+    }
+
+    #[test]
+    fn topic_value_matches_plain_copy_at_every_alignment() {
+        #[repr(C, align(8))]
+        struct Slot<const LEAD: usize> {
+            lead: [u8; LEAD],
+            topic: B256,
+        }
+        fn check<const LEAD: usize>(topic: B256) {
+            let slot = Slot::<LEAD> {
+                lead: [0xa5; LEAD],
+                topic,
+            };
+            assert_eq!(core::ptr::from_ref(&slot.topic) as usize & 7, LEAD & 7);
+            assert_eq!(topic_value(&slot.topic), topic);
+            assert_eq!(slot.lead, [0xa5; LEAD]);
+        }
+        let mut seed = 0x1d87_4c3a_95e2_b06fu64;
+        for _ in 0..64 {
+            let mut bytes = [0u8; 32];
+            for byte in &mut bytes {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *byte = seed as u8;
+            }
+            let topic = B256::from(bytes);
+            check::<0>(topic);
+            check::<1>(topic);
+            check::<2>(topic);
+            check::<3>(topic);
+            check::<4>(topic);
+            check::<5>(topic);
+            check::<6>(topic);
+            check::<7>(topic);
+            check::<8>(topic);
         }
     }
 
