@@ -7,7 +7,7 @@ use context_interface::{cfg::GasParams, host::LoadError, Host};
 use core::{cmp::min, ops::Range};
 use primitives::{
     hardfork::SpecId::{self, *},
-    Address, B256, U256,
+    Address, U256,
 };
 use state::Bytecode;
 
@@ -58,7 +58,7 @@ pub fn load_acc_and_calc_gas<H: Host + ?Sized>(
     transfers_value: bool,
     create_empty_account: bool,
     stack_gas_limit: u64,
-) -> Option<(u64, Bytecode, B256)> {
+) -> Option<(u64, Bytecode)> {
     // Transfer value cost
     if transfers_value {
         gas!(
@@ -69,7 +69,7 @@ pub fn load_acc_and_calc_gas<H: Host + ?Sized>(
     }
 
     // load account delegated and deduct dynamic gas.
-    let (gas, state_gas_cost, bytecode, code_hash) =
+    let (gas, state_gas_cost, bytecode) =
         load_account_delegated_handle_error(context, to, transfers_value, create_empty_account)?;
     let interpreter = &mut context.interpreter;
 
@@ -99,19 +99,19 @@ pub fn load_acc_and_calc_gas<H: Host + ?Sized>(
         gas_limit = gas_limit.saturating_add(host.gas_params().call_stipend());
     }
 
-    Some((gas_limit, bytecode, code_hash))
+    Some((gas_limit, bytecode))
 }
 
 /// Loads accounts and its delegate account.
 ///
-/// Returns `(regular_gas_cost, state_gas_cost, bytecode, code_hash)`.
+/// Returns `(regular_gas_cost, state_gas_cost, bytecode)`.
 #[inline]
 pub fn load_account_delegated_handle_error<H: Host + ?Sized>(
     context: &mut InstructionContext<'_, H, impl InterpreterTypes>,
     to: Address,
     transfers_value: bool,
     create_empty_account: bool,
-) -> Option<(u64, u64, Bytecode, B256)> {
+) -> Option<(u64, u64, Bytecode)> {
     // move this to static gas.
     let remaining_gas = context.interpreter.gas.remaining();
     match load_account_delegated(
@@ -137,7 +137,7 @@ pub fn load_account_delegated_handle_error<H: Host + ?Sized>(
 ///
 /// Assumption is that warm gas is already deducted.
 ///
-/// Returns `(regular_gas_cost, state_gas_cost, bytecode, code_hash)`.
+/// Returns `(regular_gas_cost, state_gas_cost, bytecode)`.
 /// `state_gas_cost` is non-zero only when creating a new empty account (EIP-8037).
 #[inline]
 pub fn load_account_delegated<H: Host + ?Sized>(
@@ -147,7 +147,7 @@ pub fn load_account_delegated<H: Host + ?Sized>(
     address: Address,
     transfers_value: bool,
     create_empty_account: bool,
-) -> Result<(u64, u64, Bytecode, B256), LoadError> {
+) -> Result<(u64, u64, Bytecode), LoadError> {
     let mut cost = 0;
     let mut state_gas_cost = 0;
     let is_berlin = spec.is_enabled_in(SpecId::BERLIN);
@@ -162,7 +162,6 @@ pub fn load_account_delegated<H: Host + ?Sized>(
         cost += additional_cold_cost;
     }
     let mut bytecode = account.code.clone().unwrap_or_default();
-    let mut code_hash = account.code_hash();
     // New account cost, as account is empty there is no delegated account and we can return early.
     if create_empty_account && account.is_empty {
         cost += host
@@ -171,7 +170,7 @@ pub fn load_account_delegated<H: Host + ?Sized>(
         if host.is_amsterdam_eip8037_enabled() && transfers_value {
             state_gas_cost += host.gas_params().new_account_state_gas();
         }
-        return Ok((cost, state_gas_cost, bytecode, code_hash));
+        return Ok((cost, state_gas_cost, bytecode));
     }
 
     // load delegate code if account is EIP-7702
@@ -191,8 +190,7 @@ pub fn load_account_delegated<H: Host + ?Sized>(
             cost += additional_cold_cost;
         }
         bytecode = delegate_account.code.clone().unwrap_or_default();
-        code_hash = delegate_account.code_hash();
     }
 
-    Ok((cost, state_gas_cost, bytecode, code_hash))
+    Ok((cost, state_gas_cost, bytecode))
 }

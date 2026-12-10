@@ -153,7 +153,7 @@ pub fn call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return core::ptr::null();
     };
 
-    let Some((gas_limit, bytecode, bytecode_hash)) =
+    let Some((gas_limit, bytecode)) =
         load_acc_and_calc_gas(&mut context, to, has_transfer, true, local_gas_limit)
     else {
         return core::ptr::null();
@@ -165,10 +165,10 @@ pub fn call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: to,
-            caller: context.interpreter.input.target_address(),
-            bytecode_address: to,
-            known_bytecode: (bytecode_hash, bytecode),
+            target_address: to.into(),
+            caller: context.interpreter.input.target_address().into(),
+            bytecode_address: to.into(),
+            known_bytecode: (None, bytecode),
             value: CallValue::Transfer(value),
             scheme: CallScheme::Call,
             is_static: context.interpreter.runtime_flag.is_static(),
@@ -198,7 +198,7 @@ pub fn call_code<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return core::ptr::null();
     };
 
-    let Some((gas_limit, bytecode, bytecode_hash)) =
+    let Some((gas_limit, bytecode)) =
         load_acc_and_calc_gas(&mut context, to, has_transfer, false, local_gas_limit)
     else {
         return core::ptr::null();
@@ -210,10 +210,10 @@ pub fn call_code<WIRE: InterpreterTypes, H: Host + ?Sized>(
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: context.interpreter.input.target_address(),
-            caller: context.interpreter.input.target_address(),
-            bytecode_address: to,
-            known_bytecode: (bytecode_hash, bytecode),
+            target_address: context.interpreter.input.target_address().into(),
+            caller: context.interpreter.input.target_address().into(),
+            bytecode_address: to.into(),
+            known_bytecode: (None, bytecode),
             value: CallValue::Transfer(value),
             scheme: CallScheme::CallCode,
             is_static: context.interpreter.runtime_flag.is_static(),
@@ -243,7 +243,7 @@ pub fn delegate_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return core::ptr::null();
     };
 
-    let Some((gas_limit, bytecode, bytecode_hash)) =
+    let Some((gas_limit, bytecode)) =
         load_acc_and_calc_gas(&mut context, to, false, false, local_gas_limit)
     else {
         return core::ptr::null();
@@ -255,10 +255,10 @@ pub fn delegate_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: context.interpreter.input.target_address(),
-            caller: context.interpreter.input.caller_address(),
-            bytecode_address: to,
-            known_bytecode: (bytecode_hash, bytecode),
+            target_address: context.interpreter.input.target_address().into(),
+            caller: context.interpreter.input.caller_address().into(),
+            bytecode_address: to.into(),
+            known_bytecode: (None, bytecode),
             value: CallValue::Apparent(context.interpreter.input.call_value()),
             scheme: CallScheme::DelegateCall,
             is_static: context.interpreter.runtime_flag.is_static(),
@@ -288,7 +288,7 @@ pub fn static_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return core::ptr::null();
     };
 
-    let Some((gas_limit, bytecode, bytecode_hash)) =
+    let Some((gas_limit, bytecode)) =
         load_acc_and_calc_gas(&mut context, to, false, false, local_gas_limit)
     else {
         return core::ptr::null();
@@ -300,10 +300,10 @@ pub fn static_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: to,
-            caller: context.interpreter.input.target_address(),
-            bytecode_address: to,
-            known_bytecode: (bytecode_hash, bytecode),
+            target_address: to.into(),
+            caller: context.interpreter.input.target_address().into(),
+            bytecode_address: to.into(),
+            known_bytecode: (None, bytecode),
             value: CallValue::Transfer(U256::ZERO),
             scheme: CallScheme::StaticCall,
             is_static: true,

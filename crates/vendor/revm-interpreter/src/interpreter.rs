@@ -1376,8 +1376,8 @@ mod tests {
                         SharedMemory::new(),
                         ExtBytecode::new(padded_test_bytecode(Bytes::copy_from_slice(&code))),
                         InputsImpl {
-                            target_address: Address::from(target),
-                            caller_address: Address::from(caller),
+                            target_address: Address::from(target).into(),
+                            caller_address: Address::from(caller).into(),
                             ..InputsImpl::default()
                         },
                         false,
@@ -1432,7 +1432,7 @@ mod tests {
                             STOP,
                         ]))),
                         InputsImpl {
-                            caller_address: Address::from([0x53; 20]),
+                            caller_address: Address::from([0x53; 20]).into(),
                             input: crate::CallInput::Bytes(Bytes::copy_from_slice(&bytes)),
                             ..InputsImpl::default()
                         },

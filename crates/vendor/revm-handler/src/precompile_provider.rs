@@ -142,7 +142,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for EthPrecompiles {
         context: &mut CTX,
         inputs: &CallInputs,
     ) -> Result<Option<InterpreterResult>, String> {
-        let Some(precompile) = self.precompiles.get(&inputs.bytecode_address) else {
+        let Some(precompile) = self.precompiles.get(&inputs.bytecode_address.0) else {
             return Ok(None);
         };
 
