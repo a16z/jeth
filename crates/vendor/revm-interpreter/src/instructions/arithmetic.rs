@@ -34,6 +34,41 @@ pub(super) fn add_word(a: U256, b: &mut U256) {
     }
 }
 
+// SUB leaves `a - b` in the place of `b`, the word under the popped `a`. The
+// subtrahend commonly fits in one limb (small constants, offsets). The low limb
+// is then one subtraction, the three high limbs of the result are those of `a`,
+// and a borrow, when the low limb needs one, is taken from them a limb at a time;
+// a borrow out of the top limb is dropped, as subtraction modulo 2^256 requires.
+// Every other subtrahend takes the full-width path.
+#[inline(always)]
+pub(super) fn sub_word(a: U256, b: &mut U256) {
+    let wide = {
+        let y = b.as_limbs();
+        (y[1] | y[2] | y[3]) != 0
+    };
+    if wide {
+        *b = a.wrapping_sub(*b);
+        return;
+    }
+    let x = a.as_limbs();
+    // SAFETY: 256 bits fill four limbs, so every limb value is a valid word.
+    let y = unsafe { b.as_limbs_mut() };
+    let (low, borrow) = x[0].overflowing_sub(y[0]);
+    y[0] = low;
+    y[1] = x[1];
+    y[2] = x[2];
+    y[3] = x[3];
+    if borrow {
+        for limb in &mut y[1..] {
+            let (difference, underflow) = limb.overflowing_sub(1);
+            *limb = difference;
+            if !underflow {
+                break;
+            }
+        }
+    }
+}
+
 // Two one-limb operands have an exact two-limb product.
 #[inline(always)]
 pub(super) fn mul_word(a: U256, b: U256) -> U256 {
@@ -303,7 +338,7 @@ pub fn signextend<WIRE: InterpreterTypes, H: ?Sized>(
 
 #[cfg(test)]
 mod small_word_tests {
-    use super::{add_word, div_word, mul_word};
+    use super::{add_word, div_word, mul_word, sub_word};
     use primitives::U256;
 
     #[test]
@@ -413,6 +448,63 @@ mod small_word_tests {
                 let mut swapped = a;
                 add_word(b, &mut swapped);
                 assert_eq!(swapped, result, "{limbs:x?} + {addend:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_limb_subtrahend_borrows_as_far_as_full_width_subtraction() {
+        let ones = u64::MAX;
+        // Minuends whose low limbs are zero, so a borrow runs through 0, 1, 2 or 3 of the
+        // limbs above the low one, stops at a limb that is not zero, or leaves the word.
+        let words = [
+            [0, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+            [0, 0, 0, ones],
+            [0, 0, 1 << 32, 0],
+            [0, ones, 0, 0],
+            [5, 0, 0, 0],
+            [5, 0, 0, 9],
+            [1, 0, 0, 1],
+            [ones, 0, 0, 0],
+            [ones, ones, ones, ones],
+        ];
+        let subtrahends = [0, 1, 2, 5, 6, ones - 1, ones];
+        for limbs in words {
+            for subtrahend in subtrahends {
+                let a = U256::from_limbs(limbs);
+                let b = U256::from(subtrahend);
+                let mut result = b;
+                sub_word(a, &mut result);
+                assert_eq!(result, a.wrapping_sub(b), "{limbs:x?} - {subtrahend:#x}");
+                // With the operands exchanged a wide word underneath takes the
+                // full-width path.
+                let mut swapped = a;
+                sub_word(b, &mut swapped);
+                assert_eq!(swapped, b.wrapping_sub(a), "{subtrahend:#x} - {limbs:x?}");
+            }
+        }
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        for _ in 0..256 {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let a = U256::from_limbs(core::array::from_fn(|_| next()));
+            let b = U256::from_limbs(core::array::from_fn(|_| next()));
+            for (a, b) in [
+                (a, b),
+                (U256::from(a.as_limbs()[0]), U256::from(b.as_limbs()[0])),
+                (a, U256::from(b.as_limbs()[0])),
+                (U256::from(a.as_limbs()[0]), b),
+            ] {
+                let mut result = b;
+                sub_word(a, &mut result);
+                assert_eq!(result, a.wrapping_sub(b));
             }
         }
     }
