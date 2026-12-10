@@ -431,15 +431,27 @@ fn bloom_positions(hash: &B256) -> [usize; 3] {
 /// returned is the same on either path.
 #[inline]
 fn topic_value(topic: &B256) -> B256 {
-    let words = core::ptr::from_ref(topic).cast::<[u64; 4]>();
-    if words as usize & 7 != 0 {
+    let word = core::ptr::from_ref(topic).cast::<u64>();
+    if word as usize & 7 != 0 {
         return *topic;
     }
-    // SAFETY: `words` is word aligned (tested just above) and points at the 32
-    // readable bytes of `topic`. Both arrays occupy 32 bytes with no padding
-    // or invalid bit patterns, and native-endian words keep the byte order the
-    // bytes have in memory.
-    B256::from(unsafe { core::mem::transmute::<[u64; 4], [u8; 32]>(words.read()) })
+    // SAFETY: `word` is word aligned (tested just above) and points at the 32
+    // readable bytes of `topic`, which are four whole words. The loads are
+    // volatile only to keep this path apart from the plain copy above: given
+    // ordinary loads the compiler folds the two paths into one copy with
+    // alignment 1, and the guest reads the topic one byte at a time again.
+    let words = unsafe {
+        [
+            word.read_volatile(),
+            word.add(1).read_volatile(),
+            word.add(2).read_volatile(),
+            word.add(3).read_volatile(),
+        ]
+    };
+    // SAFETY: both arrays occupy 32 bytes with no padding or invalid bit
+    // patterns, and native-endian words keep the byte order the bytes have in
+    // memory.
+    B256::from(unsafe { core::mem::transmute::<[u64; 4], [u8; 32]>(words) })
 }
 
 /// Receipt root + block bloom; `hash_address` supplies `keccak256(address)`
