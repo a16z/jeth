@@ -294,8 +294,53 @@ impl SharedMemory {
     }
 
     /// Resizes the memory in-place so that `len` is equal to `new_len`.
+    ///
+    /// The common case, growth between word-aligned lengths inside the
+    /// capacity already reserved, is handled here without a call, so the
+    /// caller needs no frame for it. It is the same zero fill and the same
+    /// new length as [`Self::resize_general`] performs for that case; every
+    /// other case goes there.
     #[inline]
     pub fn resize(&mut self, new_size: usize) {
+        // SAFETY: as `context_bytes_mut`: `&mut self` and no live `Ref` or
+        // `RefMut` on the buffer make this exclusive view unique. The guard
+        // `resize_general` takes would only set and restore the borrow flag.
+        let buffer = unsafe { &mut *self.buffer().as_ptr() };
+        let new_len = self.my_checkpoint + new_size;
+        let old_len = buffer.len();
+        let base = buffer.as_mut_ptr();
+        if new_len > old_len
+            && (old_len | new_len) & 31 == 0
+            && buffer.capacity() - old_len >= new_len - old_len
+            && base as usize & 7 == 0
+        {
+            // SAFETY: the capacity covers the full range, so `reserve` would
+            // not move or grow the allocation; the range endpoints are
+            // multiples of 32 and the allocation is checked for word
+            // alignment. Every newly visible byte is initialized before the
+            // length is set, including storage reused after a child.
+            unsafe {
+                let mut dst = base.add(old_len).cast::<u64>();
+                let end = base.add(new_len).cast::<u64>();
+                while dst != end {
+                    dst.write_volatile(0);
+                    dst.add(1).write_volatile(0);
+                    dst.add(2).write_volatile(0);
+                    dst.add(3).write_volatile(0);
+                    dst = dst.add(4);
+                }
+                buffer.set_len(new_len);
+            }
+            return;
+        }
+        self.resize_general(new_size);
+    }
+
+    /// [`Self::resize`] for every case: growth that needs a larger or moved
+    /// allocation, lengths off a word boundary, shrinking, and no change.
+    #[cold]
+    #[inline(never)]
+    fn resize_general(&mut self, new_size: usize) {
         let mut buffer = self.buffer().dbg_borrow_mut();
         let new_len = self.my_checkpoint + new_size;
         let old_len = buffer.len();
@@ -887,5 +932,37 @@ mod tests {
         assert_eq!(sm1.buffer_ref().len(), 32);
         assert_eq!(sm1.len(), 32);
         assert_eq!(sm1.buffer_ref().get(0..32), Some(&[0_u8; 32] as &[u8]));
+    }
+
+    #[test]
+    fn resize_in_and_past_the_capacity_matches_a_plain_vector() {
+        for capacity in [0, 32, 64, 4096] {
+            let mut memory = SharedMemory::with_capacity(capacity);
+            let mut model: Vec<u8> = Vec::new();
+            let mut state = 0x243f_6a88_85a3_08d3u64;
+            for step in 0..400 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let words = (state % 9) as usize;
+                // Mostly word multiples inside the capacity, sometimes off a
+                // word boundary, sometimes far past the capacity.
+                let size = match step % 5 {
+                    0 => 32 * words + (state >> 8) as usize % 32,
+                    1 => 32 * words * 40,
+                    _ => 32 * words,
+                };
+                memory.resize(size);
+                model.resize(size, 0);
+                assert_eq!(memory.len(), size);
+                assert_eq!(&*memory.slice_range(0..size), model.as_slice());
+                assert!(memory.buffer().try_borrow_mut().is_ok());
+                if size != 0 {
+                    let at = (state >> 16) as usize % size;
+                    memory.set(at, &[0xc3]);
+                    model[at] = 0xc3;
+                }
+            }
+        }
     }
 }
