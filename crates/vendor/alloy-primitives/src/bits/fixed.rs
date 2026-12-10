@@ -55,8 +55,58 @@ impl<const N: usize> PartialEq for FixedBytes<N> {
             } else {
                 true
             }
+        } else if N == 20 && (a as usize | b as usize) & 3 == 0 {
+            // SAFETY: each array holds 20 initialized bytes and the guard
+            // proves both pointers are four-aligned.
+            unsafe { four_aligned_equality_20(a, b) }
         } else {
             unaligned_equality(&self.0, &other.0)
+        }
+    }
+}
+
+/// Equality of two 20-byte values whose pointers are both four-aligned.
+///
+/// Each side is read as three little-endian words holding bytes 0..8, 8..16
+/// and 16..20, so the result is that of comparing the 20 bytes one by one.
+///
+/// # Safety
+///
+/// `a` and `b` must each point to 20 initialized bytes and be four-aligned.
+#[inline(never)]
+unsafe fn four_aligned_equality_20(a: *const u8, b: *const u8) -> bool {
+    // SAFETY: forwarded from the caller.
+    let (a0, a1, a2) = unsafe { four_aligned_words_20(a) };
+    // SAFETY: forwarded from the caller.
+    let (b0, b1, b2) = unsafe { four_aligned_words_20(b) };
+    ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0
+}
+
+/// The 20 bytes at `p` as little-endian words: bytes 0..8, bytes 8..16 and,
+/// zero-extended, bytes 16..20.
+///
+/// # Safety
+///
+/// `p` must point to 20 initialized bytes and be four-aligned.
+#[inline(always)]
+unsafe fn four_aligned_words_20(p: *const u8) -> (u64, u64, u64) {
+    // SAFETY: `p` is four-aligned, so it is either eight-aligned or four past
+    // an eight-aligned address. In the first case the doublewords at offsets 0
+    // and 8 and the word at offset 16 are aligned. In the second the word at
+    // offset 0 and the doublewords at offsets 4 and 12 are aligned. Either
+    // way the three reads cover exactly bytes 0..20.
+    unsafe {
+        if p as usize & 7 == 0 {
+            (
+                u64::from_le(p.cast::<u64>().read()),
+                u64::from_le(p.add(8).cast::<u64>().read()),
+                u64::from(u32::from_le(p.add(16).cast::<u32>().read())),
+            )
+        } else {
+            let low = u64::from(u32::from_le(p.cast::<u32>().read()));
+            let middle = u64::from_le(p.add(4).cast::<u64>().read());
+            let high = u64::from_le(p.add(12).cast::<u64>().read());
+            (low | (middle << 32), (middle >> 32) | (high << 32), high >> 32)
         }
     }
 }
@@ -839,6 +889,44 @@ mod tests {
         check::<20>();
         check::<32>();
         check::<33>();
+    }
+
+    #[test]
+    fn four_aligned_equality_matches_byte_reference() {
+        #[repr(align(8))]
+        struct Words([u8; 32]);
+
+        for aoff in [0, 4] {
+            for boff in [0, 4] {
+                let mut a = Words([0x3c; 32]);
+                let mut b = Words([0xc3; 32]);
+                for i in 0..20 {
+                    let value = (i as u8).wrapping_mul(41).wrapping_add(5);
+                    a.0[aoff + i] = value;
+                    b.0[boff + i] = value;
+                }
+                for index in 0..=20 {
+                    for bit in 0..8 {
+                        if index < 20 {
+                            b.0[boff + index] ^= 1 << bit;
+                        }
+                        // SAFETY: FixedBytes is transparent over an alignment-one
+                        // byte array. Both complete arrays fit inside their buffers.
+                        let (left, right) = unsafe {
+                            (
+                                &*a.0.as_ptr().add(aoff).cast::<FixedBytes<20>>(),
+                                &*b.0.as_ptr().add(boff).cast::<FixedBytes<20>>(),
+                            )
+                        };
+                        assert_eq!(left == right, index == 20, "{aoff} {boff} {index} {bit}");
+                        assert_eq!(right == left, index == 20, "{boff} {aoff} {index} {bit}");
+                        if index < 20 {
+                            b.0[boff + index] ^= 1 << bit;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     macro_rules! test_fmt {
