@@ -6,7 +6,6 @@ use jolt_inlines_sdk::ec::{AffinePoint, CurveParams, ECField};
 use jolt_inlines_secp256k1::{Secp256k1Curve, Secp256k1Error, Secp256k1Fq};
 
 #[derive(Clone, Debug)]
-#[repr(transparent)]
 pub(super) struct WordField(pub(super) Secp256k1Fq);
 
 impl PartialEq for WordField {
@@ -181,57 +180,11 @@ pub(super) fn add_finite(left: &Point, right: &Point) -> Point {
     reason = "Kept inline on purpose; rows were measured with it."
 )]
 #[inline(always)]
-#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
 pub(super) fn add_any(left: &Point, right: &Point) -> Point {
     if right.is_infinity() {
         return left.clone();
     }
     add_finite(left, right)
-}
-
-/// `left += right` in place; either operand can be infinity. On the guest target the
-/// generic case (both finite, different x) is one fused inline call; equal x keeps
-/// the SDK doubling or gives infinity, as `add_finite` does.
-#[inline(always)]
-pub(super) fn add_assign_any(left: &mut Point, right: &Point) {
-    #[cfg(target_arch = "riscv64")]
-    {
-        if right.is_infinity() {
-            return;
-        }
-        if left.is_infinity() {
-            *left = right.clone();
-            return;
-        }
-        if left.x() == right.x() {
-            *left = if left.y() == right.y() {
-                left.double()
-            } else {
-                Point::infinity()
-            };
-            return;
-        }
-        const {
-            assert!(core::mem::size_of::<Point>() == 64 && core::mem::align_of::<Point>() == 8);
-        }
-        let out = core::ptr::from_mut(left).cast::<u64>();
-        // SAFETY: `Point` is `repr(C)` over two `repr(transparent)` four-limb fields
-        // (64 bytes, x then y), both references are valid for eight limbs, the
-        // coordinates are canonical by the `Point` invariant and the x coordinates
-        // differ (tested just above, limb by limb on canonical values). The inline
-        // stores only after all its loads, so writing over `left` is sound.
-        unsafe {
-            jolt_inlines_secp256k1::secp256k1_add_affine_distinct_x(
-                out,
-                out.cast_const(),
-                core::ptr::from_ref(right).cast::<u64>(),
-            );
-        }
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        *left = add_any(left, right);
-    }
 }
 
 #[cfg(test)]
