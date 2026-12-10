@@ -7,17 +7,30 @@ use crate::{
 use context_interface::Host;
 use primitives::U256;
 
-// Offset arithmetic commonly fits in one limb. Keep the full-width path for
-// every other value, including carry and borrow propagation across all limbs.
+// The popped addend commonly fits in one limb (offsets and small constants). It
+// is then added into the low limb of the word under it where that word lies: the
+// three high limbs of that word are read and written only when a carry leaves
+// the limb below them, and a carry out of the top limb is dropped, as addition
+// modulo 2^256 requires. Every other addend takes the full-width path.
 #[inline(always)]
-pub(super) fn add_word(a: U256, b: U256) -> U256 {
+pub(super) fn add_word(a: U256, b: &mut U256) {
     let x = a.as_limbs();
-    let y = b.as_limbs();
-    if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 {
-        let (low, carry) = x[0].overflowing_add(y[0]);
-        U256::from_limbs([low, carry as u64, 0, 0])
+    if (x[1] | x[2] | x[3]) == 0 {
+        // SAFETY: 256 bits fill four limbs, so every limb value is a valid word.
+        let y = unsafe { b.as_limbs_mut() };
+        let (low, carry) = y[0].overflowing_add(x[0]);
+        y[0] = low;
+        if carry {
+            for limb in &mut y[1..] {
+                let (sum, overflow) = limb.overflowing_add(1);
+                *limb = sum;
+                if !overflow {
+                    break;
+                }
+            }
+        }
     } else {
-        a.wrapping_add(b)
+        *b = a.wrapping_add(*b);
     }
 }
 
@@ -305,7 +318,14 @@ mod small_word_tests {
         }
         for &a in &values {
             for &b in &values {
-                assert_eq!(add_word(a, b), a.wrapping_add(b));
+                assert_eq!(
+                    {
+                        let mut result = b;
+                        add_word(a, &mut result);
+                        result
+                    },
+                    a.wrapping_add(b)
+                );
                 assert_eq!(mul_word(a, b), a.wrapping_mul(b));
                 assert_eq!(
                     {
@@ -337,7 +357,14 @@ mod small_word_tests {
                 (a, U256::from(b.as_limbs()[0])),
                 (U256::from(a.as_limbs()[0]), b),
             ] {
-                assert_eq!(add_word(a, b), a.wrapping_add(b));
+                assert_eq!(
+                    {
+                        let mut result = b;
+                        add_word(a, &mut result);
+                        result
+                    },
+                    a.wrapping_add(b)
+                );
                 assert_eq!(mul_word(a, b), a.wrapping_mul(b));
                 assert_eq!(
                     {
@@ -351,6 +378,41 @@ mod small_word_tests {
                         a.wrapping_div(b)
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn one_limb_addend_carries_as_far_as_full_width_addition() {
+        let ones = u64::MAX;
+        // Words whose low limbs are all ones, so a carry runs through 0, 1, 2 or 3 of the
+        // limbs above the low one, stops at a limb that is not all ones, or leaves the word.
+        let words = [
+            [ones, 0, 0, 0],
+            [ones, 5, 0, 0],
+            [ones, ones, 0, 0],
+            [ones, ones, 7, 0],
+            [ones, ones, ones, 0],
+            [ones, ones, ones, 9],
+            [ones, ones, ones, ones],
+            [ones - 1, ones, ones, ones],
+            [1, ones, ones, ones],
+            [ones, 0, ones, ones],
+            [0, 0, 0, 0],
+            [0, ones, ones, ones],
+        ];
+        let addends = [0, 1, 2, ones - 1, ones];
+        for limbs in words {
+            for addend in addends {
+                let a = U256::from(addend);
+                let b = U256::from_limbs(limbs);
+                let mut result = b;
+                add_word(a, &mut result);
+                assert_eq!(result, a.wrapping_add(b), "{addend:#x} + {limbs:x?}");
+                // The wide operand on top takes the full-width path to the same sum.
+                let mut swapped = a;
+                add_word(b, &mut swapped);
+                assert_eq!(swapped, result, "{limbs:x?} + {addend:#x}");
             }
         }
     }

@@ -31,6 +31,19 @@ impl Flow {
         }
     }
 
+    /// The same result for a loop that carries the address after the next opcode
+    /// in place of the address of the opcode: a continuation moves one byte on, a
+    /// halt is unchanged.
+    #[inline(always)]
+    pub(crate) fn past_opcode(self) -> Self {
+        match self {
+            // The address is used only to read the byte before it and as the
+            // instruction pointer the next kernel receives, as `ip.add(1)` was.
+            Self::Continue(ip) => Self::Continue(ip.wrapping_add(1)),
+            halt @ Self::Halt(_) => halt,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn into_ip(self) -> Ip {
         match self {
@@ -98,8 +111,9 @@ macro_rules! binary {
     };
 }
 
-binary!(add, ADD, |a: U256, b: &mut U256| *b =
-    super::arithmetic::add_word(a, *b));
+binary!(add, ADD, |a: U256, b: &mut U256| {
+    super::arithmetic::add_word(a, b)
+});
 binary!(sub, SUB, |a: U256, b: &mut U256| *b = a.wrapping_sub(*b));
 binary!(mul, MUL, |a: U256, b: &mut U256| *b =
     super::arithmetic::mul_word(a, *b));
@@ -423,6 +437,68 @@ pub(crate) fn push2_jump<W: InterpreterTypes, H: ?Sized>(
     Some(Flow::Continue(unsafe { target.add(1) }))
 }
 
+const ISZERO_PUSH2_JUMPI_COST: u64 =
+    super::static_gas(crate::bytecode::opcode::ISZERO, SpecId::FRONTIER) + PUSH2_JUMPI_COST;
+const _: () = assert!(
+    super::static_gas_is_spec_independent(crate::bytecode::opcode::ISZERO)
+        && ISZERO_PUSH2_JUMPI_COST <= i64::MAX as u64
+);
+
+/// ISZERO and a following PUSH2 and JUMPI as one step of the locally cached loop.
+///
+/// `ip` points at the byte after the ISZERO. The step is taken only when the test,
+/// the push, the jump and, for a taken jump, the destination would all succeed one
+/// by one; it then leaves exactly their gas, their continuation and the stack they
+/// leave (the tested word popped; the word the ISZERO would have written over it is
+/// above the top and never read). In every other case it returns `None` with nothing
+/// changed, and the ordinary kernels run and report the fault in their usual order.
+#[inline(always)]
+pub(crate) fn iszero_push2_jumpi<W: InterpreterTypes, H: ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, W>,
+    remaining: &mut u64,
+    stack: &mut W::Stack,
+) -> Option<Flow> {
+    use crate::bytecode::opcode::{JUMPI, PUSH2};
+    // SAFETY: ISZERO is not a final STOP, so analysed bytecode holds the byte after
+    // it; when that byte is a PUSH2 it holds the two immediates and one more byte
+    // (the padding contract stated in `fusion.rs`).
+    let shape = unsafe { *ip == PUSH2 && *ip.add(3) == JUMPI };
+    if !shape || !stack.push_then_pop_is_unobservable() {
+        return None;
+    }
+    // ISZERO leaves one exactly when the word is zero, and JUMPI then jumps.
+    let taken = super::bitwise::zero_word(stack.data().last()?);
+    // The loop admits only nonnegative signed budgets, so negative means the
+    // test, the push or the jump would run out of gas.
+    let after_jump = crate::gas::sub_const::<ISZERO_PUSH2_JUMPI_COST>(*remaining);
+    if (after_jump as i64) < 0 {
+        return None;
+    }
+    if !taken {
+        let popped = stack.popn::<1>();
+        debug_assert!(popped.is_some());
+        *remaining = after_jump;
+        // SAFETY: `ip.add(3)` is the JUMPI read above, so one more byte follows it.
+        return Some(Flow::Continue(unsafe { ip.add(4) }));
+    }
+    // SAFETY: the two immediates of the PUSH2 at `ip`.
+    let offset = unsafe { ((*ip.add(1) as usize) << 8) | (*ip.add(2) as usize) };
+    if !context.interpreter.bytecode.is_valid_legacy_jump(offset) {
+        return None;
+    }
+    let after_dest = crate::gas::sub_const::<JUMPDEST_COST>(after_jump);
+    if (after_dest as i64) < 0 {
+        return None;
+    }
+    let popped = stack.popn::<1>();
+    debug_assert!(popped.is_some());
+    *remaining = after_dest;
+    let target = context.interpreter.bytecode.jump_target(offset);
+    // SAFETY: `target` is a JUMPDEST the jump table accepted; one more byte follows it.
+    Some(Flow::Continue(unsafe { target.add(1) }))
+}
+
 #[inline(always)]
 pub(crate) fn caller<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
     ip: Ip,
@@ -431,12 +507,8 @@ pub(crate) fn caller<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
     stack: Option<&mut W::Stack>,
 ) -> Flow {
     charge!(context, remaining, CALLER);
-    let value = context
-        .interpreter
-        .input
-        .caller_address()
-        .into_word()
-        .into();
+    let caller = context.interpreter.input.caller_address();
+    let value = crate::interpreter::words::u256_from_be20(&caller.0 .0);
     if !stack.unwrap_or(&mut context.interpreter.stack).push(value) {
         return fail::<LOCAL, _>(
             context.interpreter,
@@ -576,7 +648,7 @@ pub(crate) fn calldataload<const LOCAL: bool, W: InterpreterTypes, H: ?Sized>(
         // `get_unchecked` twice is uglier.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
     }
-    *offset_ptr = word.into();
+    *offset_ptr = crate::interpreter::words::u256_from_be32(&word.0);
     Flow::Continue(ip)
 }
 
@@ -667,4 +739,60 @@ pub(crate) fn mstore<
     memory_resize!(context, remaining, offset);
     context.interpreter.memory.set_u256(offset, value);
     Flow::Continue(ip)
+}
+
+const SELECTOR_MISS_COST: u64 = super::static_gas(crate::bytecode::opcode::DUP1, SpecId::FRONTIER)
+    + super::static_gas(crate::bytecode::opcode::PUSH4, SpecId::FRONTIER)
+    + super::static_gas(crate::bytecode::opcode::EQ, SpecId::FRONTIER)
+    + PUSH2_JUMPI_COST;
+const _: () = assert!(
+    super::static_gas_is_spec_independent(crate::bytecode::opcode::DUP1)
+        && super::static_gas_is_spec_independent(crate::bytecode::opcode::PUSH4)
+        && super::static_gas_is_spec_independent(crate::bytecode::opcode::EQ)
+        && SELECTOR_MISS_COST <= i64::MAX as u64
+);
+
+/// A selector comparison that misses, DUP1 PUSH4 EQ PUSH2 JUMPI with the top word
+/// different from the pushed four bytes, as one step of the locally cached loop.
+///
+/// `ip` points at the byte after the DUP1. The step is taken only when the five
+/// instructions would all succeed one by one and the jump is not taken; they then
+/// leave the stack as it was (both pushed words are popped again), and the step
+/// leaves exactly their gas and continuation. In every other case, a comparison
+/// that hits among them, it returns `None` with nothing changed, and the ordinary
+/// kernels run and report any fault in their usual order.
+#[inline(always)]
+pub(crate) fn selector_miss<S: StackTr>(ip: Ip, remaining: &mut u64, stack: &S) -> Option<Flow> {
+    use crate::bytecode::opcode::{EQ, JUMPI, PUSH2, PUSH4};
+    // SAFETY: DUP1 is not a final STOP, so analysed bytecode holds the byte after it.
+    // Each later byte is read only after the instruction before it was found: a PUSH4
+    // has its four immediates and one more byte, an EQ one more byte, a PUSH2 its two
+    // immediates and one more byte (the padding contract stated in `fusion.rs`).
+    let shape =
+        unsafe { *ip == PUSH4 && *ip.add(5) == EQ && *ip.add(6) == PUSH2 && *ip.add(9) == JUMPI };
+    if !shape || !stack.two_pushes_then_pops_are_unobservable() {
+        return None;
+    }
+    // DUP1 needs the top word. EQ compares it with the pushed word, whose three high
+    // limbs are zero.
+    let top = stack.data().last()?.as_limbs();
+    // SAFETY: the four immediates of the PUSH4 at `ip`.
+    let selector = unsafe {
+        (u64::from(*ip.add(1)) << 24)
+            | (u64::from(*ip.add(2)) << 16)
+            | (u64::from(*ip.add(3)) << 8)
+            | u64::from(*ip.add(4))
+    };
+    if top[0] == selector && (top[1] | top[2] | top[3]) == 0 {
+        return None;
+    }
+    // The loop admits only nonnegative signed budgets, so negative means one of
+    // the five instructions would run out of gas.
+    let after_jump = crate::gas::sub_const::<SELECTOR_MISS_COST>(*remaining);
+    if (after_jump as i64) < 0 {
+        return None;
+    }
+    *remaining = after_jump;
+    // SAFETY: `ip.add(9)` is the JUMPI read above, so one more byte follows it.
+    Some(Flow::Continue(unsafe { ip.add(10) }))
 }

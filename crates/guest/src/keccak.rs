@@ -154,6 +154,185 @@ unsafe fn absorb_permute(state: *mut u64, block: *const u64) {
     }
 }
 
+/// Zeroes the eight capacity lanes of a fresh sponge state.
+#[cfg(all(feature = "keccak-multiblock", not(feature = "guest")))]
+#[inline(always)]
+unsafe fn zero_capacity(state: *mut u64) {
+    for i in RATE_WORDS..STATE_WORDS {
+        write_volatile(state.add(i), 0);
+    }
+}
+
+/// The one permutation of a message shorter than a rate block, whose padded
+/// block is in the 17 rate lanes at `state` (8-aligned): only the four digest
+/// lanes are valid afterwards. With `keccak-multiblock` the capacity lanes at
+/// `state` are not read (`Keccak256FirstFinalPermutation` takes them as zero);
+/// without it they must hold zero.
+#[inline(always)]
+unsafe fn permute_single_block(state: *mut u64) {
+    #[cfg(all(feature = "keccak-multiblock", feature = "guest"))]
+    jolt_inlines_keccak256::keccak256_first_final_permute(state);
+    #[cfg(all(feature = "keccak-multiblock", not(feature = "guest")))]
+    {
+        zero_capacity(state);
+        f1600(state);
+    }
+    #[cfg(not(feature = "keccak-multiblock"))]
+    permute_final(state);
+}
+
+/// Absorbs the first `min(blocks, 3)` rate blocks (`blocks >= 1`) of a
+/// message, 8-aligned at `src`, into a fresh sponge and writes the 25 lanes
+/// to `state` (8-aligned), whose earlier contents are not read. Returns the
+/// number of blocks absorbed. One inline call (`Keccak256FirstAbsorb1` to
+/// `3`): the state stays in inline registers between the permutations and
+/// every load precedes the first store, so `src` may be `state` itself.
+#[cfg(feature = "keccak-multiblock")]
+#[inline(always)]
+unsafe fn absorb_first_blocks(state: *mut u64, src: *const u8, blocks: usize) -> usize {
+    let first = blocks.min(3);
+    #[cfg(feature = "guest")]
+    {
+        use jolt_inlines_keccak256::{
+            keccak256_first_absorb_1, keccak256_first_absorb_2, keccak256_first_absorb_3,
+        };
+        match first {
+            1 => keccak256_first_absorb_1(state, src),
+            2 => keccak256_first_absorb_2(state, src),
+            _ => keccak256_first_absorb_3(state, src),
+        }
+    }
+    #[cfg(not(feature = "guest"))]
+    {
+        // The first block is read before the capacity lanes are written.
+        copy_words::<false>(state, src.cast(), RATE_WORDS);
+        zero_capacity(state);
+        f1600(state);
+        for block in 1..first {
+            absorb_permute(state, src.add(block * RATE_BYTES).cast());
+        }
+    }
+    first
+}
+
+/// Absorbs `blocks` whole rate blocks, 8-aligned at `src`, into the 25 lanes
+/// at `state`: two per inline call (`Keccak256Absorb2`) while two remain.
+#[cfg(all(feature = "keccak-multiblock", not(feature = "keccak-tailblock")))]
+#[inline(always)]
+unsafe fn absorb_blocks(state: *mut u64, mut src: *const u8, mut blocks: usize) {
+    while blocks >= 2 {
+        #[cfg(feature = "guest")]
+        jolt_inlines_keccak256::keccak256_absorb_2(state, src);
+        #[cfg(not(feature = "guest"))]
+        {
+            absorb_permute(state, src.cast());
+            absorb_permute(state, src.add(RATE_BYTES).cast());
+        }
+        src = src.add(2 * RATE_BYTES);
+        blocks -= 2;
+    }
+    if blocks == 1 {
+        absorb_permute(state, src.cast());
+    }
+}
+
+/// Builds the padded final block of a message in the 17 lanes at `block`
+/// (8-aligned): the `rem < 136` stream bytes at `src` (any alignment), then
+/// `0x01`, zeros, `0x80`. Each lane is written once by the constant-length
+/// body of [`merge_short_block`]. Out of line: the 136 bodies exist once
+/// more in the image, not once more at every hash site.
+#[cfg(feature = "keccak-tailblock")]
+#[inline(never)]
+unsafe fn pad_tail_block(block: *mut u64, src: *const u8, rem: usize) {
+    macro_rules! arms {
+        ($($len:literal)*) => {
+            match rem {
+                $($len => merge_short_block::<$len>(block, src),)*
+                _ => unreachable!(),
+            }
+        };
+    }
+    arms!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+        33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61
+        62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90
+        91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114
+        115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135
+    );
+}
+
+/// Finishes a hash whose padded final block is in the 17 lanes at `tail`
+/// (8-aligned, see [`pad_tail_block`]): absorbs the `blocks` whole rate
+/// blocks at the 8-aligned `src`, then the final block, and leaves the four
+/// digest lanes in lanes `0..4` at `tail`. With `fresh` the sponge is the
+/// zero state (`blocks >= 1`) and the 25 lanes at `state` are scratch that
+/// need not be initialized; otherwise `state` holds the lanes absorbed so
+/// far. `state` is written only when more than three whole blocks are left,
+/// so with `!fresh && blocks <= 3` it may be a state shared with others.
+/// The fused inlines (`Keccak256First1Final` to `3`, `Keccak256Absorb0Final`
+/// to `3`) keep the state in inline registers from the first load to the
+/// digest and load everything before their four stores.
+#[cfg(feature = "keccak-tailblock")]
+#[inline(always)]
+unsafe fn finish_with_tail(
+    fresh: bool,
+    state: *mut u64,
+    mut src: *const u8,
+    mut blocks: usize,
+    tail: *mut u64,
+) {
+    debug_assert!(!fresh || blocks >= 1);
+    #[cfg(feature = "guest")]
+    {
+        use jolt_inlines_keccak256::{
+            keccak256_absorb_0_final, keccak256_absorb_1_final, keccak256_absorb_2,
+            keccak256_absorb_2_final, keccak256_absorb_3_final, keccak256_first_1_final,
+            keccak256_first_2_final, keccak256_first_3_final, keccak256_first_absorb_3,
+        };
+        if fresh && blocks <= 3 {
+            match blocks {
+                1 => keccak256_first_1_final(src, tail),
+                2 => keccak256_first_2_final(src, tail),
+                _ => keccak256_first_3_final(src, tail),
+            }
+            return;
+        }
+        if fresh {
+            keccak256_first_absorb_3(state, src);
+            src = src.add(3 * RATE_BYTES);
+            blocks -= 3;
+        }
+        while blocks > 3 {
+            keccak256_absorb_2(state, src);
+            src = src.add(2 * RATE_BYTES);
+            blocks -= 2;
+        }
+        match blocks {
+            0 => keccak256_absorb_0_final(state, src, tail),
+            1 => keccak256_absorb_1_final(state, src, tail),
+            2 => keccak256_absorb_2_final(state, src, tail),
+            _ => keccak256_absorb_3_final(state, src, tail),
+        }
+    }
+    #[cfg(not(feature = "guest"))]
+    {
+        // The reference sponge on a private copy: `state` is never written.
+        let mut lanes = [0u64; STATE_WORDS];
+        if !fresh {
+            copy_words::<false>(lanes.as_mut_ptr(), state, STATE_WORDS);
+        }
+        while blocks > 0 {
+            absorb_permute(lanes.as_mut_ptr(), src.cast());
+            src = src.add(RATE_BYTES);
+            blocks -= 1;
+        }
+        absorb_permute(lanes.as_mut_ptr(), tail.cast_const());
+        for (i, lane) in lanes.iter().enumerate().take(DIGEST_WORDS) {
+            write_volatile(tail.add(i), *lane);
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn put<const XOR: bool>(p: *mut u64, v: u64) {
     if XOR {
@@ -357,6 +536,9 @@ pub(crate) unsafe fn permute_lanes(state: *mut u64) {
 pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) {
     let mut state = MaybeUninit::<[u64; STATE_WORDS]>::uninit();
     let state = state.as_mut_ptr().cast::<u64>();
+    // With `keccak-multiblock` the first inline of every message takes the
+    // capacity lanes as zero and does not read them.
+    #[cfg(not(feature = "keccak-multiblock"))]
     for i in RATE_WORDS..STATE_WORDS {
         write_volatile(state.add(i), 0);
     }
@@ -506,22 +688,53 @@ pub(crate) unsafe fn keccak256_into(bytes: *const u8, len: usize, out: *mut u8) 
             135 => merge_short_block::<135>(state, src),
             _ => unreachable!(),
         }
-        permute_final(state);
+        permute_single_block(state);
     } else {
         count_permutations((rem / RATE_BYTES) as u64 + 1);
         // First block: absorbing into the zero state is a copy.
         if src as usize & 7 == 0 {
-            copy_words::<false>(state, src.cast(), RATE_WORDS);
-            permute(state);
-            src = src.add(RATE_BYTES);
-            rem -= RATE_BYTES;
-            while rem >= RATE_BYTES {
-                absorb_permute(state, src.cast());
+            #[cfg(feature = "keccak-tailblock")]
+            {
+                // The whole blocks, the padded final block and the digest-only
+                // permutation run in fused calls with the state in inline
+                // registers throughout; the digest lanes land in `tail`.
+                let blocks = rem / RATE_BYTES;
+                let whole = blocks * RATE_BYTES;
+                let mut tail = MaybeUninit::<[u64; RATE_WORDS]>::uninit();
+                let tail = tail.as_mut_ptr().cast::<u64>();
+                pad_tail_block(tail, src.add(whole), rem - whole);
+                finish_with_tail(true, state, src, blocks, tail);
+                store_digest(tail, out);
+                return;
+            }
+            #[cfg(all(feature = "keccak-multiblock", not(feature = "keccak-tailblock")))]
+            {
+                // Whole blocks are read from the caller's memory, up to three
+                // in the first call and two in each later one.
+                let blocks = rem / RATE_BYTES;
+                let first = absorb_first_blocks(state, src, blocks);
+                absorb_blocks(state, src.add(first * RATE_BYTES), blocks - first);
+                src = src.add(blocks * RATE_BYTES);
+                rem -= blocks * RATE_BYTES;
+            }
+            #[cfg(not(feature = "keccak-multiblock"))]
+            {
+                copy_words::<false>(state, src.cast(), RATE_WORDS);
+                permute(state);
                 src = src.add(RATE_BYTES);
                 rem -= RATE_BYTES;
+                while rem >= RATE_BYTES {
+                    absorb_permute(state, src.cast());
+                    src = src.add(RATE_BYTES);
+                    rem -= RATE_BYTES;
+                }
             }
         } else {
             gather_words::<false>(state, src, RATE_WORDS);
+            // The gathered block is absorbed from the rate lanes themselves.
+            #[cfg(feature = "keccak-multiblock")]
+            absorb_first_blocks(state, state.cast(), 1);
+            #[cfg(not(feature = "keccak-multiblock"))]
             permute(state);
             src = src.add(RATE_BYTES);
             rem -= RATE_BYTES;

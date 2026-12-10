@@ -227,7 +227,15 @@ fn decode_account_words(bytes: &[u8]) -> Option<TrieAccount> {
             core::ptr::addr_of_mut!((*place).code_hash),
             code_hash,
         );
-        Some(out.assume_init())
+        let account = out.assume_init();
+        // No `..`: a field added to `TrieAccount` fails the build here.
+        let TrieAccount {
+            nonce: _,
+            balance: _,
+            storage_root: _,
+            code_hash: _,
+        } = &account;
+        Some(account)
     }
 }
 

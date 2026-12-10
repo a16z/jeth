@@ -300,4 +300,61 @@ mod tests {
             assert_eq!(actual.legacy_jump_table(), expected.legacy_jump_table());
         }
     }
+
+    /// Every legacy entry ends with its padding, stated without revm's analysis:
+    /// after the original code come the immediate bytes a trailing PUSH is
+    /// missing and, unless the last instruction is STOP, one STOP; all of them
+    /// zero. The guest runs library code with `Bytecode::new_analyzed`, which
+    /// checks none of this, so the interpreter's PUSH and its look-ahead rely on
+    /// it for every entry.
+    #[cfg(feature = "code-library")]
+    #[test]
+    fn embedded_entries_end_with_their_padding() {
+        const STOP: u8 = 0x00;
+        const PUSH1: u8 = 0x60;
+        const PUSH32: u8 = 0x7f;
+        let library = embedded().unwrap().unwrap();
+        assert!(!library.is_empty());
+        for index in 0..library.len() {
+            let entry = library.entry(index).unwrap();
+            if entry.kind != KIND_LEGACY {
+                assert_eq!(entry.kind, KIND_EIP7702, "entry {index}");
+                assert_eq!(entry.code.len(), entry.original_len, "entry {index}");
+                continue;
+            }
+            let original = &entry.code[..entry.original_len];
+            let padding = &entry.code[entry.original_len..];
+            // Walk the instructions of the original code: a PUSHn skips n bytes.
+            let mut position = 0usize;
+            let mut last_opcode = STOP;
+            while position < original.len() {
+                last_opcode = original[position];
+                position += 1;
+                if (PUSH1..=PUSH32).contains(&last_opcode) {
+                    position += usize::from(last_opcode - PUSH1) + 1;
+                }
+            }
+            let missing_immediate = position - original.len();
+            let required = missing_immediate + usize::from(last_opcode != STOP);
+            assert!(
+                padding.len() >= required,
+                "entry {index}: {} padding bytes, {required} required",
+                padding.len()
+            );
+            // The analysis adds at most one more byte (an immediate of the
+            // one-byte-immediate opcodes it also pads for).
+            assert!(
+                padding.len() <= required + 1,
+                "entry {index}: {} padding bytes, {required} required",
+                padding.len()
+            );
+            assert!(
+                padding.iter().all(|&byte| byte == 0),
+                "entry {index}: nonzero padding"
+            );
+            if required > 0 {
+                assert_eq!(entry.code.last(), Some(&STOP), "entry {index}");
+            }
+        }
+    }
 }

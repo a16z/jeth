@@ -94,13 +94,64 @@ pub(super) unsafe fn store_word<const I: usize>(p: *mut u64, v: u64) {
     write_volatile(p.add(I), v);
 }
 
-/// Gather the 8 source bytes for destination word position `i` when the
-/// source is relatively misaligned by `shift` bits: combines the aligned
-/// window words `w[i]` and `w[i+1]`.
+/// Low word of `x * p`: `x << s` when `p == 1 << s`. Jolt proves a shift by a
+/// register in two rows and a multiplication in one, so the copies below
+/// compute one power of two per call and multiply by it. The guest form is
+/// inline asm so that LLVM cannot fold the product back into a shift.
 #[inline(always)]
-unsafe fn gather(cur: u64, next: u64, shift: u32) -> u64 {
-    // LE: byte k of the result comes from bit offset shift + 8k.
-    (cur >> shift) | (next << (64 - shift))
+fn mul_lo(x: u64, p: u64) -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let r: u64;
+        // SAFETY: register-only arithmetic, no memory or stack access.
+        unsafe {
+            core::arch::asm!(
+                "mul {r}, {x}, {p}",
+                x = in(reg) x,
+                p = in(reg) p,
+                r = lateout(reg) r,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    x.wrapping_mul(p)
+}
+
+/// High word of `x * p`: `x >> (64 - s)` when `p == 1 << s` and `s` is in
+/// `1..=63`. See [`mul_lo`].
+#[inline(always)]
+fn mul_hi(x: u64, p: u64) -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let r: u64;
+        // SAFETY: register-only arithmetic, no memory or stack access.
+        unsafe {
+            core::arch::asm!(
+                "mulhu {r}, {x}, {p}",
+                x = in(reg) x,
+                p = in(reg) p,
+                r = lateout(reg) r,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        ((u128::from(x) * u128::from(p)) >> 64) as u64
+    }
+}
+
+/// Gather the 8 source bytes for destination word position `i` when the
+/// source is relatively misaligned by `shift` bits (8..=56): combines the
+/// aligned window words `w[i]` and `w[i+1]`. `back` is `1 << (64 - shift)`.
+#[inline(always)]
+fn gather(cur: u64, next: u64, back: u64) -> u64 {
+    // LE: byte k of the result comes from bit offset shift + 8k, that is
+    // (cur >> shift) | (next << (64 - shift)).
+    mul_hi(cur, back) | mul_lo(next, back)
 }
 
 #[inline(always)]
@@ -172,13 +223,13 @@ unsafe fn gather_20(s: *const u8) -> (u64, u64, u64) {
     if off == 0 {
         return (w0, w1, w2 & 0xffff_ffff);
     }
-    let shift = (off * 8) as u32;
-    let mut c = w2 >> shift;
+    let back = 1u64 << (64 - off * 8);
+    let mut c = mul_hi(w2, back);
     if off > 4 {
-        c |= load_word::<3>(window) << (64 - shift);
+        c |= mul_lo(load_word::<3>(window), back);
     }
-    let a = gather(w0, w1, shift);
-    let b = gather(w1, w2, shift);
+    let a = gather(w0, w1, back);
+    let b = gather(w1, w2, back);
     (a, b, c & 0xffff_ffff)
 }
 
@@ -196,12 +247,12 @@ unsafe fn gather_32(s: *const u8) -> (u64, u64, u64, u64) {
     if off == 0 {
         return (w0, w1, w2, w3);
     }
-    let shift = (off * 8) as u32;
+    let back = 1u64 << (64 - off * 8);
     let w4 = load_word::<4>(window);
-    let a = gather(w0, w1, shift);
-    let b = gather(w1, w2, shift);
-    let c = gather(w2, w3, shift);
-    let d = gather(w3, w4, shift);
+    let a = gather(w0, w1, back);
+    let b = gather(w1, w2, back);
+    let c = gather(w2, w3, back);
+    let d = gather(w3, w4, back);
     (a, b, c, d)
 }
 
@@ -229,23 +280,25 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
             store_word::<1>(target, b);
             store_word::<2>(target, (last & !0xffff_ffff) | c);
         } else {
-            let shift = offset * 8;
-            let back = 64 - shift;
-            let prefix_mask = (1u64 << shift) - 1;
+            // power = 1 << (8 * offset): `x << shift` is `mul_lo(x, power)`
+            // and `x >> (64 - shift)` is `mul_hi(x, power)`.
+            let power = 1u64 << (offset * 8);
             let first = load_word::<0>(target);
-            store_word::<0>(target, (first & prefix_mask) | (a << shift));
-            store_word::<1>(target, (a >> back) | (b << shift));
-            let third = (b >> back) | (c << shift);
+            store_word::<0>(target, (first & (power - 1)) | mul_lo(a, power));
+            store_word::<1>(target, mul_hi(a, power) | mul_lo(b, power));
+            let third = mul_hi(b, power) | mul_lo(c, power);
             if offset < 4 {
-                let mask = (1u64 << (32 + shift)) - 1;
+                // The copy ends 32 + shift bits into the third word.
+                let keep = (power << 32).wrapping_neg();
                 let last = load_word::<2>(target);
-                store_word::<2>(target, (last & !mask) | third);
+                store_word::<2>(target, (last & keep) | third);
             } else {
                 store_word::<2>(target, third);
                 if offset > 4 {
-                    let mask = (1u64 << (shift - 32)) - 1;
+                    // The copy ends shift - 32 bits into the fourth word.
+                    let keep = (power >> 32).wrapping_neg();
                     let last = load_word::<3>(target);
-                    store_word::<3>(target, (last & !mask) | (c >> back));
+                    store_word::<3>(target, (last & keep) | mul_hi(c, power));
                 }
             }
         }
@@ -263,16 +316,15 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
             store_word::<2>(target, c);
             store_word::<3>(target, d);
         } else {
-            let shift = offset * 8;
-            let back = 64 - shift;
-            let prefix_mask = (1u64 << shift) - 1;
+            // power = 1 << (8 * offset), as in the 20-byte copy above.
+            let power = 1u64 << (offset * 8);
             let first = load_word::<0>(target);
             let last = load_word::<4>(target);
-            store_word::<0>(target, (first & prefix_mask) | (a << shift));
-            store_word::<1>(target, (a >> back) | (b << shift));
-            store_word::<2>(target, (b >> back) | (c << shift));
-            store_word::<3>(target, (c >> back) | (d << shift));
-            store_word::<4>(target, (last & !prefix_mask) | (d >> back));
+            store_word::<0>(target, (first & (power - 1)) | mul_lo(a, power));
+            store_word::<1>(target, mul_hi(a, power) | mul_lo(b, power));
+            store_word::<2>(target, mul_hi(b, power) | mul_lo(c, power));
+            store_word::<3>(target, mul_hi(c, power) | mul_lo(d, power));
+            store_word::<4>(target, (last & power.wrapping_neg()) | mul_hi(d, power));
         }
         return dst;
     }
@@ -333,7 +385,7 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
         // range reaches past `sw + 32`), `rem >= 8` the next one. Unrolled 4×
         // with the carried word rotating through registers: ~25 rows per 32 B
         // instead of ~10 per 8 B.
-        let shift = (src_misalign * 8) as u32;
+        let back = 1u64 << (64 - src_misalign * 8);
         let mut sw = ((s as usize) & !7) as *const u64;
         let mut cur = load_word::<0>(sw);
         while rem >= 32 {
@@ -341,10 +393,10 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
             let w2 = load_word::<2>(sw);
             let w3 = load_word::<3>(sw);
             let w4 = load_word::<4>(sw);
-            write_volatile(dw, gather(cur, w1, shift));
-            write_volatile(dw.add(1), gather(w1, w2, shift));
-            write_volatile(dw.add(2), gather(w2, w3, shift));
-            write_volatile(dw.add(3), gather(w3, w4, shift));
+            write_volatile(dw, gather(cur, w1, back));
+            write_volatile(dw.add(1), gather(w1, w2, back));
+            write_volatile(dw.add(2), gather(w2, w3, back));
+            write_volatile(dw.add(3), gather(w3, w4, back));
             cur = w4;
             sw = sw.wrapping_add(4);
             dw = dw.add(4);
@@ -352,7 +404,7 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
         }
         while rem >= 8 {
             let next = load_word::<1>(sw);
-            write_volatile(dw, gather(cur, next, shift));
+            write_volatile(dw, gather(cur, next, back));
             cur = next;
             sw = sw.wrapping_add(1);
             dw = dw.add(1);
@@ -490,8 +542,8 @@ unsafe fn memcmp_generic(a: *const u8, b: *const u8, n: usize) -> i32 {
     0
 }
 
-/// The guest's `memcpy` entry point (`aligned_copy.S`, riscv64 only) and the
-/// fallback it tail-calls: guest builds and the riscv64 lib tests.
+/// `aligned_copy.S` (riscv64 only; called by the riscv64 lib test, not by the
+/// `memcpy` export, which enters `memcpy_body`) and the fallback it tail-calls.
 #[cfg(any(feature = "guest", all(test, target_arch = "riscv64")))]
 mod entry {
     core::arch::global_asm!(include_str!("aligned_copy.S"));
@@ -525,8 +577,8 @@ mod exports {
 /// Native tests (`cargo test --manifest-path crates/guest/native-tests/Cargo.toml`,
 /// no `guest` feature): the `*_impl` functions are pure LE 64-bit word logic,
 /// identical on aarch64, so we fuzz them against the std implementations.
-/// The guest's `memcpy` enters through `aligned_copy.S`, which these tests
-/// assemble and run only on riscv64 (CI's `riscv64` job, under qemu).
+/// The guest's `memcpy` export enters `memcpy_body`, not `aligned_copy.S`; these
+/// tests assemble and run that routine only on riscv64 (CI's `riscv64` job, under qemu).
 #[cfg(all(test, not(feature = "guest")))]
 mod tests {
     use super::{memcmp_impl as jmemcmp, memcpy_impl as jmemcpy, memset_impl as jmemset};
@@ -604,6 +656,30 @@ mod tests {
                             .copy_from_slice(&source.0[16 + soff..16 + soff + n]);
                         let ptr = unsafe { dest.0.as_mut_ptr().add(16 + doff) };
                         let result = unsafe { jmemcpy(ptr, source.0.as_ptr().add(16 + soff), n) };
+                        assert_eq!(result, ptr);
+                        assert_eq!(dest.0, expected.0, "n={n}, src={soff}, dst={doff}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_length_to_80_at_every_offset_matches_copy_from_slice() {
+        for n in 0..=80usize {
+            for soff in 0..8 {
+                for doff in 0..8 {
+                    for pattern in [0u8, 0xa5, 0xff] {
+                        let mut source = Words([0u8; 144]);
+                        for (i, byte) in source.0.iter_mut().enumerate() {
+                            *byte = (i as u8).wrapping_mul(151).wrapping_add(n as u8) ^ pattern;
+                        }
+                        let mut dest = Words([pattern; 144]);
+                        let mut expected = dest;
+                        expected.0[24 + doff..24 + doff + n]
+                            .copy_from_slice(&source.0[24 + soff..24 + soff + n]);
+                        let ptr = unsafe { dest.0.as_mut_ptr().add(24 + doff) };
+                        let result = unsafe { jmemcpy(ptr, source.0.as_ptr().add(24 + soff), n) };
                         assert_eq!(result, ptr);
                         assert_eq!(dest.0, expected.0, "n={n}, src={soff}, dst={doff}");
                     }

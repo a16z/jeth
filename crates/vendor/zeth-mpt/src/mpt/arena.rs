@@ -17,7 +17,7 @@
 //! payload length is untrusted advice, sealed against the bytes written.
 use super::{
     advice::{advice_assert_eq, advice_u64},
-    children::{Children, Slot},
+    children::{Children, OriginDigest, Slot},
     decode::load_word,
     memoize::Memoization,
     node::Node,
@@ -558,6 +558,82 @@ unsafe fn write_direct_digest<const EMPTY_TAIL: bool>(
     }
 }
 
+/// Transcribe the 33-byte item of an origin-backed digest stub (the `0xa0`
+/// prefix the decoder checked, then the digest) from the authenticated
+/// encoding it still lies in. Returns whether the straight path ran.
+///
+/// The item sits at byte `so` of five aligned source words, each of which
+/// holds at least one of its bytes. When `so == D` (a witness node is
+/// 8-aligned in the guest, so this holds whenever the list header has the
+/// length it had when the node was decoded) the words are copied as they are:
+/// the first is merged under the bytes below the cursor, and for
+/// `EMPTY_TAIL` the dead bytes of the last become empty-item bytes, as in
+/// [`write_direct_digest_at`]. Any other alignment takes the general funnel
+/// and leaves the tail to the caller. The bytes written are the same either
+/// way; no alignment is assumed, only tested.
+///
+/// # Safety
+/// `dst` 8-aligned with five writable words behind it, the cursor at byte `D`
+/// of the first; `origin` upholds its type invariant.
+#[inline(always)]
+unsafe fn write_origin_item_at<const D: usize, const EMPTY_TAIL: bool>(
+    dst: *mut u64,
+    origin: OriginDigest,
+) -> bool {
+    let item = origin.as_ptr().wrapping_sub(1) as usize;
+    let so = item & 7;
+    let src = (item & !7) as *const u64;
+    let v = [
+        load_word::<0>(src),
+        load_word::<1>(src),
+        load_word::<2>(src),
+        load_word::<3>(src),
+        load_word::<4>(src),
+    ];
+    if so != D {
+        put_window33_at::<D>(dst, v, so);
+        return false;
+    }
+    let first = if D == 0 {
+        v[0]
+    } else {
+        let keep = !(u64::MAX << (8 * D));
+        (read_volatile(dst) & keep) | (v[0] & !keep)
+    };
+    write_volatile(dst, first);
+    write_volatile(dst.add(1), v[1]);
+    write_volatile(dst.add(2), v[2]);
+    write_volatile(dst.add(3), v[3]);
+    let last = if EMPTY_TAIL && D != 7 {
+        // The last word holds `D + 1` item bytes; `live` is in 8..=56 here.
+        let live = 8 * (D + 1);
+        (v[4] & !(u64::MAX << live)) | (0x8080808080808080u64 << live)
+    } else {
+        v[4]
+    };
+    write_volatile(dst.add(4), last);
+    true
+}
+
+#[inline(always)]
+unsafe fn write_origin_item<const EMPTY_TAIL: bool>(
+    dst: *mut u64,
+    alignment: usize,
+    origin: OriginDigest,
+) -> bool {
+    match alignment {
+        0 => write_origin_item_at::<0, EMPTY_TAIL>(dst, origin),
+        1 => write_origin_item_at::<1, EMPTY_TAIL>(dst, origin),
+        2 => write_origin_item_at::<2, EMPTY_TAIL>(dst, origin),
+        3 => write_origin_item_at::<3, EMPTY_TAIL>(dst, origin),
+        4 => write_origin_item_at::<4, EMPTY_TAIL>(dst, origin),
+        5 => write_origin_item_at::<5, EMPTY_TAIL>(dst, origin),
+        6 => write_origin_item_at::<6, EMPTY_TAIL>(dst, origin),
+        7 => write_origin_item_at::<7, EMPTY_TAIL>(dst, origin),
+        _ => unreachable!(),
+    }
+}
+
 /// Preserve every byte before cursor and fill only the rest of its scratch
 /// word with empty-item bytes. An aligned cursor needs no tail preparation.
 #[inline(always)]
@@ -649,6 +725,23 @@ fn write_plain_ref<M: Memoization>(
                 );
             }
             *cursor += DIGEST_RLP_LENGTH;
+            return true;
+        }
+        Slot::Origin(origin) => {
+            // SAFETY: destination as for `Slot::Digest`; the origin of this
+            // branch keeps the item readable.
+            let straight = unsafe {
+                write_origin_item::<true>(
+                    buf.0.as_mut_ptr().add(*cursor & !7).cast(),
+                    alignment,
+                    *origin,
+                )
+            };
+            *cursor += DIGEST_RLP_LENGTH;
+            if !straight {
+                // The funnel may clobber its unused tail arbitrarily.
+                prime_empty_tail(buf, *cursor, (alignment + 1) & 7);
+            }
             return true;
         }
         Slot::Node(child) => {
@@ -743,6 +836,17 @@ fn write_dense_ref<M: Memoization, const OFFSET: usize, const ALIGN: usize>(
             }
             return true;
         }
+        Slot::Origin(origin) => {
+            // SAFETY: destination as for `Slot::Digest`; the origin of this
+            // branch keeps the item readable. Tail bytes are overwritten later.
+            unsafe {
+                write_origin_item_at::<ALIGN, false>(
+                    buf.0.as_mut_ptr().add(OFFSET & !7).cast(),
+                    *origin,
+                );
+            }
+            return true;
+        }
         Slot::Node(child) => {
             let cache = match &**child {
                 Node::Leaf(.., cache) | Node::Extension(.., cache) | Node::Branch(.., cache) => {
@@ -821,6 +925,16 @@ fn write_slot_ref<M: Memoization>(buf: &mut Scratch, cursor: &mut usize, slot: &
                 DIGEST_ITEM_PREFIX,
                 digest.as_ptr(),
                 B256::len_bytes(),
+            )
+        },
+        // SAFETY: the item (prefix and digest, 33 bytes) is kept readable by
+        // the origin of the branch this slot belongs to; cursor bound as above.
+        Slot::Origin(origin) => unsafe {
+            put_raw(
+                buf,
+                cursor,
+                origin.as_ptr().wrapping_sub(1),
+                DIGEST_RLP_LENGTH,
             )
         },
         Slot::Node(child) => write_child_ref(buf, cursor, child),
