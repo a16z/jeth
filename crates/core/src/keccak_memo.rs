@@ -240,9 +240,53 @@ pub(crate) fn hashed_post_state<'a>(
     hashed
 }
 
+/// The eight bytes of `word`, most significant first. Without a byte-reverse
+/// instruction LLVM lowers `u64::swap_bytes` on riscv64 to about 25 mask, shift
+/// and OR instructions. The guest target runs the four instructions of
+/// `bswap64_with_masks` in the vendored interpreter (`interpreter/words.rs`)
+/// instead: the tracer's byte reverse of each 32-bit half, then a rotate by 32.
+#[inline(always)]
+fn be_bytes(word: u64) -> [u8; 8] {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let swapped: u64;
+        // SAFETY: register-only operations. The custom encoding is the same
+        // VirtualRev8W (0x5b, funct3=0, funct7=5) the interpreter's word
+        // transfers use.
+        unsafe {
+            core::arch::asm!(
+                ".insn r 0x5b, 0, 5, {o}, {x}, x0",
+                "srli {t}, {o}, 32",
+                "slli {o}, {o}, 32",
+                "or   {o}, {o}, {t}",
+                x = in(reg) word,
+                o = out(reg) swapped,
+                t = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        }
+        swapped.to_le_bytes()
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        word.to_be_bytes()
+    }
+}
+
 pub(crate) fn hash_slot(slot: U256, memo: &RefCell<SlotMemo>) -> AlignedB256 {
+    #[repr(C, align(8))]
+    struct Buffer([[u8; 8]; 4]);
     let digest = memo.borrow_mut().get_or_insert_with(*slot.as_limbs(), || {
-        zeth_mpt::le_words_32(keccak256(B256::from(slot)).as_slice())
+        // The 32 big-endian bytes of the slot, as `B256::from(slot)` holds
+        // them, built a word at a time in an 8-aligned buffer.
+        let limbs = slot.as_limbs();
+        let buffer = Buffer([
+            be_bytes(limbs[3]),
+            be_bytes(limbs[2]),
+            be_bytes(limbs[1]),
+            be_bytes(limbs[0]),
+        ]);
+        zeth_mpt::le_words_32(keccak256(buffer.0.as_flattened()).as_slice())
     });
     let digest = AlignedB256::from_le_words(digest);
     #[cfg(test)]
