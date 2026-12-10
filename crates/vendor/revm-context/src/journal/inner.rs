@@ -107,7 +107,10 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             state: HashMap::default(),
             transient_storage: TransientStorage::default(),
             logs: Vec::new(),
-            journal: Vec::default(),
+            // Room for the entries of a large transaction. The journal is
+            // cleared, not dropped, between transactions, so this is taken
+            // once; a longer journal grows as a vector does.
+            journal: Vec::with_capacity(1024),
             transaction_id: 0,
             depth: 0,
             cfg: JournalCfg::default(),
