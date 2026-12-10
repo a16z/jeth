@@ -183,7 +183,7 @@ impl EthFrame<EthInterpreter> {
             // Target will get touched even if balance transferred is zero.
             if let Some(i) =
                 ctx.journal_mut()
-                    .transfer_loaded_at(&inputs.caller, &inputs.target_address, value)
+                    .transfer_loaded_at(&inputs.caller.0, &inputs.target_address.0, value)
             {
                 ctx.journal_mut().checkpoint_revert(checkpoint);
                 return return_result(i.into());
@@ -220,8 +220,9 @@ impl EthFrame<EthInterpreter> {
             })));
         }
 
-        // Get bytecode and hash - either from known_bytecode or load from account
-        let (bytecode_hash, bytecode) = inputs.known_bytecode.clone();
+        // Take the bytecode only. The code hash is not needed for execution
+        // (`ExtBytecode` computes it on demand), so it is not copied into the frame.
+        let bytecode = inputs.known_bytecode.1.clone();
 
         // Returns success if bytecode is empty.
         if bytecode.is_empty() {
@@ -237,7 +238,7 @@ impl EthFrame<EthInterpreter> {
             FrameInput::Call(inputs),
             depth,
             memory,
-            ExtBytecode::new_with_hash(bytecode, bytecode_hash),
+            ExtBytecode::new(bytecode),
             interpreter_input,
             is_static,
             ctx.cfg().spec().into(),
@@ -330,8 +331,8 @@ impl EthFrame<EthInterpreter> {
         );
 
         let interpreter_input = InputsImpl {
-            target_address: created_address,
-            caller_address: inputs.caller(),
+            target_address: created_address.into(),
+            caller_address: inputs.caller().into(),
             bytecode_address: None,
             input: CallInput::Bytes(Bytes::new()),
             call_value: inputs.value(),

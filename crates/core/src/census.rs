@@ -236,7 +236,17 @@ impl Census {
 impl<CTX> Inspector<CTX, EthInterpreter> for Census {
     fn initialize_interp(&mut self, interp: &mut Interpreter<EthInterpreter>, _ctx: &mut CTX) {
         let tx = self.tx.get();
-        match interp.bytecode.hash() {
+        // A call frame no longer carries its account's code hash (T136 C1), so it is
+        // computed from the bytecode here. A create frame has no bytecode address; a
+        // CREATE2 frame still carries its init-code hash and is counted as before.
+        let hash = match interp.bytecode.hash() {
+            Some(hash) => Some(hash),
+            None if interp.input.bytecode_address().is_some() => {
+                Some(interp.bytecode.get_or_calculate_hash())
+            }
+            None => None,
+        };
+        match hash {
             Some(hash) => self.code_frames.entry(hash).or_default().hit(tx),
             None => self.initcode_frames += 1,
         }

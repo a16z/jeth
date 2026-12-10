@@ -129,6 +129,55 @@ impl core::ops::Deref for CallInputRef<'_> {
     }
 }
 
+/// An [`Address`] stored in an 8-aligned, 24-byte slot.
+///
+/// `Address` is 20 bytes with alignment 1, so a whole-value copy of one between two structs
+/// is done byte by byte on targets without unaligned word access. Holding the call addresses
+/// in this wrapper makes each such copy three aligned word moves. It dereferences to
+/// [`Address`], compares and hashes as the inner address, and serializes as it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[repr(C, align(8))]
+pub struct AlignedAddress(pub Address);
+
+impl AlignedAddress {
+    /// Wraps an address.
+    #[inline]
+    pub const fn new(address: Address) -> Self {
+        Self(address)
+    }
+
+    /// Returns the address.
+    #[inline]
+    pub const fn get(self) -> Address {
+        self.0
+    }
+}
+
+impl core::ops::Deref for AlignedAddress {
+    type Target = Address;
+
+    #[inline]
+    fn deref(&self) -> &Address {
+        &self.0
+    }
+}
+
+impl From<Address> for AlignedAddress {
+    #[inline]
+    fn from(address: Address) -> Self {
+        Self(address)
+    }
+}
+
+impl From<AlignedAddress> for Address {
+    #[inline]
+    fn from(address: AlignedAddress) -> Self {
+        address.0
+    }
+}
+
 /// Inputs for a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -144,19 +193,20 @@ pub struct CallInputs {
     /// The account address of bytecode that is going to be executed.
     ///
     /// Previously `context.code_address`.
-    pub bytecode_address: Address,
-    /// Known bytecode and its hash.
-    /// If None, bytecode will be loaded from the account at `bytecode_address`.
-    /// If Some((hash, bytecode)), the provided bytecode and hash will be used.
-    pub known_bytecode: (B256, Bytecode),
+    pub bytecode_address: AlignedAddress,
+    /// Known bytecode and, when the caller has it at hand, its hash.
+    ///
+    /// The hash is not needed for execution. The call instructions pass `None`, so the
+    /// 32-byte hash is not read from the account on every call.
+    pub known_bytecode: (Option<B256>, Bytecode),
     /// Target address, this account storage is going to be modified.
     ///
     /// Previously `context.address`.
-    pub target_address: Address,
+    pub target_address: AlignedAddress,
     /// This caller is invoking the call.
     ///
     /// Previously `context.caller`.
-    pub caller: Address,
+    pub caller: AlignedAddress,
     /// Call value.
     ///
     /// **Note**: This value may not necessarily be transferred from caller to callee, see [`CallValue`].
@@ -199,7 +249,7 @@ impl CallInputs {
     /// This is only meaningful if `transfers_value` is `true`.
     #[inline]
     pub const fn transfer_from(&self) -> Address {
-        self.caller
+        self.caller.0
     }
 
     /// Returns the address of the transfer target account.
@@ -207,7 +257,7 @@ impl CallInputs {
     /// This is only meaningful if `transfers_value` is `true`.
     #[inline]
     pub const fn transfer_to(&self) -> Address {
-        self.target_address
+        self.target_address.0
     }
 
     /// Returns the call value, regardless of the transfer value type.
@@ -319,6 +369,20 @@ mod tests {
     use super::*;
     use core::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn aligned_address_layout_and_round_trip() {
+        assert_eq!(core::mem::size_of::<AlignedAddress>(), 24);
+        assert_eq!(core::mem::align_of::<AlignedAddress>(), 8);
+        let address = Address::from([0xa5; 20]);
+        let aligned = AlignedAddress::from(address);
+        assert_eq!(*aligned, address);
+        assert_eq!(aligned.get(), address);
+        assert_eq!(Address::from(aligned), address);
+        assert_eq!(aligned, AlignedAddress::new(address));
+        assert_ne!(aligned, AlignedAddress::default());
+        assert_eq!(*AlignedAddress::default(), Address::ZERO);
+    }
 
     struct TestLocalContext {
         buffer: Rc<RefCell<Vec<u8>>>,

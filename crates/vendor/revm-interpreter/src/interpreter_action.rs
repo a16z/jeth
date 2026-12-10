@@ -3,7 +3,7 @@ mod call_outcome;
 mod create_inputs;
 mod create_outcome;
 
-pub use call_inputs::{CallInput, CallInputs, CallScheme, CallValue};
+pub use call_inputs::{AlignedAddress, CallInput, CallInputs, CallScheme, CallValue};
 pub use call_outcome::CallOutcome;
 pub use create_inputs::CreateInputs;
 pub use create_outcome::CreateOutcome;

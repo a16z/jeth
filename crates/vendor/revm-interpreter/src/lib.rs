@@ -44,7 +44,7 @@ pub use interpreter::{
     num_words, InputsImpl, Interpreter, InterpreterResult, SharedMemory, Stack, STACK_LIMIT,
 };
 pub use interpreter_action::{
-    CallInput, CallInputs, CallOutcome, CallScheme, CallValue, CreateInputs, CreateOutcome,
-    FrameInput, InterpreterAction,
+    AlignedAddress, CallInput, CallInputs, CallOutcome, CallScheme, CallValue, CreateInputs,
+    CreateOutcome, FrameInput, InterpreterAction,
 };
 pub use interpreter_types::{InterpreterTypes, Ip};

@@ -539,7 +539,7 @@ where
         inputs: &CallInputs,
     ) -> Result<Option<InterpreterResult>, String> {
         // Get the precompile at the address
-        let Some(precompile) = self.get(&inputs.bytecode_address) else {
+        let Some(precompile) = self.get(&inputs.bytecode_address.0) else {
             return Ok(None);
         };
 
@@ -553,12 +553,12 @@ where
                 data: inputs.input.as_bytes_local(local).as_ref(),
                 gas: inputs.gas_limit,
                 reservoir: inputs.reservoir,
-                caller: inputs.caller,
+                caller: inputs.caller.0,
                 value: inputs.call_value(),
                 is_static: inputs.is_static,
                 internals: EvmInternals::new(journaled_state, block, cfg, tx),
-                target_address: inputs.target_address,
-                bytecode_address: inputs.bytecode_address,
+                target_address: inputs.target_address.0,
+                bytecode_address: inputs.bytecode_address.0,
             })
         }
         .map_err(|e| e.to_string())?;

@@ -26,22 +26,22 @@ pub fn create_init_frame<CTX: ContextTr>(
             {
                 let account = &journal.load_account_with_code(delegated_address)?.info;
                 (
-                    account.code_hash(),
+                    Some(account.code_hash()),
                     account.code.clone().unwrap_or_default(),
                 )
             } else {
                 (
-                    account.code_hash(),
+                    Some(account.code_hash()),
                     account.code.clone().unwrap_or_default(),
                 )
             };
             Ok(FrameInput::Call(Box::new(CallInputs {
                 input: CallInput::Bytes(input),
                 gas_limit,
-                target_address,
-                bytecode_address: target_address,
+                target_address: target_address.into(),
+                bytecode_address: target_address.into(),
                 known_bytecode,
-                caller: tx.caller(),
+                caller: tx.caller().into(),
                 value: CallValue::Transfer(tx.value()),
                 scheme: CallScheme::Call,
                 is_static: false,
