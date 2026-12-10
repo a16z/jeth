@@ -256,6 +256,82 @@ unsafe fn gather_32(s: *const u8) -> (u64, u64, u64, u64) {
     (a, b, c, d)
 }
 
+/// Copies `n > 16` bytes when source and destination sit at different offsets
+/// in their words, one destination word at a time. Destination word `j` is
+/// `gather` of two neighbouring source window words at a shift fixed for the
+/// call, so no separate head or tail transfer is needed: the first and the
+/// last destination words are read-modify-written with the gathered bytes.
+/// The ranges must not overlap (the `memcpy` contract).
+///
+/// Loads only aligned source words that hold a live source byte: every full
+/// destination word takes its top byte from `next`, and the last, partial
+/// word loads `next` only when its top live byte comes from it. Loads and
+/// stores only destination words that hold a live destination byte.
+///
+/// Always inlined: as an out-of-line call it was not made a tail call, and
+/// `memcpy` then saved `ra` and a register on every call.
+#[inline(always)]
+unsafe fn copy_shifted(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let od = (dst as usize) & 7;
+    let os = (src as usize) & 7;
+    // Bytes by which a destination word trails its first source window word.
+    let r = os.wrapping_sub(od) & 7;
+    let back = 1u64 << (64 - r * 8);
+    let mut dw = ((dst as usize) & !7) as *mut u64;
+    let mut sw = ((src as usize) & !7) as *const u64;
+    // With the source offset below the destination offset, the first
+    // destination word draws on the first window word alone.
+    let mut cur = 0u64;
+    if os > od {
+        cur = load_word::<0>(sw);
+        sw = sw.wrapping_add(1);
+    }
+    // First destination word: keep the `od` bytes below the copy. The copy
+    // covers the rest of this word because `n > 16`.
+    let power = 1u64 << (od * 8);
+    let first = load_word::<0>(dw);
+    let next = load_word::<0>(sw);
+    let low = gather(cur, next, back) & power.wrapping_neg();
+    store_word::<0>(dw, (first & (power - 1)) | low);
+    cur = next;
+    // Bytes of the copy past the first destination word.
+    let mut left = od + n - 8;
+    while left >= 32 {
+        let w1 = load_word::<1>(sw);
+        let w2 = load_word::<2>(sw);
+        let w3 = load_word::<3>(sw);
+        let w4 = load_word::<4>(sw);
+        store_word::<1>(dw, gather(cur, w1, back));
+        store_word::<2>(dw, gather(w1, w2, back));
+        store_word::<3>(dw, gather(w2, w3, back));
+        store_word::<4>(dw, gather(w3, w4, back));
+        cur = w4;
+        sw = sw.wrapping_add(4);
+        dw = dw.wrapping_add(4);
+        left -= 32;
+    }
+    while left >= 8 {
+        let next = load_word::<1>(sw);
+        store_word::<1>(dw, gather(cur, next, back));
+        cur = next;
+        sw = sw.wrapping_add(1);
+        dw = dw.wrapping_add(1);
+        left -= 8;
+    }
+    if left > 0 {
+        // Last destination word holds `left` live bytes. Byte `k` of the
+        // gathered word comes from `next` exactly when `k + r >= 8`.
+        let mut tail = mul_hi(cur, back);
+        if left + r > 8 {
+            tail |= mul_lo(load_word::<1>(sw), back);
+        }
+        let end = 1u64 << (left * 8);
+        let last = load_word::<1>(dw);
+        store_word::<1>(dw, (last & end.wrapping_neg()) | (tail & (end - 1)));
+    }
+    dst
+}
+
 pub(crate) unsafe fn memcpy_impl(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     memcpy_body(dst, src, n)
 }
@@ -347,6 +423,9 @@ unsafe fn memcpy_body(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     let mut rem = n;
     let head = (8 - ((d as usize) & 7)) & 7;
     if head > 0 {
+        if ((d as usize) ^ (s as usize)) & 7 != 0 {
+            return copy_shifted(dst, src, n);
+        }
         let v = load_le_partial(s, head);
         store_le_partial(d, v, head);
         d = d.add(head);
