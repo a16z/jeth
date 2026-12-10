@@ -123,7 +123,8 @@ impl DigestResolver for Unresolvable {
     }
 }
 
-/// jeth fork note: `Node<Cache>` is 688 bytes — [`Children`] stores its 16
+/// jeth fork note: `Node<Cache>` was 688 bytes before [`Children`] gained its
+/// origin handle (one `Bytes`, 32 B more). [`Children`] stores its 16
 /// [`Slot`]s inline (640 B; rustc currently folds the node discriminant into
 /// the first slot's tag word — an observed layout nothing here relies on),
 /// with unresolved children held as bare digests instead of one heap `Node`
@@ -192,7 +193,9 @@ impl<M: Memoization> Node<M> {
                     match children.get(nib) {
                         Slot::Node(child) => node = child,
                         Slot::Empty => return None,
-                        Slot::Digest(_) => panic!("MPT: Unresolved node access"),
+                        Slot::Digest(_) | Slot::Origin(_) => {
+                            panic!("MPT: Unresolved node access")
+                        }
                     }
                 }
                 Node::Digest(_) => panic!("MPT: Unresolved node access"),
@@ -429,7 +432,7 @@ impl<M: Memoization> Node<M> {
                     .iter()
                     .map(|slot| match slot {
                         Slot::Node(child) => child.size(),
-                        Slot::Empty | Slot::Digest(_) => 0,
+                        Slot::Empty | Slot::Digest(_) | Slot::Origin(_) => 0,
                     })
                     .sum::<usize>()
             }
@@ -446,13 +449,26 @@ impl<M: Memoization> Slot<M> {
         match self {
             Slot::Node(child) => Some(child),
             Slot::Empty => None,
-            Slot::Digest(digest) => {
+            Slot::Digest(_) | Slot::Origin(_) => {
+                // A stub on a mutating path must resolve (a miss panics just
+                // below), so a digest left in the origin is gathered once,
+                // here, into aligned words for the resolver and the cache.
+                let gathered;
+                let digest: &B256 = match &*self {
+                    Slot::Origin(origin) => {
+                        gathered = origin.to_digest();
+                        &gathered.0
+                    }
+                    Slot::Digest(digest) => &digest.0,
+                    Slot::Empty | Slot::Node(_) => unreachable!(), // matched above
+                };
                 let bytes = r.resolve(digest).expect("MPT: Unresolved node access");
                 let child = Node::decode_child(digest, bytes)
                     .expect("MPT: invalid witness node")
                     .expect("MPT: Unresolved node access"); // digest-for-digest refusal
-                                                            // `[0x80]` (digest == EMPTY_ROOT_HASH) decodes to `Node::Null`,
-                                                            // which a slot never holds: the child is absent.
+
+                // `[0x80]` (digest == EMPTY_ROOT_HASH) decodes to `Node::Null`,
+                // which a slot never holds: the child is absent.
                 if matches!(*child, Node::Null) {
                     *self = Slot::Empty;
                     return None;

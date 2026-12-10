@@ -196,6 +196,14 @@ pub trait StackTr {
         false
     }
 
+    /// Returns true only when two pushes would succeed and popping both values at
+    /// once leaves the observable stack as it was. The run loop asks before it runs
+    /// a selector comparison that misses (DUP1, PUSH4, EQ, PUSH2, JUMPI) as one step.
+    /// Custom stacks keep the separate pushes and pops unless they opt in.
+    fn two_pushes_then_pops_are_unobservable(&self) -> bool {
+        false
+    }
+
     /// Returns stack length.
     fn len(&self) -> usize;
 

@@ -651,8 +651,27 @@ mod tests {
         }
     }
 
+    /// The bytecode `Bytecode::new_raw(code)` gives, in an allocation with eight
+    /// spare bytes after the padded code: the PUSH kernel loads whole 8-aligned
+    /// words around an immediate, which a tight native allocation turns into an
+    /// address-sanitizer report (the bytes never reach the pushed value).
+    fn padded_test_bytecode(code: Bytes) -> Bytecode {
+        let analyzed = Bytecode::new_raw(code);
+        if !analyzed.is_legacy() {
+            return analyzed;
+        }
+        let jump_table = analyzed.legacy_jump_table().unwrap();
+        let jump_table = bytecode::JumpTable::from_slice(jump_table.as_slice(), jump_table.len());
+        let padded = analyzed.bytes_slice();
+        let mut buffer = Vec::with_capacity(padded.len() + 8);
+        buffer.extend_from_slice(padded);
+        buffer.extend_from_slice(&[0xff; 8]);
+        let bytes = Bytes::from(buffer).slice(..padded.len());
+        Bytecode::new_analyzed(bytes, analyzed.len(), jump_table)
+    }
+
     fn step_result(op: u8, spec: SpecId, gas_limit: u64) -> Option<InstructionResult> {
-        let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(&[op, 0, 0]));
+        let bytecode = padded_test_bytecode(Bytes::copy_from_slice(&[op, 0, 0]));
         let mut interpreter = Interpreter::<EthInterpreter>::new(
             SharedMemory::new(),
             ExtBytecode::new(bytecode),

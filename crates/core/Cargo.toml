@@ -10,6 +10,11 @@ required-features = ["native-advice", "secp-inline", "code-library", "bigint-inl
 [features]
 # Enable in the guest and matching native advice producer.
 bn254-pairing-residue = ["secp-inline"]
+# BN254 pairing check from a witness that the guest reads from the advice tape and verifies inside
+# its own Miller loop, in place of the final exponentiation (src/bn254_pairing/miller_residue.rs).
+# Takes the place of bn254-pairing-residue when both are on. Enable in the guest and in the
+# advice producer.
+bn254-miller-residue = ["secp-inline"]
 # Bounded cache of guest-computed trie-hash prefixes; advice is checked.
 keccak-prefix-cache = ["zeth-mpt/keccak-prefix-cache"]
 # KZG pairing check from a root witness that the guest reads from the advice tape and verifies,

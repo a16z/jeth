@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{
-    children::{Children, Slot},
+    children::{Children, OriginDigest, Slot},
     memoize::Memoization,
     node::{packed_key, Digest, Node},
     rlp::{DIGEST_ITEM_PREFIX, DIGEST_RLP_LENGTH},
@@ -71,7 +71,9 @@ impl<M: Memoization> Node<M> {
 /// (`Box::new_uninit`), deleting the by-value move chain (return → `?` →
 /// `Box::new`, each a whole-node copy).
 ///
-/// Plain branches (only empty or digest children) are decoded in one pass.
+/// Plain branches (only empty or digest children) are decoded in one pass,
+/// and their digests are not copied: each slot keeps a pointer into `source`,
+/// of which the branch holds a clone ([`Slot::Origin`]).
 /// Other list payloads are scanned in place instead of through
 /// `Header::decode_raw`'s `PayloadView` `Vec` (allocation + 3 grows + 17
 /// pushes per branch): pass 1 ([`count_items`]) validates every item header
@@ -108,7 +110,7 @@ fn decode_node_zc_into<M: Memoization>(
             _ => Err(alloy_rlp::Error::UnexpectedLength),
         };
     }
-    if try_plain_branch_into(payload, out) {
+    if try_plain_branch_into(source, payload, out) {
         return Ok(());
     }
     if try_leaf_into(source, payload, out) {
@@ -352,73 +354,63 @@ fn count_items(mut p: &[u8]) -> alloy_rlp::Result<usize> {
 /// Check and fill a plain branch in one traversal. The length shape cheaply
 /// excludes other nodes. A rejected speculative branch contains only empty
 /// or digest slots, is dropped, and leaves a valid Null for the general parser.
+///
+/// `payload` must lie inside `source` (asserted): the digest slots of an
+/// accepted branch are [`Slot::Origin`] stubs that point into `payload`, and
+/// the branch keeps a clone of `source` so that those bytes outlive the caller's
+/// borrow. The clone is taken only once the branch is accepted; until then the
+/// stubs are covered by the `source` borrow of this call.
 #[inline]
-fn try_plain_branch_into<M: Memoization>(payload: &[u8], out: &mut MaybeUninit<Node<M>>) -> bool {
+fn try_plain_branch_into<M: Memoization>(
+    source: &Bytes,
+    payload: &[u8],
+    out: &mut MaybeUninit<Node<M>>,
+) -> bool {
     if !(81..=529).contains(&payload.len()) || (payload.len() - 17) & 31 != 0 {
         return false;
     }
+    let within = source.as_ptr_range();
+    let bytes = payload.as_ptr_range();
+    assert!(
+        within.start <= bytes.start && bytes.end <= within.end,
+        "MPT: branch payload outside its source"
+    );
     let node = out.write(Node::Branch(Children::default(), M::default()));
     let Node::Branch(children, _) = &mut *node else {
         unreachable!()
     };
-    let filled = match payload.as_ptr() as usize & 7 {
-        0 => fill_plain_aligned::<0, M>(payload, children),
-        1 => fill_plain_aligned::<1, M>(payload, children),
-        2 => fill_plain_aligned::<2, M>(payload, children),
-        3 => fill_plain_aligned::<3, M>(payload, children),
-        4 => fill_plain_aligned::<4, M>(payload, children),
-        5 => fill_plain_aligned::<5, M>(payload, children),
-        6 => fill_plain_aligned::<6, M>(payload, children),
-        7 => fill_plain_aligned::<7, M>(payload, children),
-        _ => unreachable!(),
-    };
-    if !filled {
+    // SAFETY: `payload` lies inside the buffer of `source` (asserted above),
+    // which stays borrowed for this whole call, and on success the branch
+    // stores a handle to that same buffer before the borrow ends.
+    let filled = unsafe { fill_plain(payload, children) };
+    if filled {
+        children.set_origin(source.clone());
+    } else {
         *node = Node::Null;
     }
     filled
 }
 
-/// Every accepted child consumes either 1 or 33 bytes, both 1 modulo 8.
-/// Thus child INDEX's digest starts at (START + INDEX + 1) modulo 8,
-/// irrespective of which earlier children were empty. Specialize that source
-/// alignment while retaining every prefix and length check.
+/// Check one child item of a plain branch and consume it. A digest item is
+/// not copied: the slot records where its 32 bytes are, after the prefix and
+/// the length have been checked exactly as before.
+///
+/// # Safety
+/// `*p` must lie inside the buffer that the [`Children`] owning `slot` stores
+/// as its origin, or will store before the borrow behind `*p` ends (and before
+/// the slot is read by anything but this module's fill functions).
 #[inline(always)]
-fn fill_plain_child<const START: usize, const INDEX: usize, M>(
-    p: &mut &[u8],
-    slot: &mut Slot<M>,
-) -> bool {
+unsafe fn fill_plain_child<M>(p: &mut &[u8], slot: &mut Slot<M>) -> bool {
     match p.first() {
         Some(&EMPTY_STRING_CODE) => {
             *p = &p[1..];
             true
         }
         Some(&DIGEST_ITEM_PREFIX) if p.len() >= DIGEST_RLP_LENGTH => {
-            let ptr = p.as_ptr().wrapping_add(1) as usize;
-            let so = (START + INDEX + 1) & 7;
-            debug_assert_eq!(ptr & 7, so);
-            let base = (ptr & !7) as *const u64;
-            // Each containing word includes live digest bytes; the prefix and
-            // length guard above proves the same bounds as le_words_32.
-            let words = unsafe {
-                let a = u64::from_le(load_word::<0>(base));
-                let b = u64::from_le(load_word::<1>(base));
-                let c = u64::from_le(load_word::<2>(base));
-                let d = u64::from_le(load_word::<3>(base));
-                if so == 0 {
-                    [a, b, c, d]
-                } else {
-                    let e = u64::from_le(load_word::<4>(base));
-                    let right = 8 * so;
-                    let left = 64 - right;
-                    [
-                        (a >> right) | (b << left),
-                        (b >> right) | (c << left),
-                        (c >> right) | (d << left),
-                        (d >> right) | (e << left),
-                    ]
-                }
-            };
-            slot.fill_digest(Digest::from_le_limbs(words));
+            // SAFETY: the guard proves `p[0] == 0xa0` and that `p[1..33]` is
+            // in bounds; the caller's contract places those bytes in the
+            // origin buffer.
+            slot.fill_origin(unsafe { OriginDigest::new(p[1..].as_ptr()) });
             *p = &p[DIGEST_RLP_LENGTH..];
             true
         }
@@ -426,180 +418,79 @@ fn fill_plain_child<const START: usize, const INDEX: usize, M>(
     }
 }
 
+/// # Safety
+/// As [`fill_plain_child`], for the whole of `p`.
 #[inline(always)]
-fn fill_plain_aligned<const START: usize, M>(mut p: &[u8], children: &mut Children<M>) -> bool {
+unsafe fn fill_plain<M>(mut p: &[u8], children: &mut Children<M>) -> bool {
     if p.len() == 529 {
-        return fill_dense_aligned::<START, M>(p, children);
+        // SAFETY: the caller's contract, passed on unchanged.
+        return unsafe { fill_dense(p, children) };
     }
-    if !fill_plain_child::<START, 0, M>(&mut p, children.slot_mut(0)) {
-        return false;
+    // Sixteen explicit steps, so that every slot address is an immediate.
+    macro_rules! child {
+        ($i:literal) => {
+            // SAFETY: `p` only ever shrinks inside the caller's buffer.
+            if !unsafe { fill_plain_child(&mut p, children.slot_mut($i)) } {
+                return false;
+            }
+        };
     }
-    if !fill_plain_child::<START, 1, M>(&mut p, children.slot_mut(1)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 2, M>(&mut p, children.slot_mut(2)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 3, M>(&mut p, children.slot_mut(3)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 4, M>(&mut p, children.slot_mut(4)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 5, M>(&mut p, children.slot_mut(5)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 6, M>(&mut p, children.slot_mut(6)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 7, M>(&mut p, children.slot_mut(7)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 8, M>(&mut p, children.slot_mut(8)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 9, M>(&mut p, children.slot_mut(9)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 10, M>(&mut p, children.slot_mut(10)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 11, M>(&mut p, children.slot_mut(11)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 12, M>(&mut p, children.slot_mut(12)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 13, M>(&mut p, children.slot_mut(13)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 14, M>(&mut p, children.slot_mut(14)) {
-        return false;
-    }
-    if !fill_plain_child::<START, 15, M>(&mut p, children.slot_mut(15)) {
-        return false;
-    }
+    child!(0);
+    child!(1);
+    child!(2);
+    child!(3);
+    child!(4);
+    child!(5);
+    child!(6);
+    child!(7);
+    child!(8);
+    child!(9);
+    child!(10);
+    child!(11);
+    child!(12);
+    child!(13);
+    child!(14);
+    child!(15);
     p == [EMPTY_STRING_CODE]
 }
 
 /// A 529-byte plain payload can only contain sixteen 33-byte digests
 /// followed by the empty value. Every offset is checked before its digest
-/// is loaded; on any mismatch the initialized branch is still drop-safe.
+/// is recorded; on any mismatch the initialized branch is still drop-safe.
+///
+/// # Safety
+/// As [`fill_plain_child`], for the whole of `p`.
 #[inline(always)]
-fn fill_dense_aligned<const START: usize, M>(p: &[u8], children: &mut Children<M>) -> bool {
+unsafe fn fill_dense<M>(p: &[u8], children: &mut Children<M>) -> bool {
     debug_assert_eq!(p.len(), 529);
-    if p[0] != DIGEST_ITEM_PREFIX {
-        return false;
+    macro_rules! child {
+        ($i:literal, $start:literal, $end:literal) => {
+            if p[$start] != DIGEST_ITEM_PREFIX {
+                return false;
+            }
+            let mut item = &p[$start..$end];
+            // SAFETY: `item` is a part of `p`.
+            if !unsafe { fill_plain_child(&mut item, children.slot_mut($i)) } {
+                return false;
+            }
+        };
     }
-    let mut item = &p[0..33];
-    if !fill_plain_child::<START, 0, M>(&mut item, children.slot_mut(0)) {
-        return false;
-    }
-    if p[33] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[33..66];
-    if !fill_plain_child::<START, 1, M>(&mut item, children.slot_mut(1)) {
-        return false;
-    }
-    if p[66] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[66..99];
-    if !fill_plain_child::<START, 2, M>(&mut item, children.slot_mut(2)) {
-        return false;
-    }
-    if p[99] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[99..132];
-    if !fill_plain_child::<START, 3, M>(&mut item, children.slot_mut(3)) {
-        return false;
-    }
-    if p[132] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[132..165];
-    if !fill_plain_child::<START, 4, M>(&mut item, children.slot_mut(4)) {
-        return false;
-    }
-    if p[165] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[165..198];
-    if !fill_plain_child::<START, 5, M>(&mut item, children.slot_mut(5)) {
-        return false;
-    }
-    if p[198] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[198..231];
-    if !fill_plain_child::<START, 6, M>(&mut item, children.slot_mut(6)) {
-        return false;
-    }
-    if p[231] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[231..264];
-    if !fill_plain_child::<START, 7, M>(&mut item, children.slot_mut(7)) {
-        return false;
-    }
-    if p[264] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[264..297];
-    if !fill_plain_child::<START, 8, M>(&mut item, children.slot_mut(8)) {
-        return false;
-    }
-    if p[297] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[297..330];
-    if !fill_plain_child::<START, 9, M>(&mut item, children.slot_mut(9)) {
-        return false;
-    }
-    if p[330] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[330..363];
-    if !fill_plain_child::<START, 10, M>(&mut item, children.slot_mut(10)) {
-        return false;
-    }
-    if p[363] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[363..396];
-    if !fill_plain_child::<START, 11, M>(&mut item, children.slot_mut(11)) {
-        return false;
-    }
-    if p[396] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[396..429];
-    if !fill_plain_child::<START, 12, M>(&mut item, children.slot_mut(12)) {
-        return false;
-    }
-    if p[429] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[429..462];
-    if !fill_plain_child::<START, 13, M>(&mut item, children.slot_mut(13)) {
-        return false;
-    }
-    if p[462] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[462..495];
-    if !fill_plain_child::<START, 14, M>(&mut item, children.slot_mut(14)) {
-        return false;
-    }
-    if p[495] != DIGEST_ITEM_PREFIX {
-        return false;
-    }
-    let mut item = &p[495..528];
-    if !fill_plain_child::<START, 15, M>(&mut item, children.slot_mut(15)) {
-        return false;
-    }
+    child!(0, 0, 33);
+    child!(1, 33, 66);
+    child!(2, 66, 99);
+    child!(3, 99, 132);
+    child!(4, 132, 165);
+    child!(5, 165, 198);
+    child!(6, 198, 231);
+    child!(7, 231, 264);
+    child!(8, 264, 297);
+    child!(9, 297, 330);
+    child!(10, 330, 363);
+    child!(11, 363, 396);
+    child!(12, 396, 429);
+    child!(13, 429, 462);
+    child!(14, 462, 495);
+    child!(15, 495, 528);
     p[528] == EMPTY_STRING_CODE
 }
 
@@ -824,8 +715,12 @@ fn decode_path(buf: &mut &[u8]) -> alloy_rlp::Result<(Nibbles, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::memoize::Cache, *};
+    use super::{
+        super::{arena::Scratch, memoize::Cache},
+        *,
+    };
     use alloc::{vec, vec::Vec};
+    use alloy_primitives::keccak256;
     use alloy_rlp::{Decodable, PayloadView};
 
     #[test]
@@ -979,7 +874,11 @@ mod tests {
             decode_branch_children(&source, &source, &mut expected).unwrap();
             assert!(actual == expected, "mask={mask}");
             let mut direct = MaybeUninit::uninit();
-            assert!(try_plain_branch_into::<Cache>(&source, &mut direct));
+            assert!(try_plain_branch_into::<Cache>(
+                &source,
+                &source,
+                &mut direct
+            ));
             // A true return guarantees a fully initialized branch.
             let direct = unsafe { direct.assume_init() };
             let Node::Branch(children, _) = direct else {
@@ -992,8 +891,10 @@ mod tests {
     #[test]
     fn speculative_plain_branch_matches_recognizer_on_malformed_inputs() {
         fn check(p: &[u8]) {
+            let source = Bytes::copy_from_slice(p);
+            let p = &source[..];
             let mut node = MaybeUninit::new(Node::<Cache>::Null);
-            let accepted = try_plain_branch_into(p, &mut node);
+            let accepted = try_plain_branch_into(&source, p, &mut node);
             assert_eq!(accepted, is_plain_branch(p));
             // Seeded Null or the fully initialized result may always be dropped.
             let node = unsafe { node.assume_init() };
@@ -1046,7 +947,11 @@ mod tests {
                 storage.extend_from_slice(&payload);
                 let source = Bytes::from(storage).slice(alignment..);
                 let mut direct = MaybeUninit::uninit();
-                assert!(try_plain_branch_into::<Cache>(&source, &mut direct));
+                assert!(try_plain_branch_into::<Cache>(
+                    &source,
+                    &source,
+                    &mut direct
+                ));
                 let direct = unsafe { direct.assume_init() };
                 let Node::Branch(actual, _) = direct else {
                     panic!("expected branch")
@@ -1426,5 +1331,311 @@ mod tests {
             assert_eq!(Node::<Cache>::Digest(fast), slow, "so={so}");
             assert_eq!(fast.0.as_slice(), digest, "so={so}");
         }
+    }
+
+    fn xorshift(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn random_digest_item(seed: &mut u64) -> Vec<u8> {
+        let mut item = vec![DIGEST_ITEM_PREFIX];
+        for _ in 0..4 {
+            item.extend_from_slice(&xorshift(seed).to_le_bytes());
+        }
+        item
+    }
+
+    /// The seventeen items of a branch whose children selected by `mask` are
+    /// random digests.
+    fn random_branch_items(mask: u16, seed: &mut u64) -> Vec<Vec<u8>> {
+        let mut items = Vec::new();
+        for index in 0..16 {
+            if mask & (1 << index) == 0 {
+                items.push(vec![EMPTY_STRING_CODE]);
+            } else {
+                items.push(random_digest_item(seed));
+            }
+        }
+        items.push(vec![EMPTY_STRING_CODE]);
+        items
+    }
+
+    fn branch_encoding(items: &[Vec<u8>]) -> Vec<u8> {
+        encode_list_payload(&items.concat())
+    }
+
+    /// The branch with these items as the general parser and the mutating
+    /// walks represent it: every digest owned by its slot.
+    fn owned_branch(items: &[Vec<u8>]) -> Node<Cache> {
+        let mut children = Children::<Cache>::default();
+        for (index, item) in items[..16].iter().enumerate() {
+            if item.len() == DIGEST_RLP_LENGTH {
+                let digest = Digest(B256::from_slice(&item[1..]));
+                *children.slot_mut(index as u8) = Slot::Digest(digest);
+            }
+        }
+        Node::Branch(children, Cache::default())
+    }
+
+    /// Decode `encoded` from a buffer in which it starts `alignment` bytes
+    /// into the allocation. The buffer handle is dropped before returning, so
+    /// whatever the node still reads from it, the node itself keeps alive.
+    fn decode_at(encoded: &[u8], alignment: usize) -> Node<Cache> {
+        let mut storage = vec![0xaa; alignment];
+        storage.extend_from_slice(encoded);
+        let source = Bytes::from(storage).slice(alignment..);
+        let mut node = MaybeUninit::<Node<Cache>>::uninit();
+        decode_node_zc_exact_into(&source, &mut node).unwrap();
+        // SAFETY: `Ok(())` ⇒ the decoder wrote a fully initialized node.
+        unsafe { node.assume_init() }
+    }
+
+    /// Both encoders of `node` must produce `expected`: the reference one
+    /// directly, the arena one through the hash it caches.
+    fn assert_encodes_to(node: &mut Node<Cache>, expected: &[u8], what: &str) {
+        assert_eq!(node.rlp_encoded().as_slice(), expected, "{what}");
+        let mut scratch = Scratch::new();
+        node.memoize_arena(&mut scratch);
+        assert_eq!(node.rlp_encoded().as_slice(), expected, "{what}");
+        assert_eq!(node.hash(), keccak256(expected), "{what}");
+    }
+
+    #[test]
+    fn origin_backed_branches_reencode_to_their_source() {
+        let mut seed = 0x6c1f_93d2_a47b_e805u64;
+        let mut masks = vec![0xffffu16, 0x0003, 0x8001, 0xc000, 0x00ff, 0x007f, 0x5555];
+        for _ in 0..64 {
+            masks.push(xorshift(&mut seed) as u16 | 0x0101);
+        }
+        for mask in masks {
+            let items = random_branch_items(mask, &mut seed);
+            let encoded = branch_encoding(&items);
+            for alignment in 0..8 {
+                let what = alloc::format!("mask={mask:#06x} alignment={alignment}");
+                let mut node = decode_at(&encoded, alignment);
+                let Node::Branch(children, _) = &node else {
+                    panic!("expected a branch: {what}")
+                };
+                for (index, slot) in children.iter().enumerate() {
+                    let occupied = mask & (1 << index) != 0;
+                    assert_eq!(matches!(slot, Slot::Origin(_)), occupied, "{what}");
+                    assert_eq!(slot.is_empty(), !occupied, "{what}");
+                    let digest = occupied.then(|| B256::from_slice(&items[index][1..]));
+                    assert_eq!(slot.stub().copied(), digest, "{what}");
+                }
+                let mut twin = owned_branch(&items);
+                assert!(node == twin, "{what}");
+                assert!(twin == node, "{what}");
+                let copy = node.clone();
+                assert_encodes_to(&mut node, &encoded, &what);
+                assert_encodes_to(&mut twin, &encoded, &what);
+                assert_eq!(node.hash(), twin.hash(), "{what}");
+                // A clone carries its own handle to the origin.
+                drop(node);
+                let mut copy = copy;
+                assert_encodes_to(&mut copy, &encoded, &what);
+            }
+        }
+    }
+
+    /// A replacement child of the given kind and the item it must encode to.
+    fn replacement(kind: usize, seed: &mut u64) -> (Slot<Cache>, Vec<u8>) {
+        match kind {
+            0 => (Slot::Empty, vec![EMPTY_STRING_CODE]),
+            1 => {
+                let item = random_digest_item(seed);
+                (Slot::Digest(Digest(B256::from_slice(&item[1..]))), item)
+            }
+            _ => {
+                // Kind 2 is a leaf short enough to be embedded in its parent,
+                // kind 3 one that is referenced by hash.
+                let value = vec![0x5a; if kind == 2 { 2 } else { 40 }];
+                let leaf = Node::Leaf(
+                    Nibbles::from_nibbles_unchecked([(xorshift(seed) & 15) as u8, 7]),
+                    Bytes::from(value),
+                    Cache::default(),
+                );
+                let rlp = leaf.rlp_encoded();
+                assert_eq!(rlp.len() < 32, kind == 2);
+                let item = if rlp.len() < 32 {
+                    rlp
+                } else {
+                    let mut item = vec![DIGEST_ITEM_PREFIX];
+                    item.extend_from_slice(keccak256(&rlp).as_slice());
+                    item
+                };
+                (Slot::Node(Box::new(leaf)), item)
+            }
+        }
+    }
+
+    #[test]
+    fn origin_backed_branches_reencode_after_child_changes() {
+        let mut seed = 0x1b87_3e5d_c2a9_604fu64;
+        // 0x00ff and 0x007f sit on either side of the two-byte and three-byte
+        // list header, 0x0003 next to the one-byte one: a removed or added
+        // child moves every later item to another alignment.
+        for mask in [0xffffu16, 0x00ff, 0x007f, 0x0003, 0x8001, 0xa5a5] {
+            let items = random_branch_items(mask, &mut seed);
+            let encoded = branch_encoding(&items);
+            for alignment in 0..8 {
+                for index in 0..16usize {
+                    for kind in 0..4 {
+                        let what = alloc::format!(
+                            "mask={mask:#06x} alignment={alignment} index={index} kind={kind}"
+                        );
+                        let mut node = decode_at(&encoded, alignment);
+                        let (slot, item) = replacement(kind, &mut seed);
+                        let Node::Branch(children, _) = &mut node else {
+                            panic!("expected a branch: {what}")
+                        };
+                        *children.slot_mut(index as u8) = slot;
+                        let mut expected = items.clone();
+                        expected[index] = item;
+                        assert_encodes_to(&mut node, &branch_encoding(&expected), &what);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_stubs_leave_their_branch_by_value() {
+        let mut seed = 0x52d0_7c19_e3ab_46f8u64;
+        let items = random_branch_items(0x0810, &mut seed);
+        let encoded = branch_encoding(&items);
+        let digest = |index: usize| Digest(B256::from_slice(&items[index][1..]));
+        for alignment in 0..8 {
+            let Node::Branch(mut children, _) = decode_at(&encoded, alignment) else {
+                panic!("expected a branch")
+            };
+            assert!(children.take_single_child().is_none());
+            *children.slot_mut(4) = Slot::Empty;
+            let (index, child) = children.take_single_child().unwrap();
+            drop(children);
+            assert_eq!(index, 11);
+            assert_eq!(*child, Node::Digest(digest(11)));
+
+            let Node::Branch(children, _) = decode_at(&encoded, alignment) else {
+                panic!("expected a branch")
+            };
+            let slots: Vec<Slot<Cache>> = children.into_iter().collect();
+            for (index, slot) in slots.iter().enumerate() {
+                match index {
+                    4 | 11 => assert!(*slot == Slot::Digest(digest(index))),
+                    _ => assert!(slot.is_empty()),
+                }
+                assert!(!matches!(slot, Slot::Origin(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn origin_backed_decode_keeps_fallbacks_and_rejections() {
+        let mut seed = 0x0f4e_a2c7_95d1_3b68u64;
+        // The canonical embedded leaf of `zc_decode_matches_decodable_impl`.
+        let embedded = encode_list_payload(&[0x83, 0x20, 0x12, 0x34, 0x82, 0xab, 0xcd]);
+        for mask in [0x0003u16, 0x8001, 0x00ff, 0x5555, 0xffff] {
+            let items = random_branch_items(mask, &mut seed);
+            // An occupied value slot is refused, whatever it holds.
+            for value in [vec![0x01], vec![0x81, 0x05], random_digest_item(&mut seed)] {
+                let mut changed = items.clone();
+                changed[16] = value;
+                check_decoder_parity(branch_encoding(&changed));
+            }
+            // A child that is not an empty string or a digest sends the node
+            // to the general parser, which accepts or refuses it as before.
+            let truncated = random_digest_item(&mut seed)[..20].to_vec();
+            for index in 0..16 {
+                for child in [
+                    embedded.clone(),
+                    vec![0x82, 0x01, 0x02],
+                    vec![0x02],
+                    vec![0xc0],
+                    vec![0x81, 0x05],
+                    truncated.clone(),
+                ] {
+                    let mut changed = items.clone();
+                    changed[index] = child;
+                    check_decoder_parity(branch_encoding(&changed));
+                }
+            }
+            // An accepted mixed branch (owned digests beside an embedded
+            // child) still re-encodes to its source.
+            let mut mixed = items.clone();
+            mixed[0] = embedded.clone();
+            let encoded = branch_encoding(&mixed);
+            for alignment in 0..8 {
+                let what = alloc::format!("mixed mask={mask:#06x} alignment={alignment}");
+                let mut node = decode_at(&encoded, alignment);
+                assert_encodes_to(&mut node, &encoded, &what);
+            }
+            // Trailing bytes after a plain branch are refused; the branch
+            // that was already built is dropped together with its origin.
+            let mut trailing = branch_encoding(&items);
+            trailing.push(EMPTY_STRING_CODE);
+            check_decoder_parity(trailing);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MPT: branch payload outside its source")]
+    fn plain_branch_payload_outside_its_source_is_refused() {
+        let mut seed = 0x77aa_19c4_0b3e_d256u64;
+        let payload = random_branch_items(0x0003, &mut seed).concat();
+        let unrelated = Bytes::from(vec![0u8; payload.len()]);
+        let mut node = MaybeUninit::<Node<Cache>>::uninit();
+        let _ = try_plain_branch_into(&unrelated, &payload, &mut node);
+    }
+
+    #[test]
+    fn origin_stubs_survive_updates_of_a_sparse_trie() {
+        use super::super::CachedTrie;
+        use alloc::collections::BTreeMap;
+        use alloy_primitives::U256;
+        use alloy_trie::HashBuilder;
+
+        const N: usize = 512;
+        let mut leaves: BTreeMap<B256, Vec<u8>> = (0..N)
+            .map(|i| {
+                let key = U256::from(i);
+                (keccak256(B256::from(key)), alloy_rlp::encode(key))
+            })
+            .collect();
+
+        // Proofs for every other leaf: the rest of the trie stays behind
+        // digest stubs, most of them in plain branches.
+        let proof_keys = leaves.keys().step_by(2).map(Nibbles::unpack).collect();
+        let mut hb = HashBuilder::default().with_proof_retainer(proof_keys);
+        for (key, value) in &leaves {
+            hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        let root = hb.root();
+        let mut trie = CachedTrie::from_rlp(
+            hb.take_proof_nodes()
+                .into_nodes_sorted()
+                .into_iter()
+                .map(|node| node.1),
+        )
+        .unwrap();
+        assert!(trie.size() < N);
+        assert_eq!(trie.hash(), root);
+
+        // Rewrite every second proven leaf: each dirty branch on the way is
+        // encoded again beside its untouched stubs.
+        let touched: Vec<B256> = leaves.keys().step_by(4).copied().collect();
+        for (n, key) in touched.iter().enumerate() {
+            let value = alloy_rlp::encode(U256::from(n + 1_000_000));
+            trie.insert(key, value.clone());
+            leaves.insert(*key, value);
+        }
+        let mut hb = HashBuilder::default();
+        for (key, value) in &leaves {
+            hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        assert_eq!(trie.hash(), hb.root());
     }
 }

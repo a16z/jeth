@@ -113,6 +113,7 @@ impl<M: Memoization> Node<M> {
                         list.push(match slot {
                             Slot::Empty => NodeRef::Empty,
                             Slot::Digest(digest) => NodeRef::Digest(digest),
+                            Slot::Origin(origin) => NodeRef::Digest(origin.get()),
                             Slot::Node(child) => rec(child, nodes),
                         });
                     }
@@ -188,10 +189,14 @@ impl<M: Memoization> Node<M> {
             }
             Node::Branch(children, _) => {
                 for slot in children.iter_mut() {
-                    if let Slot::Digest(digest) = slot {
+                    // A stub's digest is read only by a resolver hit: a miss
+                    // takes the reference and never looks behind it.
+                    if let Some(digest) = slot.stub() {
                         #[cfg(feature = "premeasure")]
                         super::premeasure::count(&super::premeasure::PROBES);
-                        let Some(bytes) = r.resolve(digest) else { continue };
+                        let Some(bytes) = r.resolve(digest) else {
+                            continue;
+                        };
                         match Node::decode_child(digest, bytes)? {
                             Some(child) => *slot = Slot::Node(child),
                             None => continue, // digest for digest: the stub stays
@@ -241,7 +246,10 @@ impl<M: Memoization> Node<M> {
     /// encoding of the node with `digest`, into a fresh heap node carrying the
     /// digest as its cached reference. `Ok(None)` is the digest-for-digest
     /// refusal.
-    pub(super) fn decode_child(digest: &Digest, bytes: &Bytes) -> alloy_rlp::Result<Option<Child<M>>> {
+    pub(super) fn decode_child(
+        digest: &B256,
+        bytes: &Bytes,
+    ) -> alloy_rlp::Result<Option<Child<M>>> {
         #[cfg(feature = "premeasure")]
         super::premeasure::count(&super::premeasure::HITS);
         let mut child = Box::<Node<M>>::new_uninit();
@@ -397,6 +405,7 @@ impl NodeRef<'_> {
         match slot {
             Slot::Empty => NodeRef::Empty,
             Slot::Digest(digest) => NodeRef::Digest(digest),
+            Slot::Origin(origin) => NodeRef::Digest(origin.get()),
             Slot::Node(child) => NodeRef::from_node(child),
         }
     }
@@ -486,13 +495,17 @@ mod tests {
         assert_eq!(node.len(), DIGEST_RLP_LENGTH);
         assert_eq!(node.hash(), digest);
 
-        let rlp31: Vec<u8> = (0..31u8).map(|i| i.wrapping_mul(11).wrapping_add(1)).collect();
+        let rlp31: Vec<u8> = (0..31u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(1))
+            .collect();
         let inline = RlpNode::from_rlp(&rlp31);
         assert_eq!(inline.as_slice(), &rlp31[..]);
         assert_eq!(inline.len(), 31);
         assert_eq!(inline.hash(), keccak256(&rlp31));
 
-        let rlp32: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(11).wrapping_add(1)).collect();
+        let rlp32: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(1))
+            .collect();
         let referenced = RlpNode::from_rlp(&rlp32);
         assert_eq!(referenced.as_slice(), alloy_rlp::encode(keccak256(&rlp32)));
         assert_eq!(referenced.hash(), keccak256(&rlp32));

@@ -17,6 +17,8 @@ members = ["../native-advice"]
 
 [features]
 bn254-pairing-residue = ["jeth-core/bn254-pairing-residue"]
+# BN254 pairing check from a witness verified inside the Miller loop (see jeth-core).
+bn254-miller-residue = ["jeth-core/bn254-miller-residue"]
 # KZG pairing check from an advice-tape witness (see jeth-core/kzg-residue).
 kzg-residue = ["jeth-core/kzg-residue"]
 # Jump fusion in the vendored interpreter's table: `PUSH2 JUMP`, `PUSH2 JUMPI`,
@@ -30,7 +32,19 @@ keccak-prefix-cache = ["jeth-core/keccak-prefix-cache"]
 # Test build only: every trie hash served through the prefix cache is also
 # computed by the plain sponge and the two digests must be equal.
 keccak-prefix-audit = ["keccak-prefix-cache"]
-default = ["keccak-census", "keccak-cache", "keccak-prefix-cache"]
+# Count prototype, off by default: multi-block and zero-start Keccak inlines
+# (funct3 3 to 7 of jolt-inlines-keccak256). The SDK always registers these
+# forms; this name only gates Jeth's own code.
+keccak-multiblock = []
+# Count prototype, off by default: the last whole blocks of a hash, its padded
+# final block and the digest-only permutation in one inline call (the fused
+# tails of jolt-inlines-keccak256, funct7 0x0A). The SDK always registers them;
+# this name only gates Jeth's own code.
+keccak-tailblock = ["keccak-multiblock"]
+# With it: a hash resumed from the prefix cache continues from the stored
+# state in place (the fused tails only read it) when it stores nothing more.
+keccak-shared-restore = ["keccak-tailblock"]
+default = ["keccak-prefix-cache", "bn254-miller-residue", "keccak-tailblock", "keccak-shared-restore"]
 guest = ["jeth-core/code-library"]
 # Keccak census: per-call counters + `keccak[phase]` println lines in the
 # normal `jeth trace` output (the `perms=` count is a campaign gate). Only
@@ -78,6 +92,7 @@ revm-bytecode = { path = "../vendor/revm-bytecode" }
 alloy-evm = { path = "../vendor/alloy-evm" }
 revm-context = { path = "../vendor/revm-context" }
 revm-context-interface = { path = "../vendor/revm-context-interface" }
+revm-handler = { path = "../vendor/revm-handler" }
 revm-interpreter = { path = "../vendor/revm-interpreter" }
 alloy-eip7702 = { path = "../vendor/alloy-eip7702" }
 # Fixed foldhash seeds (design law L5): hashbrown iteration order must be

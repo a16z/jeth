@@ -35,7 +35,7 @@ macro_rules! advice_u64 {
         }
         #[cfg(not(target_arch = "riscv64"))]
         {
-            let value: u64 = $body;
+            let value: u64 = $crate::advice::native_word($body);
             #[cfg(feature = "native-advice")]
             $crate::advice::native::write_word(value);
             value
@@ -437,4 +437,66 @@ pub fn advice_smoke() {
     const SENTINEL: u64 = 0x6a65_7468_6164_7631;
     let v = advice_u64!(SENTINEL);
     advice_assert_eq!(v, SENTINEL);
+}
+
+/// The native value of one advice site: what its body computed. In a test, a
+/// replay scope puts the next word of a prepared tape in its place, which is
+/// what the proven guest's `ADVICE_LD` read does.
+#[cfg(not(target_arch = "riscv64"))]
+#[inline]
+pub(crate) fn native_word(computed: u64) -> u64 {
+    #[cfg(test)]
+    {
+        replay::word(computed)
+    }
+    #[cfg(not(test))]
+    {
+        computed
+    }
+}
+
+/// Tests only: run native code on a prepared advice tape, so that a test can
+/// hand a check words that no honest producer writes.
+#[cfg(all(test, not(target_arch = "riscv64")))]
+pub(crate) mod replay {
+    extern crate std;
+    use alloc::{collections::VecDeque, vec::Vec};
+    use core::cell::RefCell;
+
+    std::thread_local! {
+        static TAPE: RefCell<Option<VecDeque<u64>>> = const { RefCell::new(None) };
+    }
+
+    struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TAPE.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    /// Runs `run` with every advice site on this thread reading `tape` in call
+    /// order, the bodies' own values discarded. Returns the result and the
+    /// number of words left unread. The scope ends when `run` unwinds.
+    pub(crate) fn with<T>(tape: Vec<u64>, run: impl FnOnce() -> T) -> (T, usize) {
+        TAPE.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "advice replay cannot be nested");
+            *slot = Some(tape.into());
+        });
+        let _reset = Reset;
+        let result = run();
+        let left = TAPE.with_borrow(|slot| slot.as_ref().map_or(0, VecDeque::len));
+        (result, left)
+    }
+
+    pub(super) fn word(computed: u64) -> u64 {
+        TAPE.with_borrow_mut(|slot| match slot {
+            Some(tape) => {
+                let next = tape.pop_front();
+                assert!(next.is_some(), "replayed advice tape is exhausted");
+                next.unwrap_or(computed)
+            }
+            None => computed,
+        })
+    }
 }

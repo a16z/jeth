@@ -5,16 +5,16 @@
 //!
 //! For nonzero Miller output f, let h=f^(p^2+1). Checking
 //! w^p*h = w^(6*x^2)*h^(p^6) avoids the inverse in g=h^(p^6)/h.
-//! Check w in H before using cyclotomic formulas. Native advice finds a root
-//! with r^(-1) modulo k; the interpreted advice pass skips root generation
-//! and selects the original final exponentiation. Advice cannot assert a
-//! negative result: if no root is supplied, the guest runs the original check.
+//! Check w in H before using cyclotomic formulas. The advice producer, native
+//! or the interpreted advice pass, finds a root with r^(-1) modulo k; its
+//! rows are not proven. Advice cannot assert a negative result: if no root
+//! is supplied, the guest runs the original check.
 use crate::advice::advice_u64;
 use ark_bn254::{Bn254, Fq, Fq12};
 use ark_ec::pairing::{MillerLoopOutput, Pairing};
 use ark_ff::{BigInt, CyclotomicMultSubgroup, Field, One, PrimeField, Zero};
 const X: u64 = 4_965_661_367_192_848_881;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
 // r^(-1) mod ((p^4-p^2+1)/r), little-endian u64 limbs.
 const ROOT_EXP: [u64; 12] = [
     0x7bdd_d0a7_2d12_b933,
@@ -42,7 +42,7 @@ fn check_witness(f: &Fq12, w: &Fq12) -> bool {
     w.frobenius_map(1) * h == six * h.frobenius_map(6)
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
 fn witness(f: &Fq12) -> Option<Fq12> {
     let a = f.frobenius_map(6) * f.inverse()?;
     let g = a.frobenius_map(2) * a;
@@ -55,10 +55,8 @@ fn witness(f: &Fq12) -> Option<Fq12> {
     reason = "invalid untrusted advice must abort the guest"
 )]
 pub(super) fn check(f: &Fq12) -> bool {
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
     let supplied = witness(f);
-    #[cfg(all(target_arch = "riscv64", feature = "compute_advice"))]
-    let supplied: Option<Fq12> = None;
     let available = advice_u64!(u64::from(supplied.is_some()));
     assert!(available <= 1, "BN pairing witness flag");
     if available == 0 {

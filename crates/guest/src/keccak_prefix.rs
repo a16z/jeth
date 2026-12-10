@@ -2,9 +2,16 @@
 //! the guest checks every byte of its prefix before using it. No state or digest
 //! supplied by the prover is trusted. A full cache simply stops admitting entries.
 
-use super::{absorb_permute, copy_words, merge_final_block, permute, permute_final, store_digest};
+#[cfg(not(feature = "keccak-multiblock"))]
+use super::permute;
+use super::{absorb_permute, copy_words, store_digest};
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::read_volatile;
+#[cfg(not(feature = "keccak-multiblock"))]
+use core::ptr::write_volatile;
+
+#[cfg(not(feature = "keccak-tailblock"))]
+use super::{merge_final_block, permute_final};
 
 use super::prefix_params::{MAX_DEPTH, MAX_ENTRIES, MAX_INPUT_LEN, RATE};
 const ENTRY_CHUNK_LEN: usize = 1024;
@@ -124,6 +131,8 @@ impl PrefixCache {
 
     /// Copies a verified earlier sponge state into `state`. Input is aligned,
     /// readable for `len` bytes; output is a separate initialized 25-word array.
+    /// With `keccak-shared-restore` nothing is copied: the caller continues
+    /// from the stored state of entry `id` itself and copies it when it must.
     unsafe fn restore(&self, id: usize, bytes: *const u8, len: usize, state: *mut u64) -> usize {
         if id == 0 {
             return 0;
@@ -159,7 +168,10 @@ impl PrefixCache {
             current, 0,
             "Keccak prefix chain did not reach the initial state"
         );
+        #[cfg(not(feature = "keccak-shared-restore"))]
         copy_words::<false>(state, entry.state.as_ptr(), 25);
+        #[cfg(feature = "keccak-shared-restore")]
+        let _ = state;
         depth
     }
 
@@ -190,16 +202,42 @@ impl PrefixCache {
         hint: usize,
     ) -> usize {
         assert!((RATE..=MAX_INPUT_LEN).contains(&len));
-        // Initialize this bounded scratch only when the input needs alignment.
         // Aligned inputs keep their original address and require no copying.
-        let mut scratch = core::mem::MaybeUninit::<[u64; MAX_INPUT_LEN / 8]>::uninit();
-        let bytes = if bytes as usize & 7 == 0 {
-            bytes
+        if bytes as usize & 7 == 0 {
+            self.hash_aligned(bytes, len, out, hint)
         } else {
-            let aligned = scratch.write([0; MAX_INPUT_LEN / 8]);
-            super::super::mem::memcpy_impl(aligned.as_mut_ptr().cast(), bytes, len);
-            aligned.as_ptr().cast()
-        };
+            self.hash_unaligned(bytes, len, out, hint)
+        }
+    }
+
+    /// The unaligned input copied into a bounded aligned scratch. Kept out of
+    /// line so the aligned path carries neither the scratch nor its setup.
+    /// Same contract as `hash_with_hint`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn hash_unaligned(
+        &mut self,
+        bytes: *const u8,
+        len: usize,
+        out: *mut u8,
+        hint: usize,
+    ) -> usize {
+        let mut scratch = core::mem::MaybeUninit::<[u64; MAX_INPUT_LEN / 8]>::uninit();
+        let aligned = scratch.write([0; MAX_INPUT_LEN / 8]);
+        super::super::mem::memcpy_impl(aligned.as_mut_ptr().cast(), bytes, len);
+        self.hash_aligned(aligned.as_ptr().cast(), len, out, hint)
+    }
+
+    /// As `hash_with_hint` for `bytes` aligned to eight bytes and a length
+    /// the caller has checked.
+    #[inline(always)]
+    unsafe fn hash_aligned(
+        &mut self,
+        bytes: *const u8,
+        len: usize,
+        out: *mut u8,
+        hint: usize,
+    ) -> usize {
         let mut state = core::mem::MaybeUninit::<[u64; 25]>::uninit();
         let state = state.as_mut_ptr().cast::<u64>();
         // Lower 32 bits name a checked earlier prefix; upper bits only request
@@ -209,32 +247,117 @@ impl PrefixCache {
         let reused = self.restore(hint, bytes, len, state);
         let mut depth = reused;
         let mut parent = hint;
-        if depth == 0 {
-            for i in 17..25 {
-                write_volatile(state.add(i), 0);
+        #[cfg(not(feature = "keccak-multiblock"))]
+        {
+            if depth == 0 {
+                for i in 17..25 {
+                    write_volatile(state.add(i), 0);
+                }
+                copy_words::<false>(state, bytes.cast(), 17);
+                permute(state);
+                depth = 1;
+                parent = if save_mask & 1 != 0 {
+                    self.save(state, bytes, 0, depth)
+                } else {
+                    0
+                };
             }
-            copy_words::<false>(state, bytes.cast(), 17);
-            permute(state);
-            depth = 1;
-            parent = if save_mask & 1 != 0 {
-                self.save(state, bytes, 0, depth)
-            } else {
-                0
-            };
+            while depth < len / RATE {
+                let block = bytes.add(depth * RATE);
+                absorb_permute(state, block.cast());
+                depth += 1;
+                parent = if save_mask & (1 << (depth - 1)) != 0 {
+                    self.save(state, block, parent, depth)
+                } else {
+                    0
+                };
+            }
         }
-        while depth < len / RATE {
-            let block = bytes.add(depth * RATE);
-            absorb_permute(state, block.cast());
-            depth += 1;
-            parent = if save_mask & (1 << (depth - 1)) != 0 {
-                self.save(state, block, parent, depth)
-            } else {
-                0
-            };
+        // A state is stored only as the child of the zero state or of a
+        // stored state (`save` refuses `depth > 1` with no parent). So after
+        // the first block absorbed without a save no later state of this
+        // hash is stored, and the whole blocks left run in multi-block
+        // inlines with no state in memory between them. The entries stored
+        // are those of the block-by-block loop above.
+        #[cfg(all(feature = "keccak-multiblock", not(feature = "keccak-tailblock")))]
+        {
+            let blocks = len / RATE;
+            if depth == 0 {
+                if save_mask & 1 == 0 {
+                    depth = super::absorb_first_blocks(state, bytes, blocks);
+                    parent = 0;
+                } else {
+                    super::absorb_first_blocks(state, bytes, 1);
+                    depth = 1;
+                    parent = self.save(state, bytes, 0, depth);
+                }
+            }
+            while depth < blocks {
+                let block = bytes.add(depth * RATE);
+                if save_mask & (1 << depth) == 0 {
+                    super::absorb_blocks(state, block, blocks - depth);
+                    depth = blocks;
+                    parent = 0;
+                } else {
+                    absorb_permute(state, block.cast());
+                    depth += 1;
+                    parent = self.save(state, block, parent, depth);
+                }
+            }
         }
-        merge_final_block::<true>(state, bytes.add(depth * RATE), len % RATE);
-        permute_final(state);
-        store_digest(state, out);
+        // As the multi-block form above, with the unsaved whole blocks left
+        // after the last stored state fused with the padded final block and
+        // the digest-only permutation. The entries stored are the same: a
+        // block is saved exactly when its bit and every earlier bit are set.
+        #[cfg(feature = "keccak-tailblock")]
+        {
+            let blocks = len / RATE;
+            let mut tail = core::mem::MaybeUninit::<[u64; 17]>::uninit();
+            let tail = tail.as_mut_ptr().cast::<u64>();
+            super::pad_tail_block(tail, bytes.add(blocks * RATE), len % RATE);
+            // The state the next call continues from: this function's copy,
+            // or the stored entry itself, which the fused calls only read.
+            #[cfg(feature = "keccak-shared-restore")]
+            let mut current: *const u64 = if reused == 0 {
+                state
+            } else {
+                self.entries[hint - 1].state.as_ptr()
+            };
+            #[cfg(not(feature = "keccak-shared-restore"))]
+            let current: *const u64 = state;
+            let mut fresh = depth == 0;
+            if fresh && save_mask & 1 != 0 {
+                super::absorb_first_blocks(state, bytes, 1);
+                depth = 1;
+                parent = self.save(state, bytes, 0, depth);
+                fresh = false;
+            }
+            while !fresh && depth < blocks && save_mask & (1 << depth) != 0 {
+                // A stored state is absorbed into in this function's copy.
+                #[cfg(feature = "keccak-shared-restore")]
+                if current != state.cast_const() {
+                    copy_words::<false>(state, current, 25);
+                    current = state;
+                }
+                let block = bytes.add(depth * RATE);
+                absorb_permute(state, block.cast());
+                depth += 1;
+                parent = self.save(state, block, parent, depth);
+            }
+            // At most three whole blocks are left unless the sponge is fresh
+            // (`len <= MAX_INPUT_LEN` is four blocks), so `current` is only read.
+            const _: () = assert!(MAX_INPUT_LEN / RATE <= 4);
+            debug_assert!(fresh || blocks - depth <= 3);
+            let rest = bytes.add(depth * RATE);
+            super::finish_with_tail(fresh, current.cast_mut(), rest, blocks - depth, tail);
+            store_digest(tail, out);
+        }
+        #[cfg(not(feature = "keccak-tailblock"))]
+        {
+            merge_final_block::<true>(state, bytes.add(depth * RATE), len % RATE);
+            permute_final(state);
+            store_digest(state, out);
+        }
         reused
     }
 }
@@ -564,6 +687,82 @@ mod tests {
                 run(&mut cache, &extended, None);
             }
         }
+    }
+
+    /// Every pointer alignment of the input, with lengths across the whole
+    /// range (both ends, each block boundary, 532), fresh and continuing from
+    /// a stored prefix: the aligned path and the out-of-line unaligned path
+    /// (`hash_unaligned`) against the independent hash. The input and the
+    /// bytes around it must be left as they were.
+    #[test]
+    fn every_input_alignment_matches_independent_hash_fresh_and_reused() {
+        let mut lens: Vec<usize> = (RATE..=MAX_INPUT_LEN).step_by(7).collect();
+        lens.extend([
+            RATE + 1,
+            271,
+            272,
+            273,
+            407,
+            408,
+            409,
+            532,
+            MAX_INPUT_LEN - 1,
+            MAX_INPUT_LEN,
+        ]);
+        let mut rng = 0x0f1e_2d3c_4b5a_6978u64;
+        let mut unaligned = 0;
+        for len in lens {
+            let mut msg = vec![0u8; len];
+            for b in &mut msg {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let want = Keccak256::digest(&msg);
+            let mut cache = PrefixCache::new(64);
+            for offset in 0..8usize {
+                let mut words = vec![0xa5a5_a5a5_a5a5_a5a5u64; len.div_ceil(8) + 3];
+                let all = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        words.as_mut_ptr().cast::<u8>(),
+                        words.len() * 8,
+                    )
+                };
+                let start = 8 + offset;
+                all[start..start + len].copy_from_slice(&msg);
+                let before = all.to_vec();
+                let bytes = unsafe { all.as_ptr().add(start) };
+                assert_eq!(bytes as usize & 7, offset);
+                unaligned += usize::from(offset != 0);
+                for reuse in [false, true] {
+                    let id = if reuse {
+                        unsafe { cache.find(bytes, len) }
+                    } else {
+                        0
+                    };
+                    let mut out = [0u64; 4];
+                    let reused = unsafe {
+                        cache.hash_with_hint(
+                            bytes,
+                            len,
+                            out.as_mut_ptr().cast(),
+                            id | (7usize << 32),
+                        )
+                    };
+                    let digest: Vec<_> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    assert_eq!(
+                        digest.as_slice(),
+                        want.as_slice(),
+                        "len {len} offset {offset} reuse {reuse}"
+                    );
+                    let expected = if reuse { (len / RATE).min(3) } else { 0 };
+                    assert_eq!(reused, expected, "len {len} offset {offset} reuse {reuse}");
+                    assert_eq!(all, before.as_slice(), "input bytes changed");
+                }
+            }
+        }
+        assert!(unaligned >= 7 * 60);
     }
 
     #[test]

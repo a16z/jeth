@@ -651,6 +651,10 @@ fn receipt_log_length(log: &alloy_primitives::Log) -> usize {
 /// load and one byte store for every byte. An opaque length keeps the library
 /// copy, which moves whole words. The bytes appended are the same: black_box
 /// returns its argument.
+#[expect(
+    clippy::inline_always,
+    reason = "Kept inline on purpose; rows were measured with it."
+)]
 #[inline(always)]
 fn append_fixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(core::hint::black_box(bytes));

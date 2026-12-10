@@ -23,6 +23,11 @@ publish = false
 # Bounded cache of guest-computed trie-hash prefixes; advice is checked.
 keccak-prefix-cache = []
 keccak-prefix-audit = []
+# Count prototype: the shim's multi-block dispatch, on the native fallbacks.
+keccak-multiblock = []
+# Count prototype: the fused-tail dispatch, on the native fallbacks.
+keccak-tailblock = ["keccak-multiblock"]
+keccak-shared-restore = ["keccak-tailblock"]
 compute_advice = []
 guest = []
 keccak-census = []

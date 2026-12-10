@@ -435,8 +435,26 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         to: Address,
         balance: U256,
     ) -> Option<TransferError> {
+        self.transfer_loaded_at(&from, &to, balance)
+    }
+
+    /// [`Self::transfer_loaded`] with the two addresses borrowed.
+    ///
+    /// The same checks, balance changes, journal entries and log. A caller that holds the
+    /// addresses in a place of its own passes them without copying them first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if from or to are not loaded.
+    #[inline]
+    pub fn transfer_loaded_at(
+        &mut self,
+        from: &Address,
+        to: &Address,
+        balance: U256,
+    ) -> Option<TransferError> {
         if from == to {
-            let from_balance = self.state.get_mut(&to).unwrap().info.balance;
+            let from_balance = self.state.get_mut(to).unwrap().info.balance;
             // Check if from balance is enough to transfer the balance.
             if balance > from_balance {
                 return Some(TransferError::OutOfFunds);
@@ -445,13 +463,13 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         }
 
         if balance.is_zero() {
-            Self::touch_account(&mut self.journal, to, self.state.get_mut(&to).unwrap());
+            Self::touch_account(&mut self.journal, *to, self.state.get_mut(to).unwrap());
             return None;
         }
 
         // sub balance from
-        let from_account = self.state.get_mut(&from).unwrap();
-        Self::touch_account(&mut self.journal, from, from_account);
+        let from_account = self.state.get_mut(from).unwrap();
+        Self::touch_account(&mut self.journal, *from, from_account);
         let from_balance = &mut from_account.info.balance;
         let Some(from_balance_decr) = from_balance.checked_sub(balance) else {
             return Some(TransferError::OutOfFunds);
@@ -459,8 +477,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         *from_balance = from_balance_decr;
 
         // add balance to
-        let to_account = self.state.get_mut(&to).unwrap();
-        Self::touch_account(&mut self.journal, to, to_account);
+        let to_account = self.state.get_mut(to).unwrap();
+        Self::touch_account(&mut self.journal, *to, to_account);
         let to_balance = &mut to_account.info.balance;
         let Some(to_balance_incr) = to_balance.checked_add(balance) else {
             // Overflow of U256 balance is not possible to happen on mainnet. We don't bother to return funds from from_acc.
@@ -470,10 +488,10 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
 
         // add journal entry
         self.journal
-            .push(ENTRY::balance_transfer(from, to, balance));
+            .push(ENTRY::balance_transfer(*from, *to, balance));
 
         // EIP-7708: emit ETH transfer log
-        self.eip7708_transfer_log(from, to, balance);
+        self.eip7708_transfer_log(*from, *to, balance);
 
         None
     }
@@ -1256,6 +1274,105 @@ mod tests {
     use database_interface::EmptyDB;
     use primitives::{address, HashSet, U256};
     use state::AccountInfo;
+
+    /// The loaded transfer as it was before the addresses could be borrowed.
+    fn transfer_loaded_control_reference(
+        journal: &mut JournalInner<JournalEntry>,
+        from: Address,
+        to: Address,
+        balance: U256,
+    ) -> Option<TransferError> {
+        if from == to {
+            let from_balance = journal.state.get_mut(&to).unwrap().info.balance;
+            if balance > from_balance {
+                return Some(TransferError::OutOfFunds);
+            }
+            return None;
+        }
+
+        if balance.is_zero() {
+            JournalInner::touch_account(
+                &mut journal.journal,
+                to,
+                journal.state.get_mut(&to).unwrap(),
+            );
+            return None;
+        }
+
+        let from_account = journal.state.get_mut(&from).unwrap();
+        JournalInner::touch_account(&mut journal.journal, from, from_account);
+        let from_balance = &mut from_account.info.balance;
+        let Some(from_balance_decr) = from_balance.checked_sub(balance) else {
+            return Some(TransferError::OutOfFunds);
+        };
+        *from_balance = from_balance_decr;
+
+        let to_account = journal.state.get_mut(&to).unwrap();
+        JournalInner::touch_account(&mut journal.journal, to, to_account);
+        let to_balance = &mut to_account.info.balance;
+        let Some(to_balance_incr) = to_balance.checked_add(balance) else {
+            return Some(TransferError::OverflowPayment);
+        };
+        *to_balance = to_balance_incr;
+
+        journal
+            .journal
+            .push(JournalEntry::balance_transfer(from, to, balance));
+        journal.eip7708_transfer_log(from, to, balance);
+
+        None
+    }
+
+    #[test]
+    fn borrowed_transfer_matches_control_balances_journal_and_log() {
+        let rich = Address::from([0x61; 20]);
+        let poor = Address::from([0x62; 20]);
+        let full = Address::from([0x63; 20]);
+        let amounts = [
+            U256::ZERO,
+            U256::from(1),
+            U256::from(5),
+            U256::from(100),
+            U256::from(101),
+            U256::MAX,
+        ];
+        for spec in [SpecId::default(), AMSTERDAM] {
+            for (from, to) in [
+                (rich, rich),
+                (rich, poor),
+                (poor, rich),
+                (poor, poor),
+                (rich, full),
+                (full, poor),
+            ] {
+                for amount in amounts {
+                    let mut reference = JournalInner::<JournalEntry>::new();
+                    reference.cfg.spec = spec;
+                    for (address, balance) in
+                        [(rich, U256::from(100)), (poor, U256::from(5)), (full, U256::MAX)]
+                    {
+                        let account = Account::from(AccountInfo {
+                            balance,
+                            ..Default::default()
+                        });
+                        reference.state.insert(address, account);
+                    }
+                    let mut by_value = reference.clone();
+                    let mut borrowed = reference.clone();
+
+                    let expected =
+                        transfer_loaded_control_reference(&mut reference, from, to, amount);
+                    let got_by_value = by_value.transfer_loaded(from, to, amount);
+                    let got_borrowed = borrowed.transfer_loaded_at(&from, &to, amount);
+
+                    assert_eq!(got_by_value, expected);
+                    assert_eq!(got_borrowed, expected);
+                    assert_eq!(by_value, reference);
+                    assert_eq!(borrowed, reference);
+                }
+            }
+        }
+    }
 
     #[test]
     fn borrowed_account_entry_matches_control_warmth_and_rebasing() {

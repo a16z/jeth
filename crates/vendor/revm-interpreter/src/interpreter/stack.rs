@@ -65,6 +65,11 @@ impl StackTr for Stack {
         self.data.len() < STACK_LIMIT
     }
 
+    #[inline(always)]
+    fn two_pushes_then_pops_are_unobservable(&self) -> bool {
+        self.data.len() + 2 <= STACK_LIMIT
+    }
+
     #[inline]
     fn take_for_run(&mut self) -> Option<Self> {
         Some(core::mem::replace(self, Self::invalid()))

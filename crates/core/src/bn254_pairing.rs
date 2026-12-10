@@ -3,10 +3,15 @@
 use alloc::vec::Vec;
 use ark_bn254::{Bn254, Fq, Fq2, G1Affine, G2Affine};
 use ark_ec::{pairing::Pairing, AffineRepr};
-#[cfg(not(feature = "bn254-pairing-residue"))]
+#[cfg(not(any(feature = "bn254-pairing-residue", feature = "bn254-miller-residue")))]
 use ark_ff::One;
 use ark_ff::{BigInt, PrimeField, Zero};
-#[cfg(feature = "bn254-pairing-residue")]
+#[cfg(feature = "bn254-miller-residue")]
+mod miller_residue;
+#[cfg(all(
+    feature = "bn254-pairing-residue",
+    not(feature = "bn254-miller-residue")
+))]
 mod residue;
 use reth_evm::revm::precompile::PrecompileHalt;
 
@@ -136,11 +141,19 @@ impl Cache {
         if g1.is_empty() {
             return Ok(true);
         }
-        #[cfg(feature = "bn254-pairing-residue")]
+        // The Miller-loop witness replaces the root witness when both are on.
+        #[cfg(feature = "bn254-miller-residue")]
+        {
+            Ok(miller_residue::check(g1, g2))
+        }
+        #[cfg(all(
+            feature = "bn254-pairing-residue",
+            not(feature = "bn254-miller-residue")
+        ))]
         {
             Ok(residue::check(&Bn254::multi_miller_loop(g1, g2).0))
         }
-        #[cfg(not(feature = "bn254-pairing-residue"))]
+        #[cfg(not(any(feature = "bn254-pairing-residue", feature = "bn254-miller-residue")))]
         {
             Ok(Bn254::multi_pairing(g1, g2).0.is_one())
         }
@@ -225,20 +238,84 @@ mod tests {
     }
 
     #[test]
+    fn products_match_reference() {
+        let mut cache = Cache::default();
+        let (generator1, generator2) = (G1Affine::generator(), G2Affine::generator());
+        let base = g2(generator2);
+        let unit = g1(generator1);
+        for i in 1..=4u64 {
+            // e(kG, tH) * e(-(kt)G, H) = 1 for t = low + i * 2^64.
+            let (scalar, low) = (3 * i + 2, 1_000_003 * i + 5);
+            let first = g1(generator1.mul_bigint([scalar]).into_affine());
+            let twist = g2(generator2.mul_bigint([low, i]).into_affine());
+            let second = g1((-generator1.mul_bigint([scalar * low, scalar * i])).into_affine());
+            let wrong = g1((-generator1.mul_bigint([scalar * low + 1, scalar * i])).into_affine());
+            compare(&mut cache, &[(&first, &twist), (&second, &base)]);
+            assert!(cache.check(&[(&first, &twist), (&second, &base)]).unwrap());
+            compare(&mut cache, &[(&second, &base), (&first, &twist)]);
+            compare(&mut cache, &[(&first, &twist), (&wrong, &base)]);
+            assert!(!cache.check(&[(&first, &twist), (&wrong, &base)]).unwrap());
+            // Pairs with a point at infinity beside a product that is one.
+            let padded: [(&[u8], &[u8]); 4] = [
+                (&first, &twist),
+                (&[0u8; 64], &twist),
+                (&second, &base),
+                (&first, &[0u8; 128]),
+            ];
+            compare(&mut cache, &padded);
+            assert!(cache.check(&padded).unwrap());
+            // Three pairs: e(kG, tH) * e(-(kt + 1)G, H) * e(G, H) = 1.
+            let three: [(&[u8], &[u8]); 3] = [(&first, &twist), (&wrong, &base), (&unit, &base)];
+            compare(&mut cache, &three);
+            assert!(cache.check(&three).unwrap());
+        }
+    }
+
+    #[test]
+    fn hit_after_eviction_returns_the_queried_points_preparation() {
+        let mut cache = Cache::default();
+        let (p, generator) = (g1(G1Affine::generator()), g2(G2Affine::generator()));
+        let multiples: Vec<_> = (2..)
+            .take(CAPACITY + 1)
+            .map(|c: u64| {
+                let point = G2Affine::generator().mul_bigint([c]).into_affine();
+                let negated = -G1Affine::generator().mul_bigint([c]).into_affine();
+                (g2(point), g1(negated))
+            })
+            .collect();
+        for (point, _) in &multiples {
+            compare(&mut cache, &[(&p, point)]);
+        }
+        for (i, (point, negated)) in multiples.iter().enumerate() {
+            let (_, other) = &multiples[(i + 1) % multiples.len()];
+            compare(&mut cache, &[(&p, point), (other, &generator)]);
+            compare(&mut cache, &[(&p, point), (negated, &generator)]);
+            assert!(cache.check(&[(&p, point), (negated, &generator)]).unwrap());
+        }
+    }
+
+    #[test]
     fn infinity_does_not_bypass_validation() {
         let mut cache = Cache::default();
-        let (a, b) = (g1(G1Affine::generator()), g2(G2Affine::generator()));
+        let a = g1(G1Affine::generator());
         let (zero1, zero2) = ([0u8; 64], [0u8; 128]);
-        compare(&mut cache, &[(&zero1, &b)]);
         compare(&mut cache, &[(&a, &zero2)]);
         compare(&mut cache, &[(&zero1, &zero2)]);
-        compare(&mut cache, &[(&a, &b)]); // Populate a valid entry.
-        let mut bad = b;
-        bad[127] ^= 1;
-        compare(&mut cache, &[(&zero1, &bad)]);
-        assert!(cache.check(&[(&zero1, &bad)]).is_err());
-        bad[..32].fill(255);
-        compare(&mut cache, &[(&zero1, &bad)]);
+        let twice = G2Affine::generator().mul_bigint([2u64]).into_affine();
+        for b in [g2(G2Affine::generator()), g2(twice)] {
+            compare(&mut cache, &[(&zero1, &b)]);
+            compare(&mut cache, &[(&a, &b)]);
+            let mut bad = b;
+            bad[127] ^= 1;
+            compare(&mut cache, &[(&zero1, &bad)]);
+            assert!(cache.check(&[(&zero1, &bad)]).is_err());
+            bad[..32].fill(255);
+            compare(&mut cache, &[(&zero1, &bad)]);
+        }
+        assert_eq!(cache.entries.len(), 1);
+        let mut off_curve = a;
+        off_curve[63] ^= 1;
+        compare(&mut cache, &[(&off_curve, &zero2)]);
         let mut bad1 = a;
         bad1[..32].fill(255);
         compare(&mut cache, &[(&bad1, &zero2)]);
