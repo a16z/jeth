@@ -587,6 +587,79 @@ mod tests {
         }
     }
 
+    /// Upstream's validator-against-decoder test, kept beside ours: the walk
+    /// validator and the trie decoder accept the same plain-branch encodings.
+    #[test]
+    fn plain_branch_masks_match_trie_decoder() {
+        for mask in (0..=u16::MAX).filter(|mask| !(3..15).contains(&mask.count_ones())) {
+            let children: Vec<_> = (0..16)
+                .filter(|index| mask & (1 << index) != 0)
+                .map(|index| (index, digest_item(index as u8)))
+                .collect();
+            let bytes = branch(&children, vec![EMPTY_STRING_CODE]);
+            let decoded = zeth_mpt::Trie::from_rlp([&bytes]);
+            let validated = validate_entry(&bytes);
+            assert_eq!(validated.is_ok(), decoded.is_ok(), "mask {mask:#x}");
+            let expected = (mask.count_ones() >= 2).then_some(if mask == u16::MAX {
+                NodeKind::DenseBranch
+            } else {
+                NodeKind::PlainBranch(mask)
+            });
+            assert_eq!(validated.ok(), expected, "mask {mask:#x}");
+        }
+    }
+
+    /// Upstream's malformed-input test: for every truncation, every tag byte
+    /// at every item position and a 32-byte extension, the walk validator
+    /// accepts exactly when the trie decoder does.
+    #[test]
+    fn plain_branch_malformed_encodings_match_trie_decoder() {
+        for mask in [0x0003_u16, 0x8001, 0x5555, 0xffff] {
+            let children: Vec<_> = (0..16)
+                .filter(|index| mask & (1 << index) != 0)
+                .map(|index| (index, digest_item(index as u8)))
+                .collect();
+            let encoded = branch(&children, vec![EMPTY_STRING_CODE]);
+            let mut payload = encoded.as_slice();
+            assert!(Header::decode(&mut payload).is_ok());
+            let check = |payload: &[u8]| {
+                let mut bytes = Vec::new();
+                Header {
+                    list: true,
+                    payload_length: payload.len(),
+                }
+                .encode(&mut bytes);
+                bytes.extend_from_slice(payload);
+                assert_eq!(
+                    validate_entry(&bytes).is_ok(),
+                    zeth_mpt::Trie::from_rlp([&bytes]).is_ok(),
+                    "{bytes:02x?}"
+                );
+            };
+            for length in 0..payload.len() {
+                check(&payload[..length]);
+            }
+            let mut offset = 0;
+            for index in 0..17 {
+                for tag in 0..=u8::MAX {
+                    let mut changed = payload.to_vec();
+                    changed[offset] = tag;
+                    check(&changed);
+                }
+                offset += if index < 16 && mask & (1 << index) != 0 {
+                    33
+                } else {
+                    1
+                };
+            }
+            // 32 bytes, not one: a payload length other than 17 mod 32 returns at
+            // `plain_branch_mask`'s length precheck, before its value check.
+            let mut extended = payload.to_vec();
+            extended.extend_from_slice(&[EMPTY_STRING_CODE; 32]);
+            check(&extended);
+        }
+    }
+
     #[test]
     fn plain_branch_mask_metadata_roundtrips_every_bitmap() {
         for mask in 0..=u16::MAX {

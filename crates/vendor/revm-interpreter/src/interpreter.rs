@@ -65,12 +65,12 @@ macro_rules! cached_dispatch {
     (@pure $name:ident, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => {
         crate::instructions::cached::$name::<true, _, _>($ip, InstructionContext {
             interpreter: &mut *$interpreter, host: &mut *$host,
-        }, $remaining, Some(&mut *$stack))
+        }, $remaining, Some(&mut *$stack)).past_opcode()
     };
     (@generic $name:ident::<$n:literal>, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => {
         crate::instructions::cached::$name::<$n, true, _, _>($ip, InstructionContext {
             interpreter: &mut *$interpreter, host: &mut *$host,
-        }, $remaining, Some(&mut *$stack))
+        }, $remaining, Some(&mut *$stack)).past_opcode()
     };
     ($module:ident::$name:ident $(::<$n:literal>)?, $ip:expr, $interpreter:expr, $host:expr, $remaining:expr, $stack:expr, $table:expr) => {{
         let cache = $remaining;
@@ -84,7 +84,7 @@ macro_rules! cached_dispatch {
             return $interpreter.run_plain_inner::<_, false>($table, $host, next);
         }
         core::mem::swap(&mut $interpreter.stack, &mut *$stack);
-        crate::instructions::cached::Flow::from_ip(next)
+        crate::instructions::cached::Flow::from_ip(next).past_opcode()
     }};
 }
 
@@ -98,10 +98,38 @@ macro_rules! inline_dispatch {
             instruction_table: &InstructionTable<$wire, H>,
             host: &mut H,
         ) -> InterpreterAction {
+            let canonical = Self::plain_table_is_canonical(instruction_table);
+            self.run_plain_with_verdict(instruction_table, host, canonical)
+        }
+
+        /// Whether `instruction_table` holds the canonical instruction at every opcode that
+        /// [`run_plain`](Self::run_plain) specializes.
+        ///
+        /// The answer depends on the table's entries alone.
+        #[inline]
+        pub fn plain_table_is_canonical<H: Host + ?Sized>(
+            instruction_table: &InstructionTable<$wire, H>,
+        ) -> bool {
             use bytecode::opcode::*;
-            let canonical = true $( && instruction_table[$opcode as usize].is(
+            true $( && instruction_table[$opcode as usize].is(
                 crate::Instruction::new(crate::instructions::$module::$name $(::<$n, $wire, H>)?)
-            ))+;
+            ))+
+        }
+
+        /// [`run_plain`](Self::run_plain) with the table's verdict supplied by the caller.
+        ///
+        /// `canonical` may be `true` only if
+        /// [`plain_table_is_canonical`](Self::plain_table_is_canonical) returns `true` for
+        /// `instruction_table` as it is now; a caller that runs many frames on one unchanged
+        /// table can then ask once. A stale `true` would run the specialized instructions in
+        /// place of the table's own. `false` is always allowed: it runs the table's entries.
+        #[inline]
+        pub fn run_plain_with_verdict<H: Host + ?Sized>(
+            &mut self,
+            instruction_table: &InstructionTable<$wire, H>,
+            host: &mut H,
+            canonical: bool,
+        ) -> InterpreterAction {
             // The fused handlers replace three table entries, so `canonical`
             // is false with them installed and the plain loop runs.
             #[cfg(feature = "push-jump-fusion")]
@@ -138,7 +166,7 @@ macro_rules! inline_dispatch {
             &mut self,
             instruction_table: &InstructionTable<$wire, H>,
             host: &mut H,
-            mut ip: Ip,
+            ip: Ip,
         ) {
             use bytecode::opcode::*;
             if !INLINE {
@@ -150,30 +178,53 @@ macro_rules! inline_dispatch {
             // Select ownership once. Pure kernels receive a known Some borrow,
             // so no optional-stack tag is tested inside the opcode loop.
             let mut remaining = self.gas.remaining();
+            // The loop carries one address, that of the byte after the opcode it is
+            // about to run, which is the instruction pointer every kernel receives.
+            // Every arm below returns its continuation in that form (`past_opcode`),
+            // so no second address is kept or rebuilt at each dispatch.
+            // SAFETY: analysed bytecode is padded with STOP, as in `step`.
+            let mut next = unsafe { ip.add(1) };
             loop {
-                // SAFETY: analysed bytecode is padded with STOP, as in `step`.
-                let (opcode, next) = unsafe { (*ip, ip.add(1)) };
+                // SAFETY: `next` is one byte past an opcode inside the padded bytecode.
+                let opcode = unsafe { *next.sub(1) };
                 let flow = match opcode {
+                    DUP1 if INLINE => {
+                        // A selector comparison that misses (DUP1 PUSH4 EQ PUSH2
+                        // JUMPI, not taken) runs as one step when all five succeed;
+                        // otherwise nothing has changed and the ordinary DUP1 runs.
+                        let fused = crate::instructions::cached::selector_miss(
+                            next,
+                            &mut remaining,
+                            &stack,
+                        );
+                        match fused {
+                            Some(flow) => flow.past_opcode(),
+                            None => cached_dispatch!(
+                                stack::dup::<1>, next, self, host,
+                                &mut remaining, &mut stack, instruction_table
+                            ),
+                        }
+                    }
                     JUMP if INLINE => {
                         match cached_dispatch!(control::jump, next, self, host, &mut remaining, &mut stack, instruction_table) {
-                            crate::instructions::cached::Flow::Continue(target) => {
+                            crate::instructions::cached::Flow::Continue(after) => {
                                 // Validated unconditional jumps execute the original
                                 // destination kernel, preserving its separate gas check.
-                                // SAFETY: successful JUMP checked a real JUMPDEST;
-                                // analysed bytecode has a readable successor.
-                                cached_dispatch!(control::jumpdest, unsafe { target.add(1) }, self, host, &mut remaining, &mut stack, instruction_table)
+                                // A successful JUMP checked a real JUMPDEST; `after` is
+                                // the address of the byte after it.
+                                cached_dispatch!(control::jumpdest, after, self, host, &mut remaining, &mut stack, instruction_table)
                             }
                             halt => halt,
                         }
                     }
                     JUMPI if INLINE => {
                         match cached_dispatch!(control::jumpi, next, self, host, &mut remaining, &mut stack, instruction_table) {
-                            crate::instructions::cached::Flow::Continue(target) if target != next => {
+                            crate::instructions::cached::Flow::Continue(after) if after != next.wrapping_add(1) => {
                                 // Validated conditional jumps execute the original
                                 // destination kernel, preserving its separate gas check.
-                                // SAFETY: a non-fallthrough JUMPI checked a real JUMPDEST;
-                                // analysed bytecode has a readable successor.
-                                cached_dispatch!(control::jumpdest, unsafe { target.add(1) }, self, host, &mut remaining, &mut stack, instruction_table)
+                                // A non-fallthrough JUMPI checked a real JUMPDEST; `after`
+                                // is the address of the byte after it.
+                                cached_dispatch!(control::jumpdest, after, self, host, &mut remaining, &mut stack, instruction_table)
                             }
                             halt => halt,
                         }
@@ -189,9 +240,27 @@ macro_rules! inline_dispatch {
                             &mut stack,
                         );
                         match fused {
-                            Some(flow) => flow,
+                            Some(flow) => flow.past_opcode(),
                             None => cached_dispatch!(
                                 stack::push::<2>, next, self, host,
+                                &mut remaining, &mut stack, instruction_table
+                            ),
+                        }
+                    }
+                    ISZERO if INLINE => {
+                        // ISZERO with a following PUSH2 and JUMPI runs as one step
+                        // when all three succeed; otherwise nothing has changed and
+                        // the ordinary ISZERO kernel runs.
+                        let fused = crate::instructions::cached::iszero_push2_jumpi(
+                            next,
+                            InstructionContext { interpreter: &mut *self, host: &mut *host },
+                            &mut remaining,
+                            &mut stack,
+                        );
+                        match fused {
+                            Some(flow) => flow.past_opcode(),
+                            None => cached_dispatch!(
+                                bitwise::iszero, next, self, host,
                                 &mut remaining, &mut stack, instruction_table
                             ),
                         }
@@ -209,11 +278,11 @@ macro_rules! inline_dispatch {
                             }
                         }
                         core::mem::swap(&mut self.stack, &mut stack);
-                        crate::instructions::cached::Flow::from_ip(next)
+                        crate::instructions::cached::Flow::from_ip(next).past_opcode()
                     }
                 };
                 match flow {
-                    crate::instructions::cached::Flow::Continue(next) => ip = next,
+                    crate::instructions::cached::Flow::Continue(following) => next = following,
                     // Failures synchronized before constructing the action. OOG
                     // has spent the gas; never restore the old local budget.
                     crate::instructions::cached::Flow::Halt(_) => break,
@@ -724,6 +793,29 @@ where
 mod tests {
     use super::*;
 
+    /// The bytecode `Bytecode::new_raw(code)` gives (same padded bytes, original
+    /// length and jump table), placed in an allocation with eight spare bytes
+    /// after the padded code. The PUSH kernel loads the 8-aligned words that
+    /// cover an immediate, so it reads up to seven bytes past the immediate; on
+    /// the guest those bytes are other memory and never reach the pushed value,
+    /// but a tight native allocation makes the address sanitizer report the load.
+    /// The spare bytes are `0xff`, so a kernel that let them reach a value would
+    /// fail the comparisons of these tests.
+    fn padded_test_bytecode(code: Bytes) -> Bytecode {
+        let analyzed = Bytecode::new_raw(code);
+        if !analyzed.is_legacy() {
+            return analyzed;
+        }
+        let jump_table = analyzed.legacy_jump_table().unwrap();
+        let jump_table = bytecode::JumpTable::from_slice(jump_table.as_slice(), jump_table.len());
+        let padded = analyzed.bytes_slice();
+        let mut buffer = std::vec::Vec::with_capacity(padded.len() + 8);
+        buffer.extend_from_slice(padded);
+        buffer.extend_from_slice(&[0xff; 8]);
+        let bytes = Bytes::from(buffer).slice(..padded.len());
+        Bytecode::new_analyzed(bytes, analyzed.len(), jump_table)
+    }
+
     fn compare_cached_path(
         code: &[u8],
         gas: u64,
@@ -760,7 +852,7 @@ mod tests {
             let make = || {
                 let mut interpreter = Interpreter::<EthInterpreter>::new(
                     SharedMemory::new(),
-                    ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                    ExtBytecode::new(padded_test_bytecode(Bytes::copy_from_slice(code))),
                     InputsImpl::default(),
                     false,
                     spec,
@@ -789,6 +881,75 @@ mod tests {
             result = Some(actual);
         }
         result.unwrap()
+    }
+
+    #[test]
+    fn table_verdict_is_false_when_a_specialized_entry_changes() {
+        use crate::instructions::instruction_table;
+        use bytecode::opcode::*;
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let verdict = Interpreter::<EthInterpreter>::plain_table_is_canonical(&table);
+        for opcode in [
+            KECCAK256,
+            ADD,
+            STOP,
+            JUMPDEST,
+            PUSH1,
+            PUSH32,
+            DUP13,
+            SWAP7,
+            SELFDESTRUCT,
+        ] {
+            let mut changed = instruction_table::<EthInterpreter, DummyHost>();
+            changed[opcode as usize] = crate::Instruction::unknown();
+            assert!(
+                !Interpreter::<EthInterpreter>::plain_table_is_canonical(&changed),
+                "opcode {opcode:#04x}"
+            );
+        }
+        // ADDRESS is outside the specialized set, so its entry does not move the verdict.
+        let mut changed = instruction_table::<EthInterpreter, DummyHost>();
+        changed[ADDRESS as usize] = crate::Instruction::unknown();
+        assert_eq!(
+            Interpreter::<EthInterpreter>::plain_table_is_canonical(&changed),
+            verdict
+        );
+    }
+
+    #[test]
+    fn supplied_table_verdict_runs_as_run_plain() {
+        use crate::instructions::instruction_table;
+        use bytecode::opcode::*;
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let verdict = Interpreter::<EthInterpreter>::plain_table_is_canonical(&table);
+        let code = [
+            PUSH1, 3, PUSH1, 4, ADD, DUP1, MUL, PUSH0, MSTORE, PUSH1, 32, PUSH0, RETURN,
+        ];
+        for gas in [0, 2, 5, 11, 20, 1_000] {
+            let make = || {
+                Interpreter::<EthInterpreter>::new(
+                    SharedMemory::new(),
+                    ExtBytecode::new(padded_test_bytecode(Bytes::copy_from_slice(&code))),
+                    InputsImpl::default(),
+                    false,
+                    SpecId::default(),
+                    gas,
+                )
+            };
+            let mut plain = make();
+            let expected = plain.run_plain(&table, &mut DummyHost::default());
+            // The verdict of the table, and `false`, which is always allowed: it selects
+            // the loop that executes the table's own entries.
+            for supplied in [verdict, false] {
+                let mut interpreter = make();
+                let actual =
+                    interpreter.run_plain_with_verdict(&table, &mut DummyHost::default(), supplied);
+                assert_eq!(actual, expected, "action and captured gas");
+                assert_eq!(interpreter.gas, plain.gas, "all gas fields");
+                assert_eq!(interpreter.stack, plain.stack, "stack contents and length");
+                assert_eq!(interpreter.bytecode.pc(), plain.bytecode.pc());
+            }
+        }
     }
 
     #[test]
@@ -827,14 +988,7 @@ mod tests {
         for height in [0, 1, 1023, 1024] {
             let values = vec![U256::from(2); height];
             for gas in 0..=3 {
-                compare_cached_values_at(
-                    &[CALLVALUE, STOP],
-                    gas,
-                    &values,
-                    SpecId::OSAKA,
-                    false,
-                    0,
-                );
+                compare_cached_values_at(&[CALLVALUE, STOP], gas, &values, SpecId::OSAKA, false, 0);
             }
         }
     }
@@ -947,7 +1101,7 @@ mod tests {
         table[JUMPDEST as usize] = crate::Instruction::new(overridden);
         let mut interpreter = Interpreter::<EthInterpreter>::new(
             SharedMemory::new(),
-            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+            ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                 JUMP, JUMPDEST, STOP,
             ]))),
             InputsImpl::default(),
@@ -1091,7 +1245,7 @@ mod tests {
         table[JUMPDEST as usize] = crate::Instruction::new(overridden);
         let mut interpreter = Interpreter::<EthInterpreter>::new(
             SharedMemory::new(),
-            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+            ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                 JUMPI, STOP, JUMPDEST, STOP,
             ]))),
             InputsImpl::default(),
@@ -1120,7 +1274,7 @@ mod tests {
         table[JUMPI as usize] = crate::Instruction::new(overridden);
         let mut interpreter = Interpreter::<EthInterpreter>::new(
             SharedMemory::new(),
-            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+            ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                 JUMPI, STOP, JUMPDEST, STOP,
             ]))),
             InputsImpl::default(),
@@ -1154,7 +1308,7 @@ mod tests {
         let make = || {
             Interpreter::<EthInterpreter>::new(
                 SharedMemory::new(),
-                ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                     PUSH1, 7, PUSH1, 8, ADDRESS, DUP1, ADD, STOP,
                 ]))),
                 InputsImpl::default(),
@@ -1199,6 +1353,59 @@ mod tests {
     }
 
     #[test]
+    fn address_caller_and_keccak256_words_match_byte_reference() {
+        use bytecode::opcode::*;
+        use primitives::{keccak256, Address, U256};
+        let table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+        let patterns: [[u8; 32]; 5] = [
+            [0; 32],
+            [0xff; 32],
+            core::array::from_fn(|i| (i * 13 + 1) as u8),
+            core::array::from_fn(|i| if i % 8 == 0 { 0x80 } else { 0 }),
+            core::array::from_fn(|i| if i % 8 == 7 { 0x01 } else { 0xfe }),
+        ];
+        for word in patterns {
+            for other in patterns {
+                let target: [u8; 20] = core::array::from_fn(|i| word[i]);
+                let caller: [u8; 20] = core::array::from_fn(|i| other[i + 12]);
+                let mut code = vec![ADDRESS, CALLER, PUSH32];
+                code.extend_from_slice(&word);
+                code.extend_from_slice(&[PUSH1, 0, MSTORE, PUSH1, 32, PUSH1, 0, KECCAK256, STOP]);
+                let make = || {
+                    Interpreter::<EthInterpreter>::new(
+                        SharedMemory::new(),
+                        ExtBytecode::new(padded_test_bytecode(Bytes::copy_from_slice(&code))),
+                        InputsImpl {
+                            target_address: Address::from(target),
+                            caller_address: Address::from(caller),
+                            ..InputsImpl::default()
+                        },
+                        false,
+                        SpecId::OSAKA,
+                        1000,
+                    )
+                };
+                let mut cached = make();
+                let mut plain = make();
+                let actual = cached.run_plain(&table, &mut DummyHost::default());
+                let ip = plain.bytecode.ip();
+                let expected =
+                    plain.run_plain_action::<_, false>(&table, &mut DummyHost::default(), ip);
+                assert_eq!(actual, expected);
+                assert_eq!(cached.gas, plain.gas);
+                assert_eq!(cached.stack, plain.stack);
+                assert_eq!(cached.stack.data().len(), 3);
+                assert_eq!(cached.stack.data()[0], U256::from_be_slice(&target));
+                assert_eq!(cached.stack.data()[1], U256::from_be_slice(&caller));
+                assert_eq!(
+                    cached.stack.data()[2],
+                    U256::from_be_bytes(keccak256(word).0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cached_environment_values_match_unsigned_path() {
         use bytecode::opcode::*;
         use primitives::{Address, U256};
@@ -1216,7 +1423,7 @@ mod tests {
                 let make = || {
                     let mut i = Interpreter::<EthInterpreter>::new(
                         SharedMemory::new(),
-                        ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                        ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                             CALLDATALOAD,
                             CALLDATASIZE,
                             CALLER,
@@ -1325,7 +1532,7 @@ mod tests {
                             let make = || {
                                 let mut i = Interpreter::<EthInterpreter>::new(
                                     SharedMemory::new(),
-                                    ExtBytecode::new(Bytecode::new_raw(Bytes::from(vec![
+                                    ExtBytecode::new(padded_test_bytecode(Bytes::from(vec![
                                         opcode, GAS, STOP,
                                     ]))),
                                     InputsImpl::default(),
@@ -1482,7 +1689,7 @@ mod tests {
         let make = || {
             Interpreter::<EthInterpreter>::new(
                 SharedMemory::new(),
-                ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                     PUSH1, 1, POP, ADDRESS, PUSH1, 2, PUSH1, 3, ADD, STOP,
                 ]))),
                 InputsImpl::default(),
@@ -1620,6 +1827,113 @@ mod tests {
     }
 
     #[test]
+    fn cached_iszero_push2_jumpi_step_matches_uncached_at_every_boundary() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let codes: [&[u8]; 10] = [
+            // Accepted target, a target that is not a JUMPDEST, a target past the end.
+            &[ISZERO, PUSH2, 0, 7, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            &[ISZERO, PUSH2, 0, 6, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            &[ISZERO, PUSH2, 1, 7, JUMPI, STOP, STOP, JUMPDEST, STOP],
+            // The destination is the instruction after the JUMPI.
+            &[ISZERO, PUSH2, 0, 5, JUMPI, JUMPDEST, STOP],
+            // Other successors of the PUSH2 and of the ISZERO: nothing is fused here.
+            &[ISZERO, PUSH2, 0, 7, JUMP, STOP, STOP, JUMPDEST, STOP],
+            &[ISZERO, PUSH2, 0, 7, ADD, STOP, STOP, JUMPDEST, STOP],
+            &[ISZERO, PUSH1, 7, JUMPI, STOP, STOP, STOP, JUMPDEST, STOP],
+            &[
+                ISZERO, ISZERO, PUSH2, 0, 8, JUMPI, STOP, STOP, JUMPDEST, STOP,
+            ],
+            // Cut short by the end of the code: after the ISZERO, inside the PUSH2.
+            &[ISZERO],
+            &[ISZERO, PUSH2, 0],
+        ];
+        let one = U256::from(1u64);
+        let high_limb_only = U256::from_limbs([0, 0, 0, 1]);
+        let mut stacks: Vec<Vec<U256>> = vec![
+            vec![],
+            vec![U256::ZERO],
+            vec![one],
+            vec![high_limb_only],
+            vec![U256::MAX],
+            vec![one, U256::ZERO],
+            vec![U256::ZERO, one],
+        ];
+        for (height, top) in [
+            (1023, U256::ZERO),
+            (1023, one),
+            (1024, U256::ZERO),
+            (1024, one),
+        ] {
+            let mut values = vec![one; height];
+            values[height - 1] = top;
+            stacks.push(values);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..32 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            // Random words, a quarter of them zero, at a random small height.
+            let height = (next() % 5) as usize;
+            let values = (0..height)
+                .map(|_| {
+                    if next() % 4 == 0 {
+                        U256::ZERO
+                    } else {
+                        U256::from_limbs(core::array::from_fn(|_| next()))
+                    }
+                })
+                .collect();
+            stacks.push(values);
+        }
+        for code in codes {
+            for values in &stacks {
+                for gas in (0..=20u64).chain([100]) {
+                    compare_cached_values_at(code, gas, values, SpecId::OSAKA, false, 0);
+                }
+            }
+        }
+        // Exact gas of the fused step: 3 + 3 + 10, and 1 more when the jump is taken.
+        for (code, values, gas, result) in [
+            (codes[0], vec![U256::ZERO], 17, InstructionResult::Stop),
+            (codes[0], vec![U256::ZERO], 16, InstructionResult::OutOfGas),
+            (codes[0], vec![one], 16, InstructionResult::Stop),
+            (codes[0], vec![one], 15, InstructionResult::OutOfGas),
+            (codes[0], vec![high_limb_only], 16, InstructionResult::Stop),
+            (codes[0], vec![], 100, InstructionResult::StackUnderflow),
+            (
+                codes[1],
+                vec![U256::ZERO],
+                100,
+                InstructionResult::InvalidJump,
+            ),
+            (codes[1], vec![one], 100, InstructionResult::Stop),
+            (
+                codes[2],
+                vec![U256::ZERO],
+                100,
+                InstructionResult::InvalidJump,
+            ),
+            (codes[3], vec![U256::ZERO], 17, InstructionResult::Stop),
+        ] {
+            let action = compare_cached_values_at(code, gas, &values, SpecId::OSAKA, false, 0);
+            assert_eq!(action.instruction_result(), Some(result));
+        }
+        // A full stack: the PUSH2 overflows after the ISZERO has run, as on the plain path.
+        let mut full = vec![one; 1024];
+        full[1023] = U256::ZERO;
+        let action = compare_cached_values_at(codes[0], 100, &full, SpecId::OSAKA, false, 0);
+        assert_eq!(
+            action.instruction_result(),
+            Some(InstructionResult::StackOverflow)
+        );
+    }
+
+    #[test]
     fn cached_gas_return_boundary_matches_uncached() {
         use bytecode::opcode::*;
         let action =
@@ -1642,7 +1956,7 @@ mod tests {
         table[ADD as usize] = crate::Instruction::new(overridden_add);
         let mut interpreter = Interpreter::<EthInterpreter>::new(
             SharedMemory::new(),
-            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+            ExtBytecode::new(padded_test_bytecode(Bytes::from_static(&[
                 PUSH1, 1, PUSH1, 2, ADD, STOP,
             ]))),
             InputsImpl::default(),
@@ -1654,6 +1968,73 @@ mod tests {
         assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
         assert_eq!(interpreter.gas.remaining(), 50);
         assert_eq!(interpreter.stack.len(), 2);
+    }
+
+    #[test]
+    fn cached_loop_pointer_matches_uncached_after_every_kind_of_arm() {
+        use bytecode::opcode::*;
+        let codes: [&[u8]; 24] = [
+            // Kernels that return the pointer they were given, and pushes that move it.
+            &[PUSH1, 1, PUSH1, 2, ADD, POP, STOP],
+            &[PUSH1, 1, DUP1, SWAP1, POP, POP, STOP],
+            &[PUSH2, 1, 2, PUSH4, 1, 2, 3, 4, PUSH32, STOP],
+            &[PUSH1, 3, PUSH1, 4, MUL, PUSH1, 2, SHL, NOT, ISZERO, STOP],
+            // PC pushes the position of the pointer each kind of arm leaves behind.
+            &[PC, PUSH1, 1, PC, ADD, PC, JUMPDEST, PC, STOP],
+            &[PC, ADDRESS, PC, CODESIZE, PC, POP, PC, STOP],
+            &[PUSH1, 5, JUMP, PC, STOP, JUMPDEST, PC, STOP],
+            &[PUSH1, 1, PUSH1, 7, JUMPI, PC, STOP, JUMPDEST, PC, STOP],
+            &[PUSH1, 0, PUSH1, 7, JUMPI, PC, STOP, JUMPDEST, PC, STOP],
+            // A taken JUMPI whose destination is the next byte.
+            &[PUSH1, 1, PUSH1, 5, JUMPI, JUMPDEST, PC, STOP],
+            &[PUSH1, 0, PUSH1, 5, JUMPI, JUMPDEST, PC, STOP],
+            // PUSH2 with a following jump, taken and not, and alone.
+            &[PUSH2, 0, 5, JUMP, PC, JUMPDEST, PC, STOP],
+            &[PUSH1, 1, PUSH2, 0, 8, JUMPI, PC, STOP, JUMPDEST, PC, STOP],
+            &[PUSH1, 0, PUSH2, 0, 8, JUMPI, PC, STOP, JUMPDEST, PC, STOP],
+            &[PUSH1, 1, PUSH2, 0, 6, JUMPI, JUMPDEST, PC, STOP],
+            &[PUSH2, 1, 2, PC, STOP],
+            // A loop: the same arms run from several positions.
+            &[
+                PUSH1, 3, JUMPDEST, PUSH1, 1, SWAP1, SUB, DUP1, PUSH1, 2, JUMPI, PC, STOP,
+            ],
+            // Faults, and code that ends without a STOP.
+            &[PUSH1, 3, JUMP, STOP],
+            &[PUSH1, 1, PUSH1, 9, JUMPI, PC, STOP],
+            &[PUSH2, 0, 9, JUMP, PC, STOP],
+            &[ADD],
+            &[JUMP],
+            &[PUSH1, 1],
+            &[PC, PC],
+        ];
+        for code in codes {
+            for gas in (0..=60u64).chain([1000]) {
+                compare_cached_path(code, gas, 0, SpecId::OSAKA, false);
+                compare_cached_path(code, gas, 2, SpecId::OSAKA, false);
+            }
+        }
+        for (code, top) in [
+            (codes[4], 7u64),
+            (codes[7], 8),
+            (codes[9], 6),
+            (codes[12], 9),
+        ] {
+            let mut interpreter = Interpreter::<EthInterpreter>::new(
+                SharedMemory::new(),
+                ExtBytecode::new(padded_test_bytecode(Bytes::copy_from_slice(code))),
+                InputsImpl::default(),
+                false,
+                SpecId::OSAKA,
+                1000,
+            );
+            let table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+            let action = interpreter.run_plain(&table, &mut DummyHost::default());
+            assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
+            assert_eq!(
+                interpreter.stack.data().last(),
+                Some(&primitives::U256::from(top))
+            );
+        }
     }
 
     #[test]
@@ -1674,6 +2055,211 @@ mod tests {
             code.push(STOP);
             let action = compare_cached_path(&code, 100_000, 0, SpecId::OSAKA, false);
             assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
+        }
+    }
+
+    #[test]
+    fn cached_selector_miss_step_matches_uncached_at_every_boundary() {
+        use bytecode::opcode::*;
+        use primitives::U256;
+        let rung = |selector: [u8; 4]| {
+            let [a, b, c, d] = selector;
+            // DUP1 PUSH4 selector EQ PUSH2 0x000d JUMPI, then a fall-through STOP and
+            // the destination at 13.
+            vec![
+                DUP1, PUSH4, a, b, c, d, EQ, PUSH2, 0, 13, JUMPI, STOP, STOP, JUMPDEST, STOP,
+            ]
+        };
+        let mut codes = vec![
+            rung([0xa9, 0x05, 0x9c, 0xbb]),
+            rung([0, 0, 0, 0]),
+            rung([0xff, 0xff, 0xff, 0xff]),
+            // A target that is not a JUMPDEST: a hit faults, a miss does not read it.
+            vec![
+                DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0, 12, JUMPI, STOP, STOP, JUMPDEST, STOP,
+            ],
+            // Other shapes: nothing is fused.
+            vec![
+                DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0, 13, JUMP, STOP, STOP, JUMPDEST, STOP,
+            ],
+            vec![
+                DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH1, 13, JUMPI, STOP, STOP, STOP, JUMPDEST, STOP,
+            ],
+            vec![
+                DUP1, PUSH4, 1, 2, 3, 4, LT, PUSH2, 0, 13, JUMPI, STOP, STOP, JUMPDEST, STOP,
+            ],
+            vec![
+                DUP1, PUSH3, 1, 2, 3, EQ, PUSH2, 0, 12, JUMPI, STOP, STOP, JUMPDEST, STOP,
+            ],
+            vec![
+                DUP1, DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0, 13, JUMPI, STOP, JUMPDEST, STOP,
+            ],
+            // Cut short by the end of the code at each instruction of the shape.
+            vec![DUP1],
+            vec![DUP1, PUSH4, 1, 2],
+            vec![DUP1, PUSH4, 1, 2, 3, 4],
+            vec![DUP1, PUSH4, 1, 2, 3, 4, EQ],
+            vec![DUP1, PUSH4, 1, 2, 3, 4, EQ, PUSH2, 0],
+        ];
+        // Two rungs in a row, as a dispatcher has them.
+        let mut ladder = rung([1, 2, 3, 4]);
+        ladder.truncate(11);
+        ladder.extend_from_slice(&[DUP1, PUSH4, 5, 6, 7, 8, EQ, PUSH2, 0, 24, JUMPI, STOP, STOP]);
+        ladder.extend_from_slice(&[JUMPDEST, STOP]);
+        codes.push(ladder);
+        let word = |low: u64| U256::from(low);
+        let mut tops = vec![
+            word(0xa905_9cbb),
+            word(0),
+            word(0xffff_ffff),
+            word(0x0102_0304),
+            word(0x0506_0708),
+            word(0x0001_0203),
+            word(0x1_a905_9cbb),
+            U256::from_limbs([0xa905_9cbb, 1, 0, 0]),
+            U256::from_limbs([0xa905_9cbb, 0, 1, 0]),
+            U256::from_limbs([0xa905_9cbb, 0, 0, 1]),
+            U256::from_limbs([0, 0, 0, 1]),
+            U256::MAX,
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..16 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            tops.push(U256::from_limbs(core::array::from_fn(|_| next())));
+            tops.push(word(next() & 0xffff_ffff));
+        }
+        let mut stacks: Vec<Vec<U256>> = vec![vec![]];
+        for &top in &tops {
+            stacks.push(vec![top]);
+            stacks.push(vec![word(7), top]);
+        }
+        // Heights at which the DUP1 or the PUSH4 overflows, and the last at which neither does.
+        for height in [1022, 1023, 1024] {
+            for top in [word(0xa905_9cbb), word(9)] {
+                let mut values = vec![word(1); height];
+                values[height - 1] = top;
+                stacks.push(values);
+            }
+        }
+        for code in &codes {
+            for values in &stacks {
+                for gas in (0..=24u64).chain([100]) {
+                    compare_cached_values_at(code, gas, values, SpecId::OSAKA, false, 0);
+                }
+            }
+        }
+        // Exact gas: a miss is 3 + 3 + 3 + 3 + 10, a hit pays 1 more at the destination.
+        for (values, gas, result) in [
+            (vec![word(9)], 22, InstructionResult::Stop),
+            (vec![word(9)], 21, InstructionResult::OutOfGas),
+            (vec![word(0xa905_9cbb)], 23, InstructionResult::Stop),
+            (vec![word(0xa905_9cbb)], 22, InstructionResult::OutOfGas),
+            (vec![], 100, InstructionResult::StackOverflow),
+            (vec![word(9); 1023], 100, InstructionResult::StackOverflow),
+            (vec![word(9); 1024], 100, InstructionResult::StackOverflow),
+            (vec![word(9); 1022], 100, InstructionResult::Stop),
+        ] {
+            let action = compare_cached_values_at(&codes[0], gas, &values, SpecId::OSAKA, false, 0);
+            assert_eq!(action.instruction_result(), Some(result));
+        }
+        // After a miss the stack is as it was and the next instruction is the one after the JUMPI.
+        let (miss, hit) = ([word(9)], [word(0x0102_0304)]);
+        let action = compare_cached_values_at(&codes[3], 100, &miss, SpecId::OSAKA, false, 0);
+        assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
+        let action = compare_cached_values_at(&codes[3], 100, &hit, SpecId::OSAKA, false, 0);
+        assert_eq!(
+            action.instruction_result(),
+            Some(InstructionResult::InvalidJump)
+        );
+    }
+
+    /// A PUSH whose immediate runs past the end of the code pushes the bytes
+    /// that are there followed by zeros: `[PUSH5, 0xAA]` pushes `0xAA00000000`.
+    /// Checked on both loops (the inlined one and the table one), for bytecode
+    /// analysed from raw bytes (the witness path) and for bytecode built with
+    /// `Bytecode::new_analyzed` over a stored padded buffer, as the code library
+    /// builds it, with a neighbour's bytes right after the padding.
+    #[test]
+    fn truncated_push_pushes_the_zero_padded_immediate_on_every_path() {
+        use bytecode::{opcode::*, JumpTable};
+        use primitives::U256;
+
+        #[repr(align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+        // Padded code as the library packer stores it (the missing immediate
+        // bytes and one STOP, all zero), then bytes that are not this entry's.
+        static PUSH5_ENTRY: Aligned<16> = Aligned([
+            PUSH5, 0xAA, 0, 0, 0, 0, STOP, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        static PUSH32_ENTRY: Aligned<48> = Aligned({
+            let mut bytes = [0xff; 48];
+            bytes[0] = PUSH32;
+            bytes[1] = 0x11;
+            let mut index = 2;
+            while index < 34 {
+                bytes[index] = 0;
+                index += 1;
+            }
+            bytes
+        });
+        static JUMP_TABLE: [u8; 1] = [0];
+
+        let push5: &'static [u8] = &PUSH5_ENTRY.0;
+        let push32: &'static [u8] = &PUSH32_ENTRY.0;
+        let cases: [(&[u8], &'static [u8], usize, U256); 2] = [
+            (&[PUSH5, 0xAA], push5, 7, U256::from(0xAA_0000_0000u64)),
+            (&[PUSH32, 0x11], push32, 34, U256::from(0x11u64) << 248),
+        ];
+        let table = crate::instructions::instruction_table::<EthInterpreter, DummyHost>();
+        for (raw, entry, padded_len, expected) in cases {
+            // The stored bytes are what the analysis of the raw code gives.
+            let analyzed = Bytecode::new_raw(Bytes::copy_from_slice(raw));
+            assert_eq!(analyzed.bytes_slice(), &entry[..padded_len]);
+            assert_eq!(analyzed.len(), raw.len());
+
+            let from_raw = padded_test_bytecode(Bytes::copy_from_slice(raw));
+            let from_library = Bytecode::new_analyzed(
+                Bytes::from_static(&entry[..padded_len]),
+                raw.len(),
+                JumpTable::from_static_slice(&JUMP_TABLE, raw.len()),
+            );
+            for (source, bytecode) in [("raw", from_raw), ("library", from_library)] {
+                for inline in [true, false] {
+                    let mut interpreter = Interpreter::<EthInterpreter>::new(
+                        SharedMemory::new(),
+                        ExtBytecode::new(bytecode.clone()),
+                        InputsImpl::default(),
+                        false,
+                        SpecId::OSAKA,
+                        1000,
+                    );
+                    let action = if inline {
+                        interpreter.run_plain(&table, &mut DummyHost::default())
+                    } else {
+                        let ip = interpreter.bytecode.ip();
+                        interpreter.run_plain_action::<DummyHost, false>(
+                            &table,
+                            &mut DummyHost::default(),
+                            ip,
+                        )
+                    };
+                    assert_eq!(
+                        action.instruction_result(),
+                        Some(InstructionResult::Stop),
+                        "{source} bytecode, inline {inline}"
+                    );
+                    assert_eq!(
+                        interpreter.stack.data().as_slice(),
+                        &[expected],
+                        "{source} bytecode, inline {inline}"
+                    );
+                }
+            }
         }
     }
 

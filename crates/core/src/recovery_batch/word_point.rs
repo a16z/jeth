@@ -175,6 +175,10 @@ pub(super) fn add_finite(left: &Point, right: &Point) -> Point {
 }
 
 /// Complete addition: either operand can be infinity.
+#[expect(
+    clippy::inline_always,
+    reason = "Kept inline on purpose; rows were measured with it."
+)]
 #[inline(always)]
 pub(super) fn add_any(left: &Point, right: &Point) -> Point {
     if right.is_infinity() {

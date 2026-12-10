@@ -68,6 +68,55 @@ const fn le_words_const(bytes: [u8; 32]) -> [u64; 4] {
 
 pub(crate) const EMPTY_ROOT_WORDS: [u64; 4] = le_words_const(EMPTY_ROOT_HASH.0);
 
+/// Big-endian bytes (at most eight) to one limb.
+#[inline(always)]
+fn be_limb(bytes: &[u8]) -> u64 {
+    let mut word = 0u64;
+    for &byte in bytes {
+        word = (word << 8) | u64::from(byte);
+    }
+    word
+}
+
+/// Canonical RLP integer of 1 to 32 bytes, read a limb at a time. `None` for every other input
+/// (the empty string, a leading zero, a non-canonical single byte, a long or list header, a
+/// length that is not the whole slice): the caller then takes the library decoder, which owns
+/// both the value of the empty string and every error.
+#[inline]
+fn storage_value_words(bytes: &[u8]) -> Option<U256> {
+    let (&first, rest) = bytes.split_first()?;
+    if first < 0x80 {
+        return (first != 0 && rest.is_empty()).then(|| U256::from(first));
+    }
+    let len = usize::from(first - 0x80);
+    if len == 0 || len > 32 || rest.len() != len {
+        return None;
+    }
+    let lead = rest[0];
+    if lead == 0 || (len == 1 && lead < 0x80) {
+        return None;
+    }
+    let mut limbs = [0u64; 4];
+    let mut chunks = rest.rchunks_exact(8);
+    for (limb, chunk) in limbs.iter_mut().zip(&mut chunks) {
+        *limb = be_limb(chunk);
+    }
+    let head = chunks.remainder();
+    if !head.is_empty() {
+        limbs[len / 8] = be_limb(head);
+    }
+    Some(U256::from_limbs(limbs))
+}
+
+/// Storage leaf value: same result as `alloy_rlp::decode_exact::<U256>` on every input.
+#[inline]
+fn decode_storage_value(bytes: &[u8]) -> alloy_rlp::Result<U256> {
+    match storage_value_words(bytes) {
+        Some(value) => Ok(value),
+        None => alloy_rlp::decode_exact(bytes),
+    }
+}
+
 /// keccak(witness[i]) memo: 8-aligned `[u64; 4]` entries + presence bitmap —
 /// NOT `Vec<Option<B256>>` (no niche ⇒ 33-byte stride, align 1 ⇒ every limb
 /// load byte-expands 5–10× under Jolt's sub-word lowering).
@@ -217,7 +266,7 @@ impl WitnessResolver {
                 Step::Digest(d) => digest = d,
                 Step::Absent => return Ok(None),
                 Step::Value(range) => {
-                    return alloy_rlp::decode_exact(&self.witness[i][range]).map(Some);
+                    return decode_storage_value(&self.witness[i][range]).map(Some);
                 }
             }
         }
@@ -298,5 +347,62 @@ mod tests {
         let root = le_words_const(keccak256(&node).0);
         let mut resolver = WitnessResolver::new(&[node], None);
         assert!(resolver.walk_storage(root, &B256::ZERO).is_err());
+    }
+
+    fn same_as_library(bytes: &[u8]) {
+        let library: alloy_rlp::Result<U256> = alloy_rlp::decode_exact(bytes);
+        assert_eq!(decode_storage_value(bytes), library, "{bytes:02x?}");
+        if let Some(value) = storage_value_words(bytes) {
+            assert_eq!(Ok(value), library, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn storage_value_decode_matches_the_library_decoder() {
+        same_as_library(&[]);
+        for first in 0..=255u8 {
+            same_as_library(&[first]);
+            for second in [0u8, 1, 0x7f, 0x80, 0xff] {
+                same_as_library(&[first, second]);
+                same_as_library(&[first, second, 0]);
+                same_as_library(&[first, second, 0xa5]);
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for len in 0..=40usize {
+            for lead in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let mut payload = alloc::vec![0u8; len];
+                for byte in &mut payload {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    *byte = (seed >> 56) as u8;
+                }
+                if let Some(byte) = payload.first_mut() {
+                    *byte = lead;
+                }
+                // Canonical header for this length, then the same with a wrong length either way.
+                for claimed in [len, len + 1, len.saturating_sub(1)] {
+                    let mut item = alloc::vec::Vec::new();
+                    if claimed < 56 {
+                        item.push(0x80 + claimed as u8);
+                    } else {
+                        item.push(0xb8);
+                        item.push(claimed as u8);
+                    }
+                    item.extend_from_slice(&payload);
+                    same_as_library(&item);
+                    item.push(0);
+                    same_as_library(&item);
+                }
+                // The value itself, encoded by the library, must take the word path.
+                if (1..=32).contains(&len) && lead != 0 {
+                    let value = U256::from_be_slice(&payload);
+                    let encoded = alloy_rlp::encode(value);
+                    assert_eq!(decode_storage_value(&encoded), Ok(value));
+                    if len > 1 || lead >= 0x80 {
+                        assert_eq!(storage_value_words(&encoded), Some(value));
+                    }
+                }
+            }
+        }
     }
 }

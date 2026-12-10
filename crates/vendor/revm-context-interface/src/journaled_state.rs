@@ -163,6 +163,21 @@ pub trait JournalTr {
         balance: U256,
     ) -> Option<TransferError>;
 
+    /// [`JournalTr::transfer_loaded`] with the two addresses borrowed.
+    ///
+    /// The provided body copies the addresses and calls [`JournalTr::transfer_loaded`]. A
+    /// journal may override it to read the addresses in place; the result and every effect
+    /// must be those of [`JournalTr::transfer_loaded`].
+    #[inline]
+    fn transfer_loaded_at(
+        &mut self,
+        from: &Address,
+        to: &Address,
+        balance: U256,
+    ) -> Option<TransferError> {
+        self.transfer_loaded(*from, *to, balance)
+    }
+
     /// Increments the balance of the account.
     #[deprecated]
     fn caller_accounting_journal_entry(

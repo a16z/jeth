@@ -31,7 +31,7 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
         resize_memory!(context.interpreter, context.host.gas_params(), from, len);
         primitives::keccak256(context.interpreter.memory.slice_len(from, len).as_ref())
     };
-    *top = hash.into();
+    *top = crate::interpreter::words::u256_from_be32(&hash.0);
     ip
 }
 
@@ -43,14 +43,10 @@ pub fn address<WIRE: InterpreterTypes, H: ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, ADDRESS);
+    let target = context.interpreter.input.target_address();
     push!(
         context.interpreter,
-        context
-            .interpreter
-            .input
-            .target_address()
-            .into_word()
-            .into()
+        crate::interpreter::words::u256_from_be20(&target.0 .0)
     );
     ip
 }

@@ -299,6 +299,43 @@ fn bswap64_with_masks(x: u64, masks: [u64; 2]) -> u64 {
     }
 }
 
+/// The 32-byte big-endian word `bytes` as a `U256`: four doubleword reads
+/// and [`bswap64`] (the KECCAK256 result; `B256` to `U256` otherwise swaps each
+/// limb in software).
+#[inline(always)]
+pub(crate) fn u256_from_be32(bytes: &[u8; 32]) -> U256 {
+    #[inline(always)]
+    fn limb(bytes: &[u8; 32], i: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+        bswap64(u64::from_le_bytes(b))
+    }
+    U256::from_limbs([
+        limb(bytes, 3),
+        limb(bytes, 2),
+        limb(bytes, 1),
+        limb(bytes, 0),
+    ])
+}
+
+/// The 20-byte big-endian address `bytes` as a `U256` (ADDRESS, CALLER):
+/// three [`bswap64`] in place of `Address` to `B256` to `U256`.
+#[inline(always)]
+pub(crate) fn u256_from_be20(bytes: &[u8; 20]) -> U256 {
+    let mut hi = [0u8; 8];
+    hi[..4].copy_from_slice(&bytes[..4]);
+    let mut mid = [0u8; 8];
+    mid.copy_from_slice(&bytes[4..12]);
+    let mut lo = [0u8; 8];
+    lo.copy_from_slice(&bytes[12..20]);
+    U256::from_limbs([
+        bswap64(u64::from_le_bytes(lo)),
+        bswap64(u64::from_le_bytes(mid)),
+        bswap64(u64::from_le_bytes(hi)) >> 32,
+        0,
+    ])
+}
+
 /// Swap exactly the four live bytes of a partial PUSH chunk.
 #[inline(always)]
 fn bswap32(x: u64) -> u32 {
@@ -438,6 +475,44 @@ mod tests {
                 buf[off..off + 32].copy_from_slice(&value.to_be_bytes::<32>());
                 assert_eq!(read_u256_be(&buf, off), value, "pad {pad} len {len}");
             }
+        }
+    }
+
+    #[test]
+    fn be32_word_matches_byte_reference() {
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        for round in 0..64 {
+            let bytes: [u8; 32] = core::array::from_fn(|i| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                if round == 0 {
+                    0
+                } else if round == 1 {
+                    0xff
+                } else {
+                    (rng >> (i % 8)) as u8
+                }
+            });
+            assert_eq!(u256_from_be32(&bytes), U256::from_be_bytes(bytes));
+        }
+    }
+
+    #[test]
+    fn be20_address_matches_byte_reference() {
+        let mut rng = 0x0dd0_5eed_1234_5678u64;
+        for round in 0..64 {
+            let bytes: [u8; 20] = core::array::from_fn(|i| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                match round {
+                    0 => 0,
+                    1 => 0xff,
+                    _ => (rng >> (i % 8)) as u8,
+                }
+            });
+            assert_eq!(u256_from_be20(&bytes), U256::from_be_slice(&bytes));
         }
     }
 
