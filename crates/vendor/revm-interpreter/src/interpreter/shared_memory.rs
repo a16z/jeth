@@ -629,15 +629,20 @@ pub const fn num_words(len: usize) -> usize {
     len.div_ceil(32)
 }
 
+/// Word count of a range whose end saturates at `usize::MAX`.
+const SATURATED_WORDS: usize = num_words(usize::MAX);
+
 // Round the inclusive last byte for nonempty ranges. Constant opcode lengths
-// then need only one saturating add, one shift and one increment.
+// then need only one checked add, one shift and one increment. `None` means
+// the last byte index does not fit a `usize`: the saturating count is then
+// `SATURATED_WORDS`, and the caller takes that arm as a branch.
 #[inline(always)]
-const fn range_words(offset: usize, len: usize) -> usize {
+fn exact_range_words(offset: usize, len: usize) -> Option<usize> {
     if len == 0 {
-        num_words(offset)
-    } else {
-        offset.saturating_add(len - 1) / 32 + 1
+        return Some(num_words(offset));
     }
+    let last = offset.checked_add(len - 1)?;
+    Some(last / 32 + 1)
 }
 
 /// Performs EVM memory resize.
@@ -669,7 +674,10 @@ fn memory_expansion<Memory: MemoryTr>(
     }
     #[cfg(not(feature = "memory_limit"))]
     let _ = memory;
-    let words = range_words(offset, len);
+    let Some(words) = exact_range_words(offset, len) else {
+        // Same count and same test as the saturating form, off the hot path.
+        return Ok((SATURATED_WORDS > gas.memory().words_num).then_some(SATURATED_WORDS));
+    };
     Ok((words > gas.memory().words_num).then_some(words))
 }
 
@@ -741,8 +749,13 @@ mod tests {
         for offset in edges {
             for len in edges {
                 assert_eq!(
-                    range_words(offset, len),
+                    exact_range_words(offset, len).unwrap_or(SATURATED_WORDS),
                     num_words(offset.saturating_add(len)),
+                    "offset {offset} len {len}"
+                );
+                assert_eq!(
+                    exact_range_words(offset, len).is_none(),
+                    len != 0 && offset.checked_add(len - 1).is_none(),
                     "offset {offset} len {len}"
                 );
             }
@@ -755,7 +768,7 @@ mod tests {
             let offset = state as usize;
             let len = state.rotate_left(23) as usize;
             assert_eq!(
-                range_words(offset, len),
+                exact_range_words(offset, len).unwrap_or(SATURATED_WORDS),
                 num_words(offset.saturating_add(len))
             );
         }
