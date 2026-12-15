@@ -1,12 +1,12 @@
-//! `native_keccak256` core for the Jolt guest: alloy's `native-keccak` hook,
-//! lowered onto the two Keccak-f[1600] inlines of `jolt-inlines-keccak256`
-//! (opcode 0x0B, funct7 1): funct3 0 permutes the 25 lanes at `rs1`
-//! (`Keccak256Permutation`); funct3 1 first XORs the 17 rate lanes at `rs2`
-//! into them (`Keccak256AbsorbPermutation`, `sdk.rs:179`
-//! `keccak256_absorb_permute`). The absorb variant costs 34 more trace rows
-//! (17 `LD` + 17 `XOR`), so it is used only where it is cheapest: whole,
-//! 8-aligned middle blocks read straight from the caller's memory. The first
-//! block of every message is written into the still-zero rate lanes, and the
+//! Keccak-256 sponge for alloy's `native-keccak` hook.
+//!
+//! The `guest` encoding uses the two `jolt-inlines-keccak256` instructions
+//! (opcode 0x0B, funct7 1): funct3 0 permutes the 25 lanes at `rs1`, and
+//! funct3 1 first XORs the 17 rate lanes at `rs2`. The absorb variant costs
+//! 34 more trace rows (17 `LD` + 17 `XOR`).
+//!
+//! Whole, 8-aligned middle blocks use absorb-permute directly on the caller's
+//! memory. The first block is written into the still-zero rate lanes, and the
 //! padded final block is XORed lane-wise into the state by the shim itself;
 //! both then run the plain permutation.
 //!
@@ -32,7 +32,7 @@
 //! native tests (`crates/guest/native-tests`), whose buffers carry word-sized
 //! slack on both ends so the same accesses stay inside the allocation.
 
-use super::mem::{load_word, store_word};
+use super::word::{load_word, store_word};
 use core::mem::MaybeUninit;
 use core::ptr::{read_volatile, write_volatile};
 

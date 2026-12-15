@@ -7,6 +7,9 @@ mod keccak;
 #[path = "../../src/mem.rs"]
 mod mem;
 
+#[path = "../../src/word.rs"]
+mod word;
+
 #[path = "../../src/keccak_cache.rs"]
 mod keccak_cache;
 

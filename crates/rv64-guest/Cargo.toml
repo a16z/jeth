@@ -1,0 +1,64 @@
+[package]
+name = "ethereum-block-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+custom0-keccak = ["alloy-primitives/native-keccak"]
+xbigint = ["dep:secp256k1-xbigint", "secp256k1-xbigint/xbigint", "ark-ff/xbigint-bn254"]
+# Jump fusion in the vendored interpreter's run loop (see crates/guest/Cargo.toml).
+# It needs one copy of each compared handler, which build.sh checks in the ELF.
+push-jump-fusion = ["revm-interpreter/push-jump-fusion"]
+
+[dependencies]
+ark-ff = { version = "=0.5.0", default-features = false }
+ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
+ark-ec = { version = "=0.5.0", default-features = false }
+ark-serialize = { version = "=0.5.0", default-features = false }
+alloy-consensus = { version = "=2.3.0", default-features = false, features = ["crypto-backend", "k256"] }
+alloy-eip7702 = { version = "=0.6.3", default-features = false, features = ["jolt-inline"] }
+alloy-primitives = { version = "=1.6.1", default-features = false }
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa"] }
+revm-precompile = { version = "=34.0.0", default-features = false }
+# Direct dependency only to reach the vendored crate's `push-jump-fusion` feature.
+revm-interpreter = { version = "=35.0.1", default-features = false }
+secp256k1 = { version = "=0.30.0", default-features = false, features = ["recovery"] }
+secp256k1-xbigint = { path = "../vendor/secp256k1-xbigint", default-features = false, optional = true }
+jeth-core = { path = "../core", default-features = false, features = [
+  "portable",
+  "code-library",
+  "guest-instrument",
+] }
+critical-section = "1.2"
+postcard = { version = "1.0.8", default-features = false }
+
+[build-dependencies]
+serde_json = "1"
+
+[patch.crates-io]
+revm-context-interface = { path = "../vendor/revm-context-interface" }
+revm-interpreter = { path = "../vendor/revm-interpreter" }
+revm-bytecode = { path = "../vendor/revm-bytecode" }
+alloy-eip7702 = { path = "../vendor/alloy-eip7702" }
+foldhash = { path = "../vendor/foldhash" }
+alloy-primitives = { path = "../vendor/alloy-primitives" }
+hashbrown = { path = "../vendor/hashbrown" }
+ark-ff = { path = "../vendor/ark-ff" }
+
+[patch."https://github.com/paradigmxyz/stateless.git"]
+zeth-mpt = { path = "../vendor/zeth-mpt" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[dev-dependencies]
+keccak = "=0.2.1"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+ark-ff = { version = "=0.5.0", default-features = false, features = ["std"] }
+ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }

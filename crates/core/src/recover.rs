@@ -39,8 +39,7 @@ pub(crate) fn verify_and_compute_sender(
     let sig = tx.signature();
 
     // EIP-2: non-normalized (high-s) signatures are only valid pre-homestead.
-    let sig_is_normalized = sig.normalize_s().is_none();
-    if is_homestead && !sig_is_normalized {
+    if is_homestead && sig.s() > alloy_consensus::crypto::SECP256K1N_HALF {
         return Err(StatelessValidationError::HomesteadSignatureNotNormalized);
     }
     let sig_hash = tx.signature_hash();
@@ -52,10 +51,15 @@ pub(crate) fn verify_and_compute_sender(
     }
     #[cfg(not(feature = "secp-inline"))]
     {
-        alloy_consensus::crypto::secp256k1::verify_and_compute_signer_unchecked(
-            &vk.0, sig, sig_hash,
-        )
-        .map_err(|_| StatelessValidationError::SignerRecovery)
+        if vk.0[0] != 0x04 {
+            return Err(StatelessValidationError::SignerRecovery);
+        }
+        let sender = alloy_consensus::crypto::secp256k1::recover_signer_unchecked(sig, sig_hash)
+            .map_err(|_| StatelessValidationError::SignerRecovery)?;
+        if Address::from_raw_public_key(&vk.0[1..]) != sender {
+            return Err(StatelessValidationError::SignerRecovery);
+        }
+        Ok(sender)
     }
 }
 
@@ -108,3 +112,6 @@ pub(crate) fn inline_verify_pubkey(
     let digest = keccak256(&vk[1..]);
     Ok(Address::from_slice(&digest[12..]))
 }
+
+#[cfg(all(test, not(feature = "secp-inline")))]
+mod tests;

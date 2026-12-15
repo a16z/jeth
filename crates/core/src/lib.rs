@@ -7,6 +7,12 @@
 
 #![no_std]
 
+#[cfg(all(
+    target_arch = "riscv64",
+    not(any(feature = "portable", feature = "advice-tape"))
+))]
+compile_error!("riscv64 builds require either the portable or advice-tape feature");
+
 extern crate alloc;
 
 pub mod advice;
@@ -35,6 +41,16 @@ mod keccak_memo;
 mod kzg;
 #[cfg(any(all(feature = "p256-inline", target_arch = "riscv64"), test))]
 mod p256;
+#[cfg(any(
+    all(
+        feature = "portable",
+        target_arch = "riscv64",
+        target_os = "none",
+        not(target_feature = "a")
+    ),
+    test
+))]
+mod portable_atomic;
 #[cfg(feature = "premeasure")]
 pub mod premeasure;
 mod recover;
@@ -119,9 +135,9 @@ pub type EthEvmConfig = reth_evm_ethereum::EthEvmConfig<ChainSpec, EthEvmFactory
 pub struct BlockInput {
     #[serde(with = "rlp_block")]
     pub block: Block,
-    /// Host-recovered uncompressed secp256k1 public key per transaction (tx order).
-    /// The guest *verifies* each tx signature against these instead of running
-    /// in-guest ecrecover — same soundness, cheaper.
+    /// One untrusted uncompressed SEC1 secp256k1 public key per transaction, in block order.
+    /// In the portable guest, each key's address must match the sender recovered
+    /// with the transaction's signed parity. The inline guest batches these recovery checks.
     pub signers: Vec<UncompressedPublicKey>,
     pub witness: ExecutionWitness,
 }
@@ -148,9 +164,9 @@ pub fn validate_mainnet(input: BlockInput) -> Result<ValidationResult, Stateless
     let chain_spec = Arc::new(mainnet_spec());
     let evm_config = EthEvmConfig::new(chain_spec.clone());
 
-    let output = stateless::stateless_validation_with_trie::<Trie, _, _>(
-        input.block,
-        input.signers,
+    let recovered = recover_block(input.block, input.signers)?;
+    let output = stateless::stateless_validation_recovered_with_trie::<Trie, _, _>(
+        recovered,
         input.witness,
         chain_spec,
         evm_config,

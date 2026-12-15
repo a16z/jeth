@@ -1,0 +1,16 @@
+[package]
+name = "secp256k1-xbigint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "secp256k1 ECDSA recovery and verification for RISC-V guests, on software arithmetic or the Xbigint instructions"
+publish = false
+
+[features]
+# On riscv64, run products and inverses on the Xbigint MULMOD and INVMOD words.
+xbigint = []
+
+[workspace]
+
+[dev-dependencies]
+num-bigint = { version = "=0.4.8", default-features = false }

@@ -1,0 +1,16 @@
+//! secp256k1 recovery and verification. Both backends take Ethereum's
+//! conventions: any `s` in `[1, n)` and recovery ids 0 to 3, with ids 2 and 3
+//! lifting `R.x = r + n`.
+
+#[cfg(any(not(feature = "xbigint"), test))]
+mod software;
+#[cfg(feature = "xbigint")]
+mod xbigint;
+
+#[cfg(not(feature = "xbigint"))]
+pub(super) use software::{recover, verify};
+#[cfg(feature = "xbigint")]
+pub(super) use xbigint::{recover, verify};
+
+#[cfg(all(test, feature = "xbigint"))]
+mod tests;

@@ -27,6 +27,21 @@ use alloy_primitives::{keccak256, Bytes, B256, U256};
 use alloy_trie::EMPTY_ROOT_HASH;
 use zeth_mpt::{le_words_32, DigestResolver};
 
+#[cfg(any(
+    feature = "portable",
+    not(feature = "advice-tape"),
+    feature = "compute_advice",
+    not(target_arch = "riscv64")
+))]
+mod index;
+#[cfg(any(
+    feature = "portable",
+    not(feature = "advice-tape"),
+    feature = "compute_advice",
+    not(target_arch = "riscv64")
+))]
+use index::DigestIndex;
+
 /// Digests travel as four little-endian words (`[u64; 4]`, word `i` = bytes
 /// `8i..8i+8`) between the walk, the resolver memo and the storage-root
 /// anchors: `B256` is align 1, so every limb extraction from it byte-expands
@@ -79,11 +94,16 @@ pub struct WitnessResolver {
     /// Node-kind memo: 2-bit [`NodeKind`] per entry (0 = not yet validated).
     /// Walked entries get a full `Node::decode`-parity scan exactly once.
     kinds: Vec<u64>,
-    /// Pass-1 / native digest→slot index. `BTreeMap` by the seed-chain rule:
-    /// a pass-1-only foldhash map would perturb the global per-hasher seed
-    /// chain relative to the proven ELF. Never built in the proven ELF.
-    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
-    index: alloc::collections::BTreeMap<B256, u32>,
+    /// Digest→slot index for builds without slot advice. No foldhash map:
+    /// one would perturb the global per-hasher seed chain relative to the
+    /// proven ELF.
+    #[cfg(any(
+        feature = "portable",
+        not(feature = "advice-tape"),
+        feature = "compute_advice",
+        not(target_arch = "riscv64")
+    ))]
+    index: DigestIndex,
 }
 
 impl WitnessResolver {
@@ -116,28 +136,49 @@ impl WitnessResolver {
             }
             None => verified.resize(n, [0u64; 4]),
         }
+        // The index needs every digest, so record them as verified here and
+        // `verify_slot` never hashes a node twice.
+        #[cfg(any(
+            feature = "portable",
+            not(feature = "advice-tape"),
+            feature = "compute_advice",
+            not(target_arch = "riscv64")
+        ))]
+        let index = {
+            if trusted_digests.is_none() {
+                for (limbs, rlp) in verified.iter_mut().zip(witness_state) {
+                    *limbs = le_words_32(keccak256(rlp).as_slice());
+                }
+                verified_set.fill(u64::MAX);
+            }
+            DigestIndex::new(&verified)
+        };
         Self {
             witness: witness_state.to_vec(),
             verified,
             verified_set,
             kinds: alloc::vec![0u64; n.div_ceil(32)],
-            #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
-            index: witness_state
-                .iter()
-                .enumerate()
-                .map(|(i, rlp)| (keccak256(rlp), i as u32))
-                .collect(),
+            #[cfg(any(
+                feature = "portable",
+                not(feature = "advice-tape"),
+                feature = "compute_advice",
+                not(target_arch = "riscv64")
+            ))]
+            index,
         }
     }
 
     /// Pass-1 / native body: digest → slot+1, or 0 = "not in witness".
-    #[cfg(any(feature = "compute_advice", not(target_arch = "riscv64")))]
+    #[cfg(any(
+        feature = "portable",
+        not(feature = "advice-tape"),
+        feature = "compute_advice",
+        not(target_arch = "riscv64")
+    ))]
     #[inline]
     fn slot_impl(&self, digest: &B256) -> u64 {
-        match self.index.get(digest) {
-            Some(&i) => u64::from(i) + 1,
-            None => 0,
-        }
+        self.index
+            .hint(&le_words_32(digest.as_slice()), &self.verified)
     }
 
     #[inline(always)]

@@ -395,20 +395,20 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
     ) -> Fp<MontBackend<Self, N>, N> {
         // Adapted from https://github.com/zkcrypto/bls12_381/pull/84 by @str4d.
 
-        // For a single `a x b` multiplication, operand scanning (schoolbook) takes each
-        // limb of `a` in turn, and multiplies it by all of the limbs of `b` to compute
-        // the result as a double-width intermediate representation, which is then fully
-        // reduced at the carry. Here however we have pairs of multiplications (a_i, b_i),
-        // the results of which are summed.
-        //
-        // The intuition for this algorithm is two-fold:
-        // - We can interleave the operand scanning for each pair, by processing the jth
-        //   limb of each `a_i` together. As these have the same offset within the overall
-        //   operand scanning flow, their results can be summed directly.
-        // - We can interleave the multiplication and reduction steps, resulting in a
-        //   single bitshift by the limb size after each iteration. This means we only
-        //   need to store a single extra limb overall, instead of keeping around all the
-        //   intermediate results and eventually having twice as many limbs.
+        // For each product, schoolbook
+        // multiplication scans one limb of a
+        // against every limb of b, producing a
+        // double-width result before reduction.
+        // Here the products are summed. Scan
+        // the jth limbs of all a_i together:
+        // their partial products have the same
+        // offset and can be added directly.
+        // Interleave multiplication and
+        // reduction, shifting by one limb after
+        // each iteration. This needs only one
+        // extra limb instead of retaining
+        // double-width intermediate products.
+        // See the original source cited above.
 
         let modulus_size = Self::MODULUS.const_num_bits() as usize;
         if modulus_size >= 64 * N - 1 {
@@ -614,7 +614,7 @@ impl<T: MontConfig<N>, const N: usize> MontBackend<T, N> {
         && core::mem::align_of::<Fp<Self, N>>() == 8
         && core::mem::offset_of!(Fp<Self, N>, 0) == 0;
 }
-
+#[cfg(not(feature = "xbigint-bn254"))]
 impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
     /// The modulus of the field.
     const MODULUS: crate::BigInt<N> = T::MODULUS;
@@ -890,3 +890,6 @@ mod test {
         (sign_is_positive, limbs)
     }
 }
+
+#[cfg(feature = "xbigint-bn254")]
+include!("xbigint_backend.rs");

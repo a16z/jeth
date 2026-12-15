@@ -3,10 +3,11 @@ name = "jeth-guest"
 version = "0.1.0"
 edition = "2021"
 
-# Root of its own workspace (NOT part of the jeth workspace): this package is built
-# exclusively via the `jolt` CLI for riscv64imac-unknown-none-elf with `--features
-# guest`. Keeping it out of the jeth workspace isolates guest-only feature choices
-# (alloy native-keccak) from that workspace's native host builds.
+# Root of its own workspace (NOT part of the jeth workspace). The original guest
+# uses the Jolt CLI with `--features guest`. The portable library uses
+# `--no-default-features --features portable` and lets its embedding runtime
+# supply the entry point, allocator, and device IO. Isolation keeps guest-only
+# crypto choices out of native host builds.
 #
 # The one other member, crates/native-advice, records advice natively and must run
 # the `[patch]` tables and the lockfile of the guest. Select one member per command
@@ -22,20 +23,41 @@ kzg-residue = ["jeth-core/kzg-residue"]
 # Jump fusion in the vendored interpreter's run loop: `PUSH2 JUMP`,
 # `PUSH2 JUMPI`, `ISZERO PUSH2 JUMPI` and `EQ PUSH2 JUMPI` each run as one
 # dispatch when the whole sequence succeeds. On by default;
-# `--no-default-features` drops it (name `keccak-census` and `keccak-cache` in
-# `--features` to keep the other two defaults).
+# `--no-default-features` drops it.
 push-jump-fusion = ["revm-interpreter/push-jump-fusion"]
-default = ["keccak-census", "keccak-cache", "push-jump-fusion"]
-guest = ["jeth-core/code-library"]
+default = ["keccak-census", "keccak-cache", "jolt-runtime", "push-jump-fusion"]
+guest = ["jeth-core/code-library", "jolt-runtime"]
+# Portable library entry point; select with --no-default-features.
+portable = ["jeth-core/portable", "jeth-core/code-library"]
+# The Jolt guest's runtime and inlines. `revm-interpreter/bigint-inline` routes
+# EVM MULMOD through the `jeth_mul_mod` hook in jeth-core's `bigint.rs`;
+# `revm-interpreter/jolt-byte-swap` lowers `bswap64` to Jolt's VirtualRev8W.
+# Neither instruction exists outside Jolt, so portable builds leave both off.
+jolt-runtime = [
+  "dep:jolt",
+  "dep:jolt-inlines-keccak256",
+  "dep:alloy-eip7702",
+  "alloy-primitives/native-keccak",
+  "revm-interpreter/bigint-inline",
+  "revm-interpreter/jolt-byte-swap",
+  "jeth-core/advice-tape",
+  "jeth-core/secp-inline",
+  "jeth-core/sha2-inline",
+  "jeth-core/blake2-inline",
+  "jeth-core/blake2f-inline",
+  "jeth-core/p256-inline",
+  "jeth-core/bigint-inline",
+  "jeth-core/bn254-inline",
+  "jeth-core/bls12-381-inline",
+  "jeth-core/guest-instrument",
+]
 # Keccak census: per-call counters + `keccak[phase]` println lines in the
 # normal `jeth trace` output (the `perms=` count is a campaign gate). Only
 # hashed calls count, at about 22 to 24 rows each: a `keccak-cache` hit is
 # not counted. `--no-default-features` drops it.
 keccak-census = []
-# Bounded cache for repeated 32-/64-byte Keccak inputs. Misses add work. On by
-# default in the proven and the `compute_advice` build; `--no-default-features`
-# drops it (name `keccak-census` and `push-jump-fusion` in `--features` to keep
-# the other two defaults).
+# Bounded cache for repeated 32-/64-byte Keccak inputs (Jolt runtime only). Misses
+# add work. On by default; `--no-default-features` drops it.
 keccak-cache = ["dep:fixed-cache"]
 # Per-transaction cycle markers (drives `jeth txprofile`).
 pertx = ["jeth-core/pertx-markers"]
@@ -47,19 +69,20 @@ compute_advice = ["jeth-core/compute_advice"]
 
 [dependencies]
 fixed-cache = { version = "0.1.11", default-features = false, optional = true }
-jolt = { package = "jolt-sdk", git = "https://github.com/a16z/jolt", rev = "8e536f199735ac8187156aa589ed1387722a079a" }
-jolt-inlines-keccak256 = { git = "https://github.com/a16z/jolt", rev = "8e536f199735ac8187156aa589ed1387722a079a", default-features = false }
+jolt = { package = "jolt-sdk", git = "https://github.com/a16z/jolt", rev = "8e536f199735ac8187156aa589ed1387722a079a", optional = true }
+jolt-inlines-keccak256 = { git = "https://github.com/a16z/jolt", rev = "8e536f199735ac8187156aa589ed1387722a079a", default-features = false, optional = true }
 
-jeth-core = { path = "../core", features = ["secp-inline", "sha2-inline", "blake2-inline", "blake2f-inline", "p256-inline", "bigint-inline", "bn254-inline", "bls12-381-inline", "guest-instrument"] }
-# Direct dependency only to reach the vendored crate's features (always on, like
-# the jeth-core inline features above). `bigint-inline`: EVM MULMOD through the
-# `jeth_mul_mod` hook in jeth-core's `bigint.rs`. `jolt-byte-swap`: `bswap64`
-# through Jolt's VirtualRev8W instruction.
-revm-interpreter = { version = "35.0.1", default-features = false, features = ["bigint-inline", "jolt-byte-swap"] }
+jeth-core = { path = "../core", default-features = false }
+alloy-eip7702 = { version = "0.6.3", default-features = false, features = [
+  "jolt-inline",
+], optional = true }
+# Direct dependency only to reach the vendored crate's features: `jolt-runtime`
+# turns on `bigint-inline` and `jolt-byte-swap`, `push-jump-fusion` its namesake.
+revm-interpreter = { version = "35.0.1", default-features = false }
 
 # `native-keccak` routes every alloy keccak256 call (trie hashing, tx hashing, EVM
 # KECCAK256 opcode, address derivation) to our `native_keccak256` shim → Jolt inline.
-alloy-primitives = { version = "1.5", default-features = false, features = ["native-keccak"] }
+alloy-primitives = { version = "1.5", default-features = false }
 
 # once_cell(critical-section) inside reth-primitives-traits needs a provider on
 # bare metal; the Jolt guest is single-hart with no interrupts → no-op impl.
@@ -123,5 +146,6 @@ bench = false
 [[bin]]
 name = "jeth-guest"
 path = "src/main.rs"
+required-features = ["jolt-runtime"]
 test = false
 bench = false

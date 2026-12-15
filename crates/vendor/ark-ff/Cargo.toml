@@ -102,6 +102,7 @@ asm = []
 default = []
 jolt-bn254-inline = ["dep:jeth-inlines-bn254"]
 jolt-bls12-381-inline = ["dep:jeth-inlines-bls12-381"]
+xbigint-bn254 = []
 parallel = [
     "std",
     "rayon",

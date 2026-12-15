@@ -1,0 +1,10 @@
+{
+  "ram_start": 2147483648,
+  "stack_size": 33554432,
+  "stack_canary_size": 128,
+  "heap_capacity": 1610612736,
+  "advice_start": 2080374784,
+  "advice_length": 33554432,
+  "output_start": 2113929216,
+  "output_size": 80
+}

@@ -56,3 +56,10 @@ pub mod prelude {
     };
     pub use ark_std::UniformRand;
 }
+
+#[cfg(all(feature = "xbigint-bn254", any(target_arch = "riscv64", feature = "std")))]
+mod xbigint_bn254;
+
+#[cfg(all(feature = "xbigint-bn254", feature = "std", not(target_arch = "riscv64")))]
+#[doc(hidden)]
+pub use xbigint_bn254::{with_xbigint_bn254_model, XbigintBn254Counts};

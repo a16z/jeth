@@ -11,7 +11,7 @@
 //! KEEP IN SYNC with the size constants in `crates/host/src/trace.rs`; its test
 //! `guest_attributes_declare_the_host_memory_config` compares the two files.
 
-#![cfg_attr(feature = "guest", no_std)]
+#![cfg_attr(any(feature = "guest", feature = "portable"), no_std)]
 
 extern crate alloc;
 
@@ -24,8 +24,21 @@ mod keccak;
 mod keccak_cache;
 #[cfg(feature = "guest")]
 mod mem;
+#[cfg(feature = "guest")]
+mod word;
 
+#[cfg(feature = "jolt-runtime")]
 use jeth_core::{BlockInput, ValidationResult};
+
+/// Validate JEF input with direct witness lookup and the selected cryptography.
+/// The input backing allocation must remain valid throughout validation.
+#[cfg(feature = "portable")]
+pub fn validate_portable(bytes: &'static [u8]) -> jeth_core::ValidationResult {
+    let input = jeth_core::decode_container(bytes).expect("JEF input");
+    let recovered =
+        jeth_core::recover_block(input.block, input.signers).expect("signature verification");
+    jeth_core::validate_recovered(recovered, input.witness).expect("stateless validation")
+}
 
 #[cfg(all(feature = "guest", feature = "keccak-census"))]
 fn keccak_stats(label: &str) {
@@ -40,9 +53,13 @@ fn keccak_stats(label: &str) {
         );
     }
 }
-#[cfg(not(all(feature = "guest", feature = "keccak-census")))]
+#[cfg(all(
+    feature = "jolt-runtime",
+    not(all(feature = "guest", feature = "keccak-census"))
+))]
 fn keccak_stats(_label: &str) {}
 
+#[cfg(feature = "jolt-runtime")]
 fn run_validation(bytes: &[u8]) -> ValidationResult {
     // Advice-tape alignment sentinel: panics immediately on a missing tape or
     // mismatched compute/proven ELF pair (~6 rows).
@@ -77,6 +94,7 @@ fn run_validation(bytes: &[u8]) -> ValidationResult {
 }
 
 /// Standard path: JEF arrives as committed input, borrowed from the input region.
+#[cfg(feature = "jolt-runtime")]
 #[jolt::provable(
     max_input_size = 16777216,   // `DEFAULT_INPUT_SIZE` in crates/host/src/trace.rs
     max_output_size = 4096,
@@ -90,6 +108,7 @@ fn validate_block(input: &[u8]) -> ValidationResult {
 /// The same validation with a 128 MiB committed-input region, for inputs above
 /// `validate_block`'s limit. The host builds it only on `--large-input`, never
 /// by input size.
+#[cfg(feature = "jolt-runtime")]
 #[jolt::provable(
     max_input_size = 134217728,
     max_output_size = 4096,
@@ -105,6 +124,7 @@ fn validate_block_128m(input: &[u8]) -> ValidationResult {
 /// for the witness because the guest verifies it against the parent state root
 /// (and the block/pubkeys against the header hash + signatures) regardless of
 /// which stream carried the bytes.
+#[cfg(feature = "jolt-runtime")]
 #[jolt::provable(
     max_input_size = 4096,
     max_output_size = 4096,
@@ -125,6 +145,7 @@ fn validate_block_advice(input: jolt::TrustedAdvice<&[u8]>) -> ValidationResult 
 ///
 /// Blob layout: u32 LE state-digest count, then that many 32-byte digests,
 /// then 32-byte code hashes for every witness code entry.
+#[cfg(feature = "jolt-runtime")]
 #[jolt::provable(
     max_input_size = 134217728,
     max_output_size = 4096,
@@ -189,7 +210,7 @@ pub static mut KECCAK_UNALIGNED: u64 = 0;
 #[no_mangle]
 #[inline(never)]
 pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: *mut u8) {
-    #[cfg(feature = "keccak-cache")]
+    #[cfg(all(feature = "guest", feature = "keccak-cache"))]
     if len == 32 || len == 64 {
         // SAFETY: inherited from this native-keccak entry point's input contract.
         let input = core::slice::from_raw_parts(bytes, len);
@@ -224,7 +245,7 @@ pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: 
 #[cfg(feature = "guest")]
 #[inline(always)]
 unsafe fn keccak_uncached(bytes: *const u8, len: usize, output: *mut u8) {
-    #[cfg(feature = "keccak-census")]
+    #[cfg(all(feature = "guest", feature = "keccak-census"))]
     {
         KECCAK_CALLS += 1;
         KECCAK_BYTES += len as u64;
