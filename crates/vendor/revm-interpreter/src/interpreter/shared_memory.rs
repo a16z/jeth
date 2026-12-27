@@ -84,7 +84,11 @@ impl MemoryTr for SharedMemory {
 
     #[inline(always)]
     fn get_u256_global(&self, offset: usize) -> U256 {
-        let buf = self.buffer().borrow();
+        let buf = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
         let end = offset
             .checked_add(32)
             .expect("global memory offset overflow");
@@ -895,6 +899,14 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn get_u256_global_checks_bounds_and_borrow() {
+        let invalid = SharedMemory::invalid();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&invalid, 0)
+            }))
+            .is_err()
+        );
+
         let empty = SharedMemory::new();
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

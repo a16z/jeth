@@ -5,7 +5,6 @@ use crate::{
     CallInput, InstructionResult,
 };
 use context_interface::Host;
-use core::ptr;
 use primitives::{B256, KECCAK_EMPTY, U256};
 
 use crate::{InstructionContext, Ip};
@@ -109,9 +108,9 @@ pub fn codecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
 #[inline(always)]
 pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
-    mut context: InstructionContext<'_, H, WIRE>,
+    context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let mut interpreter = context.interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, CALLDATALOAD);
     if !interpreter.stack.has_items(1) {
         return interpreter.halt_underflow();
@@ -119,7 +118,8 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     // SAFETY: `has_items(1)` checked above.
     let offset_word = unsafe { interpreter.stack.peek_unchecked(0) };
     let offset = as_usize_saturated!(*offset_word);
-    let val = match interpreter.input.input() {
+    let input = interpreter.input.input();
+    let val = match input {
         CallInput::Bytes(bytes) => {
             let len = bytes.len();
             if offset >= len {
@@ -127,7 +127,13 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             } else if len - offset >= 32 {
                 crate::interpreter::words::read_u256_be(bytes.as_ref(), offset)
             } else {
-                return calldataload_partial(ip, context, offset);
+                return calldataload_partial(
+                    ip,
+                    input,
+                    interpreter.memory,
+                    interpreter.stack,
+                    offset,
+                );
             }
         }
         CallInput::SharedBuffer(range) => {
@@ -137,7 +143,13 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             } else if len - offset >= 32 {
                 interpreter.memory.get_u256_global(range.start + offset)
             } else {
-                return calldataload_partial(ip, context, offset);
+                return calldataload_partial(
+                    ip,
+                    input,
+                    interpreter.memory,
+                    interpreter.stack,
+                    offset,
+                );
             }
         }
     };
@@ -149,21 +161,21 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
 
 #[cold]
 #[inline(never)]
-fn calldataload_partial<WIRE: InterpreterTypes, H: ?Sized>(
+fn calldataload_partial<M: MemoryTr, S: StackTr>(
     ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
+    input: &CallInput,
+    memory: &M,
+    stack: &mut S,
     offset: usize,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
     let mut word = B256::ZERO;
-    let input = interpreter.input.input();
-    let input_len = input.len();
-    let input = &*input.as_bytes_memory(interpreter.memory);
-    let count = 32.min(input_len - offset);
-    // SAFETY: `offset < input_len` was checked by the caller and `count <= 32`.
-    unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
+    let bytes = input.as_bytes_memory(memory);
+    if let Some(tail) = bytes.get(offset..) {
+        let count = 32.min(tail.len());
+        word[..count].copy_from_slice(&tail[..count]);
+    }
     // SAFETY: caller checked `has_items(1)`.
-    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
+    let ([], top) = unsafe { stack.popn_top_unchecked::<0>() };
     *top = word.into();
     ip
 }
@@ -293,4 +305,98 @@ pub fn gas<WIRE: InterpreterTypes, H: ?Sized>(
     let remaining = interpreter.gas.remaining();
     push!(interpreter, U256::from(remaining));
     ip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        host::DummyHost,
+        instructions::instruction_table,
+        interpreter::{ExtBytecode, HostPtr, ReturnDataImpl, RuntimeFlags, SharedMemory, Stack},
+        Gas, Interpreter, InterpreterAction,
+    };
+    use bytecode::{opcode::*, Bytecode};
+    use core::cell::Cell;
+    use primitives::{hardfork::SpecId, Address, Bytes};
+
+    struct AlternatingInputs {
+        first: CallInput,
+        second: CallInput,
+        calls: Cell<usize>,
+    }
+
+    impl InputsTr for AlternatingInputs {
+        fn target_address(&self) -> Address {
+            Address::ZERO
+        }
+        fn bytecode_address(&self) -> Option<&Address> {
+            None
+        }
+        fn caller_address(&self) -> Address {
+            Address::ZERO
+        }
+        fn input(&self) -> &CallInput {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n == 0 {
+                &self.first
+            } else {
+                &self.second
+            }
+        }
+        fn call_value(&self) -> U256 {
+            U256::ZERO
+        }
+    }
+
+    struct AlternatingWire;
+
+    impl InterpreterTypes for AlternatingWire {
+        type Stack = Stack;
+        type Memory = SharedMemory;
+        type Bytecode = ExtBytecode;
+        type ReturnData = ReturnDataImpl;
+        type Input = AlternatingInputs;
+        type RuntimeFlag = RuntimeFlags;
+        type Extend = ();
+        type Output = InterpreterAction;
+    }
+
+    #[test]
+    fn calldataload_partial_uses_single_input_borrow() {
+        let mut interpreter = Interpreter::<AlternatingWire> {
+            bytecode: ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                CALLDATALOAD,
+                STOP,
+            ]))),
+            gas: Gas::new(100),
+            stack: Stack::new(),
+            return_data: ReturnDataImpl::default(),
+            memory: SharedMemory::new(),
+            input: AlternatingInputs {
+                first: CallInput::Bytes(Bytes::from_static(&[0xab, 0xcd])),
+                second: CallInput::Bytes(Bytes::new()),
+                calls: Cell::new(0),
+            },
+            runtime_flag: RuntimeFlags {
+                is_static: false,
+                spec_id: SpecId::AMSTERDAM,
+            },
+            extend: (),
+            #[cfg(feature = "push-jump-fusion")]
+            fuse_push_jumps: 0,
+            host: HostPtr::null(),
+        };
+        assert!(interpreter.stack.push(U256::from(1)));
+
+        let table = instruction_table::<AlternatingWire, DummyHost>();
+        let action = interpreter.run_plain(&table, &mut DummyHost::default());
+
+        assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
+        assert_eq!(interpreter.input.calls.get(), 1);
+        let mut expected = [0_u8; 32];
+        expected[0] = 0xcd;
+        assert_eq!(interpreter.stack.data(), &[U256::from_be_bytes(expected)]);
+    }
 }
