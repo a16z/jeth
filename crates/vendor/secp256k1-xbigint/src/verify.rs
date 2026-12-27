@@ -1,5 +1,5 @@
-use crate::arithmetic::{canonical, lt};
-use crate::{Affine, Backend, Ctx, Modulus, Phase, Signature, N, P, U256, ZERO};
+use crate::arithmetic::{canonical, lt_n, lt_p};
+use crate::{Affine, Backend, Ctx, Modulus, Phase, Signature, N, U256};
 
 /// Whether `(r, s)` is an ECDSA signature of the hash `z` under the public
 /// key `(x, y)`; `v` is ignored. Rejects `r` or `s` outside `[1, N)`, a key
@@ -9,7 +9,7 @@ use crate::{Affine, Backend, Ctx, Modulus, Phase, Signature, N, P, U256, ZERO};
 pub fn verify<B: Backend>(backend: &mut B, key: &[U256; 2], signature: &Signature) -> bool {
     let Signature { z, r, s, .. } = *signature;
     let [x, y] = *key;
-    if r == ZERO || !lt(&r, &N) || s == ZERO || !lt(&s, &N) || !lt(&x, &P) || !lt(&y, &P) {
+    if r.is_zero() || !lt_n(&r) || s.is_zero() || !lt_n(&s) || !lt_p(&x) || !lt_p(&y) {
         return false;
     }
     let mut f = Ctx { backend };

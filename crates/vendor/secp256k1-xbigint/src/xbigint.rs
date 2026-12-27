@@ -16,10 +16,45 @@ impl Backend for Precompile {
     }
 
     #[inline(always)]
+    fn mul_into<'a>(
+        &mut self,
+        modulus: Modulus,
+        a: &U256,
+        b: &U256,
+        out: &'a mut MaybeUninit<U256>,
+    ) -> &'a mut U256 {
+        match modulus {
+            Modulus::Base => mulmod_into::<MULMOD_P>(a, b, out),
+            Modulus::Order => mulmod_into::<MULMOD_N>(a, b, out),
+        }
+    }
+
+    #[inline(always)]
+    fn mul_into_slot(&mut self, modulus: Modulus, a: &U256, b: &U256, out: &mut U256) {
+        match modulus {
+            Modulus::Base => mulmod_into_slot::<MULMOD_P>(a, b, out),
+            Modulus::Order => mulmod_into_slot::<MULMOD_N>(a, b, out),
+        }
+    }
+
+    #[inline(always)]
     fn inv(&mut self, modulus: Modulus, b: &U256) -> U256 {
         match modulus {
             Modulus::Base => invmod_p(b),
             Modulus::Order => invmod_n(b),
+        }
+    }
+
+    #[inline(always)]
+    fn inv_into<'a>(
+        &mut self,
+        modulus: Modulus,
+        b: &U256,
+        out: &'a mut MaybeUninit<U256>,
+    ) -> &'a mut U256 {
+        match modulus {
+            Modulus::Base => invmod_into::<INVMOD_P>(b, out),
+            Modulus::Order => invmod_into::<INVMOD_N>(b, out),
         }
     }
 }
@@ -51,33 +86,62 @@ pub fn invmod_n(b: &U256) -> U256 {
 #[inline(always)]
 fn mulmod<const WORD: u32>(a: &U256, b: &U256) -> U256 {
     let mut result = MaybeUninit::uninit();
-    // SAFETY: MULMOD reads the two aligned inputs and writes every limb of result.
+    *mulmod_into::<WORD>(a, b, &mut result)
+}
+
+#[inline(always)]
+fn mulmod_into<'a, const WORD: u32>(
+    a: &U256,
+    b: &U256,
+    out: &'a mut MaybeUninit<U256>,
+) -> &'a mut U256 {
+    // SAFETY: MULMOD reads the two 8-byte-aligned inputs and writes every limb of out.
     unsafe {
         asm!(
             ".word {word}",
             word = const WORD,
             in("a0") a,
             in("a1") b,
-            in("a2") result.as_mut_ptr(),
+            in("a2") out.as_mut_ptr(),
             options(nostack),
         );
-        result.assume_init()
+        out.assume_init_mut()
+    }
+}
+
+#[inline(always)]
+fn mulmod_into_slot<const WORD: u32>(a: &U256, b: &U256, out: &mut U256) {
+    // SAFETY: MULMOD reads the two 8-byte-aligned inputs and writes every limb of out.
+    unsafe {
+        asm!(
+            ".word {word}",
+            word = const WORD,
+            in("a0") a,
+            in("a1") b,
+            in("a2") core::ptr::from_mut(out),
+            options(nostack),
+        );
     }
 }
 
 #[inline(always)]
 fn invmod<const WORD: u32>(b: &U256) -> U256 {
     let mut result = MaybeUninit::uninit();
-    // SAFETY: INVMOD reads the aligned input and writes every limb of result.
+    *invmod_into::<WORD>(b, &mut result)
+}
+
+#[inline(always)]
+fn invmod_into<'a, const WORD: u32>(b: &U256, out: &'a mut MaybeUninit<U256>) -> &'a mut U256 {
+    // SAFETY: INVMOD reads the 8-byte-aligned input and writes every limb of out.
     // A zero divisor stops the trace before the result is read.
     unsafe {
         asm!(
             ".word {word}",
             word = const WORD,
             in("a0") b,
-            in("a1") result.as_mut_ptr(),
+            in("a1") out.as_mut_ptr(),
             options(nostack),
         );
-        result.assume_init()
+        out.assume_init_mut()
     }
 }
