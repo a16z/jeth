@@ -154,12 +154,12 @@ impl<'a> ContainerReader<'a> {
         let kzg_witnesses = if flags & FLAG_KZG_WITNESSES != 0 {
             reader.read_kzg_witnesses()?
         } else {
-            Vec::new()
+            crate::advice::kzg_witnesses::WitnessSection::default()
         };
         if reader.cursor != bytes.len() {
             return Err(ContainerError::InvalidLength);
         }
-        crate::advice::kzg_witnesses::load(kzg_witnesses);
+        crate::advice::kzg_witnesses::load_section(kzg_witnesses);
 
         Ok(ContainerView {
             block_rlp,
@@ -294,31 +294,33 @@ impl<'a> ContainerReader<'a> {
         Ok(records)
     }
 
-    fn read_kzg_witnesses(&mut self) -> Result<Vec<crate::advice::KzgWitness>, ContainerError> {
+    fn read_kzg_witnesses(
+        &mut self,
+    ) -> Result<crate::advice::kzg_witnesses::WitnessSection, ContainerError> {
         let count = usize::try_from(self.read_u64()?).map_err(|_| ContainerError::InvalidCount)?;
         let remaining = self.bytes.len() - self.cursor;
         if count > remaining / 8 {
             return Err(ContainerError::InvalidCount);
         }
-        let mut witnesses = Vec::with_capacity(count);
+        let mut available = Vec::new();
+        let mut roots = Vec::new();
         for _ in 0..count {
-            let available = self.read_u64()?;
-            if available > 1 {
-                return Err(ContainerError::InvalidFlags);
-            }
-            if available == 0 {
-                witnesses.push(crate::advice::KzgWitness::absent());
-                continue;
-            }
-            let mut limbs = [[0u64; 6]; 12];
-            for coord in &mut limbs {
-                for word in coord {
-                    *word = self.read_u64()?;
+            match self.read_u64()? {
+                0 => available.push(0),
+                1 => {
+                    available.push(1);
+                    let mut limbs = [[0u64; 6]; 12];
+                    for coord in &mut limbs {
+                        for word in coord {
+                            *word = self.read_u64()?;
+                        }
+                    }
+                    roots.push(limbs);
                 }
+                _ => return Err(ContainerError::InvalidFlags),
             }
-            witnesses.push(crate::advice::KzgWitness::root(limbs));
         }
-        Ok(witnesses)
+        Ok(crate::advice::kzg_witnesses::WitnessSection { available, roots })
     }
 }
 
@@ -585,7 +587,6 @@ mod tests {
         assert_eq!(crate::advice::kzg_witnesses::next(), Some(witnesses[1]));
         assert_eq!(crate::advice::kzg_witnesses::next(), None);
 
-        // Reading a flags == 0 container clears any previously queued witnesses.
         ContainerReader::read(borrowed).unwrap();
         let plain =
             ContainerWriter::write(&[0xc0], &[], &crate::ExecutionWitness::default(), 0x1000, 0)
@@ -595,13 +596,24 @@ mod tests {
         ContainerReader::read(plain_borrowed).unwrap();
         assert_eq!(crate::advice::kzg_witnesses::next(), None);
 
-        // Unknown flag bits and invalid availability values fail closed.
         let mut bad_wrapped = wrapped.clone();
         let start = bad_wrapped.len() - encoded.len();
         let header_start = start + 1 + bad_wrapped[start] as usize;
         bad_wrapped[header_start + FLAGS_OFFSET] = 1;
         assert_eq!(
             ContainerReader::read(&bad_wrapped[start..]).err(),
+            Some(ContainerError::InvalidFlags)
+        );
+
+        let mut bad_avail = wrapped.clone();
+        let first_avail = bad_avail.len() - (8 + 12 * 6 * 8 + 8);
+        assert_eq!(
+            &bad_avail[first_avail..first_avail + 8],
+            &1u64.to_le_bytes()
+        );
+        bad_avail[first_avail..first_avail + 8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(
+            ContainerReader::read(&bad_avail[start..]).err(),
             Some(ContainerError::InvalidFlags)
         );
 

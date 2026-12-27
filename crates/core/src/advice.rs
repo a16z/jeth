@@ -295,7 +295,7 @@ pub mod kzg_witnesses {
     pub const ABS_X: u64 = 0xd201_0000_0001_0000;
 
     /// `(p - x)^(-1) mod ((p^4 - p^2 + 1) / r)`, little-endian u64 limbs.
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     pub const ROOT_EXP: [u64; 20] = [
         0x4e66_2c16_110d_608f,
         0x8eab_f4a0_ee70_4cf4,
@@ -319,57 +319,94 @@ pub mod kzg_witnesses {
         0x000c_b0ed_eef3_2edd,
     ];
 
+    #[derive(Default)]
+    pub(crate) struct WitnessSection {
+        pub(crate) available: Vec<u8>,
+        pub(crate) roots: Vec<[[u64; 6]; 12]>,
+    }
+
     struct Queue {
-        entries: Vec<KzgWitness>,
+        section: WitnessSection,
         cursor: usize,
+        root_cursor: usize,
     }
 
     impl Queue {
         const fn new() -> Self {
             Self {
-                entries: Vec::new(),
+                section: WitnessSection {
+                    available: Vec::new(),
+                    roots: Vec::new(),
+                },
                 cursor: 0,
+                root_cursor: 0,
             }
         }
     }
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     extern crate std;
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     std::thread_local! {
         static QUEUE: core::cell::RefCell<Queue> = const { core::cell::RefCell::new(Queue::new()) };
     }
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     static mut QUEUE: Queue = Queue::new();
 
     fn with_queue<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
         {
             QUEUE.with_borrow_mut(f)
         }
-        #[cfg(target_arch = "riscv64")]
-        // SAFETY: the guest has one hart, no interrupts, and no reentrant access.
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        // SAFETY: the bare-metal guest has one hart, no interrupts, and no reentrant access.
         unsafe {
             f(&mut *core::ptr::addr_of_mut!(QUEUE))
         }
     }
 
+    pub(crate) fn load_section(section: WitnessSection) {
+        with_queue(|queue| {
+            queue.section = section;
+            queue.cursor = 0;
+            queue.root_cursor = 0;
+        });
+    }
+
     /// Replace the queued KZG witnesses for the upcoming block run.
     pub fn load(entries: Vec<KzgWitness>) {
-        with_queue(|queue| {
-            queue.entries = entries;
-            queue.cursor = 0;
-        });
+        let mut available = Vec::with_capacity(entries.len());
+        let mut roots = Vec::new();
+        for entry in entries {
+            match entry.available {
+                0 => available.push(0),
+                1 => {
+                    available.push(1);
+                    roots.push(entry.limbs);
+                }
+                _ => available.push(2),
+            }
+        }
+        load_section(WitnessSection { available, roots });
     }
 
     /// Pop the next queued KZG witness in call order, or `None` when none remain.
     pub fn next() -> Option<KzgWitness> {
         with_queue(|queue| {
-            let entry = queue.entries.get(queue.cursor).copied()?;
+            let available = *queue.section.available.get(queue.cursor)?;
             queue.cursor += 1;
-            Some(entry)
+            if available == 1 {
+                let limbs = queue.section.roots.get(queue.root_cursor).copied()?;
+                queue.root_cursor += 1;
+                Some(KzgWitness::root(limbs))
+            } else {
+                Some(KzgWitness {
+                    available: u64::from(available),
+                    limbs: [[0; 6]; 12],
+                })
+            }
         })
     }
 
@@ -385,7 +422,7 @@ pub mod kzg_witnesses {
         w.frobenius_map(1) * w.cyclotomic_exp([ABS_X]) * h == h.frobenius_map(6)
     }
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     pub fn compute_root(f: &Fq12) -> Option<Fq12> {
         let a = f.frobenius_map(6) * f.inverse()?;
         let g = a.frobenius_map(2) * a;
@@ -393,7 +430,7 @@ pub mod kzg_witnesses {
         check_witness(f, &w).then_some(w)
     }
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     pub fn to_limbs(w: &Fq12) -> [[u64; 6]; 12] {
         use ark_ff::PrimeField;
         let mut limbs = [[0; 6]; 12];
@@ -403,15 +440,15 @@ pub mod kzg_witnesses {
         limbs
     }
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     pub fn witness_for_miller_output(f: &Fq12) -> KzgWitness {
         compute_root(f).map_or_else(KzgWitness::absent, |w| KzgWitness::root(to_limbs(&w)))
     }
 
-    #[cfg(all(feature = "std", not(target_arch = "riscv64")))]
+    #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
     pub use host::compute_for_block;
 
-    #[cfg(all(feature = "std", not(target_arch = "riscv64")))]
+    #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
     mod host {
         use super::{std, witness_for_miller_output, KzgWitness};
         use alloc::{string::ToString, sync::Arc, vec::Vec};

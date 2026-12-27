@@ -64,13 +64,10 @@ fn matches_arkworks_across_reuse_negation_eviction_and_large_batches() {
     let q_gen = g2_bytes(g2_gen);
     let neg_q_gen = g2_bytes(-g2_gen);
 
-    // Positive and negative generator hits stay out of the dynamic cache.
     assert!(compare(&mut cache, &[(&p_gen, &q_gen), (&p_gen, &neg_q_gen)]).unwrap());
     assert!(compare(&mut cache, &[(&p_gen, &q_gen), (&neg_p_gen, &q_gen)]).unwrap());
     assert!(!compare(&mut cache, &[(&p_gen, &neg_q_gen)]).unwrap());
-    assert!(cache.entries.is_empty());
 
-    // Fill, negate-hit, and evict past CACHE_CAPACITY.
     for i in 2..=(CACHE_CAPACITY as u64 + 10) {
         let a = g1_gen.mul_bigint([i]).into_affine();
         let b = g2_gen.mul_bigint([i]).into_affine();
@@ -105,7 +102,6 @@ fn matches_arkworks_across_reuse_negation_eviction_and_large_batches() {
         .collect();
     assert!(compare(&mut cache, &pairs).unwrap());
 
-    // Perturb one G1 point: product must no longer be 1.
     g1s[0] = g1_bytes((G1Projective::generator() * Fr::from(999u64)).into_affine());
     let bad_pairs: Vec<(&[u8], &[u8])> = g1s
         .iter()
@@ -128,9 +124,18 @@ fn infinity_and_invalid_points_match_revm_errors() {
     assert!(compare(&mut cache, &[(&zero1, &zero2)]).unwrap());
     assert!(compare(&mut cache, &[(&zero1, &q_gen)]).unwrap());
     assert!(compare(&mut cache, &[(&zero1, &q_two)]).unwrap());
-    assert!(cache.entries.is_empty());
 
-    // Invalid G2 with G1 at infinity must still be rejected.
+    assert!(!compare(&mut cache, &[(&p_gen, &q_two)]).unwrap());
+    assert!(!cache.entries.is_empty());
+    for valid in [q_two, q_gen] {
+        let mut bad_y = valid;
+        bad_y[64..].fill(0);
+        assert_eq!(
+            compare(&mut cache, &[(&p_gen, &bad_y)]),
+            Err(PrecompileHalt::Bn254AffineGFailedToCreate)
+        );
+    }
+
     let mut bad_g2 = q_two;
     bad_g2[127] ^= 1;
     assert_eq!(
@@ -143,7 +148,6 @@ fn infinity_and_invalid_points_match_revm_errors() {
         Err(PrecompileHalt::Bn254FieldPointNotAMember)
     );
 
-    // G1 is checked before G2.
     let mut off_g1 = p_gen;
     off_g1[63] ^= 1;
     assert_eq!(

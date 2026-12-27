@@ -1,8 +1,7 @@
 //! BN254 G1 addition and scalar multiplication (EIP-196) on Xbigint slot 4.
 //!
-//! Points stay affine because `INVMOD` costs one instruction, like `MULMOD`:
-//! a doubling costs one inverse and five products, an addition one inverse and
-//! three. Scalar multiplication splits the scalar with the GLV endomorphism
+//! Points stay affine because `INVMOD` costs one instruction, like `MULMOD`.
+//! Scalar multiplication splits the scalar with the GLV endomorphism
 //! `λ·(x, y) = (β·x, y)` and runs one width-5 wNAF ladder over both halves.
 //!
 //! Parsing follows REVM's Arkworks backend exactly: each coordinate must be

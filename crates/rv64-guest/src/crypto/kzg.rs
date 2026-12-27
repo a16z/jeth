@@ -241,12 +241,18 @@ fn read_g1(bytes: &[u8; 48]) -> Option<G1Affine> {
 }
 
 /// Writes the signed width-`W` NAF of a GLV half `< 2^128` into `digits` (LSB first).
-/// Returns `false` if the half exceeds 128 bits.
-fn signed_wnaf(positive: bool, scalar: Fr, digits: &mut [i8; DIGITS]) -> bool {
+///
+/// For the pinned `ark-bls12-381` 0.5.0 basis `((x², 1), (-1, x² - 1))` with
+/// `x² < 2^127.44` and `0 <= k < r = x^4 - x^2 + 1`, `GLVConfig::scalar_decomposition`
+/// yields `beta_2 = 0`, `|k_1| <= x² / 2 + 1 < 2^127`, and `|k_2| <= x² - 1 < 2^128`,
+/// so limbs 2 and 3 of both halves are always zero.
+fn signed_wnaf(positive: bool, scalar: Fr, digits: &mut [i8; DIGITS]) {
     let limbs = scalar.into_bigint().0;
-    if (limbs[2] | limbs[3]) != 0 {
-        return false;
-    }
+    assert_eq!(
+        limbs[2] | limbs[3],
+        0,
+        "BLS12-381 GLV half exceeds 128 bits"
+    );
     let k = u128::from(limbs[0]) | (u128::from(limbs[1]) << 64);
     let bits = |position: usize, count: usize| -> i32 {
         if position >= 128 {
@@ -269,7 +275,6 @@ fn signed_wnaf(positive: bool, scalar: Fr, digits: &mut [i8; DIGITS]) -> bool {
         digits[bit] = (if positive { word } else { -word }) as i8;
         bit += now;
     }
-    true
 }
 
 /// Computes `commitment + [z]·proof − [y]·G₁` in one 4-way 128-bit GLV wNAF loop.
@@ -287,19 +292,13 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
 
     if has_proof {
         let ((s0, k0), (s1, k1)) = g1::Config::scalar_decomposition(z);
-        if !signed_wnaf(s0, k0, &mut d_p0) || !signed_wnaf(s1, k1, &mut d_p1) {
-            let sum = commitment.into_group() + proof.mul_bigint(z.into_bigint())
-                - G1Affine::generator().mul_bigint(y.into_bigint());
-            return sum.into_affine();
-        }
+        signed_wnaf(s0, k0, &mut d_p0);
+        signed_wnaf(s1, k1, &mut d_p1);
     }
     if has_gen {
         let ((s0, k0), (s1, k1)) = g1::Config::scalar_decomposition(-y);
-        if !signed_wnaf(s0, k0, &mut d_g0) || !signed_wnaf(s1, k1, &mut d_g1) {
-            let sum = commitment.into_group() + proof.mul_bigint(z.into_bigint())
-                - G1Affine::generator().mul_bigint(y.into_bigint());
-            return sum.into_affine();
-        }
+        signed_wnaf(s0, k0, &mut d_g0);
+        signed_wnaf(s1, k1, &mut d_g1);
     }
 
     let (proof_odd, endo_proof_odd) = if has_proof {
