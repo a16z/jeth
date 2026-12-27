@@ -246,19 +246,18 @@ impl Stack {
         }
     }
 
-    /// Returns the stack depth in bytes (`top - base`).
     #[inline(always)]
     pub(crate) fn byte_len(&self) -> usize {
         self.top as usize - self.base as usize
     }
 
-    /// Returns remaining free capacity in bytes (`end - top`).
     #[inline(always)]
     pub(crate) fn spare_bytes(&self) -> usize {
         self.end as usize - self.top as usize
     }
 
-    /// Returns `true` when at least `n` words are on the stack.
+    /// Guarantees that at least `n` initialized elements lie in `[base, top)` so
+    /// unchecked reads, pops, and discards stay in bounds.
     #[inline(always)]
     pub(crate) fn has_items(&self, n: usize) -> bool {
         if n == 0 {
@@ -618,10 +617,10 @@ mod tests {
 
     fn run(f: impl FnOnce(&mut Stack)) {
         let mut stack = Stack::new();
-        // Fill capacity with non-zero values
-        unsafe {
-            core::slice::from_raw_parts_mut(stack.base, STACK_LIMIT).fill(U256::MAX);
+        for _ in 0..STACK_LIMIT {
+            assert!(stack.push(U256::MAX));
         }
+        stack.clear();
         f(&mut stack);
     }
 

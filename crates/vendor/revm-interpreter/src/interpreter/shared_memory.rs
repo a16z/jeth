@@ -84,12 +84,16 @@ impl MemoryTr for SharedMemory {
 
     #[inline(always)]
     fn get_u256_global(&self, offset: usize) -> U256 {
-        // SAFETY: same no-live-RefMut invariant as `context_bytes`; caller ensures
-        // `offset + 32 <= buf.len()`.
-        unsafe {
-            let buf = &*self.buffer().as_ptr();
-            super::words::read_u256_be(buf, offset)
-        }
+        let buf = self.buffer().borrow();
+        let end = offset
+            .checked_add(32)
+            .expect("global memory offset overflow");
+        assert!(
+            end <= buf.len(),
+            "global memory read out of bounds: {offset}..{end} exceeds {}",
+            buf.len()
+        );
+        super::words::read_u256_be(&buf, offset)
     }
 
     #[inline(always)]
@@ -886,5 +890,40 @@ mod tests {
         assert_eq!(sm1.buffer_ref().len(), 32);
         assert_eq!(sm1.len(), 32);
         assert_eq!(sm1.buffer_ref().get(0..32), Some(&[0_u8; 32] as &[u8]));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn get_u256_global_checks_bounds_and_borrow() {
+        let empty = SharedMemory::new();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&empty, 0)
+            }))
+            .is_err()
+        );
+
+        let mut short = SharedMemory::new();
+        short.resize(32);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, 1)
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, usize::MAX)
+            }))
+            .is_err()
+        );
+
+        let _mut_guard = short.buffer_ref_mut();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, 0)
+            }))
+            .is_err()
+        );
     }
 }

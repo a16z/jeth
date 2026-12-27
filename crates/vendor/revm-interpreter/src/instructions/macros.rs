@@ -192,6 +192,7 @@ macro_rules! popn_top {
         if !$interpreter.stack.has_items(1 + $crate::_count!($($x)*)) {
             return $interpreter.halt_underflow();
         }
+        // SAFETY: `has_items(1 + POPN)` checked directly above.
         let ([$( $x ),*], $top) = unsafe { $interpreter.stack.popn_top_unchecked() };
     };
 }

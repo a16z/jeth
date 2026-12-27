@@ -196,7 +196,8 @@ pub trait StackTr {
     /// Returns stack length.
     fn len(&self) -> usize;
 
-    /// Returns `true` when at least `n` items are on the stack.
+    /// Returns `true` when at least `n` initialized elements sit on the stack,
+    /// satisfying the depth precondition for unchecked peeks, pops, and discards.
     #[inline]
     fn has_items(&self, n: usize) -> bool {
         self.len() >= n
@@ -253,7 +254,7 @@ pub trait StackTr {
     /// Caller must ensure `self.has_items(POPN + 1)`.
     #[inline]
     unsafe fn popn_top_unchecked<const POPN: usize>(&mut self) -> ([U256; POPN], &mut U256) {
-        self.popn_top().unwrap_unchecked()
+        self.popn_top().expect("stack underflow")
     }
 
     /// Peeks the `n`-th item from the top (0 = top) without bounds checks.
@@ -264,7 +265,8 @@ pub trait StackTr {
     #[inline]
     unsafe fn peek_unchecked(&self, n: usize) -> &U256 {
         let data = self.data();
-        data.get_unchecked(data.len() - 1 - n)
+        let idx = data.len().checked_sub(1 + n).expect("stack underflow");
+        &data[idx]
     }
 
     /// Returns top value from the stack.

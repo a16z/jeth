@@ -70,8 +70,9 @@ pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     if !crate::interpreter::memory_fits_word(&interpreter.gas, &interpreter.memory, offset) {
         return mstore_resize(ip, context, offset);
     }
-    // SAFETY: `has_items(2)` checked above and the stack has not been modified.
-    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    let Some([_, value]) = interpreter.stack.popn::<2>() else {
+        return interpreter.halt_underflow();
+    };
     interpreter.memory.set_u256(offset, value);
     ip
 }
@@ -84,8 +85,9 @@ fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     offset: usize,
 ) -> Ip {
     let (interpreter, host) = context.split();
-    // SAFETY: caller checked `has_items(2)`.
-    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    let Some([_, value]) = interpreter.stack.popn::<2>() else {
+        return interpreter.halt_underflow();
+    };
     resize_memory!(interpreter, host.gas_params(), offset, 32);
     interpreter.memory.set_u256(offset, value);
     ip
@@ -114,8 +116,9 @@ pub fn mstore8<WIRE: InterpreterTypes, H: Host + ?Sized>(
     if !crate::interpreter::memory_fits_byte(&interpreter.gas, &interpreter.memory, offset) {
         return mstore8_resize(ip, context, offset);
     }
-    // SAFETY: `has_items(2)` checked above and the stack has not been modified.
-    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    let Some([_, value]) = interpreter.stack.popn::<2>() else {
+        return interpreter.halt_underflow();
+    };
     interpreter.memory.set(offset, &[value.byte(0)]);
     ip
 }
@@ -128,8 +131,9 @@ fn mstore8_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     offset: usize,
 ) -> Ip {
     let (interpreter, host) = context.split();
-    // SAFETY: caller checked `stack.len() >= 2`.
-    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    let Some([_, value]) = interpreter.stack.popn::<2>() else {
+        return interpreter.halt_underflow();
+    };
     resize_memory!(interpreter, host.gas_params(), offset, 1);
     interpreter.memory.set(offset, &[value.byte(0)]);
     ip

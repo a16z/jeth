@@ -644,6 +644,7 @@ fn test_with_host_survives_interpreter_replace_and_swap() {
     assert_eq!(interp2.stack.data(), &[U256::from(1)]);
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn test_with_host_restores_interpreter_on_unwind() {
     use primitives::U256;
@@ -658,4 +659,87 @@ fn test_with_host_restores_interpreter_on_unwind() {
     }));
     assert!(res.is_err());
     assert_eq!(interp.stack.data(), &[U256::from(99)]);
+}
+
+#[test]
+fn test_mstore_and_mstore8_high_limb_offset_invalid_operand_oog() {
+    use crate::{host::DummyHost, instructions::instruction_table};
+    use bytecode::{opcode::*, Bytecode};
+    use primitives::{Bytes, U256};
+
+    let table = instruction_table::<EthInterpreter, DummyHost>();
+    let offset = U256::from(1u128 << 64);
+
+    for op in [MSTORE, MSTORE8] {
+        let mut interpreter = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(&[op, STOP]))),
+            InputsImpl::default(),
+            false,
+            SpecId::default(),
+            100_000,
+        );
+        assert!(interpreter.stack.push(U256::from(0x42)));
+        assert!(interpreter.stack.push(offset));
+
+        let action = interpreter.run_plain(&table, &mut DummyHost::default());
+        assert_eq!(
+            action.instruction_result(),
+            Some(InstructionResult::InvalidOperandOOG)
+        );
+        assert!(interpreter.stack.is_empty());
+        assert_eq!(interpreter.memory.len(), 0);
+    }
+}
+
+#[test]
+fn test_memory_boundary_oog_without_writes() {
+    use crate::{host::DummyHost, instructions::instruction_table};
+    use bytecode::{opcode::*, Bytecode};
+    use primitives::{Bytes, U256};
+
+    let table = instruction_table::<EthInterpreter, DummyHost>();
+    let sentinel = U256::from_be_bytes([0xA5; 32]);
+
+    // First MSTORE at 0 costs 3 (static) + 3 (1 word expansion) = 6 gas.
+    // Leaving 3 more gas (9 total) gives only static gas for the second op.
+    let run_after_one_word = |second_op: u8, stack_args: &[U256]| {
+        let mut interpreter = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(&[
+                MSTORE, second_op, STOP,
+            ]))),
+            InputsImpl::default(),
+            false,
+            SpecId::default(),
+            9,
+        );
+        for &arg in stack_args {
+            assert!(interpreter.stack.push(arg));
+        }
+        assert!(interpreter.stack.push(sentinel));
+        assert!(interpreter.stack.push(U256::ZERO));
+        let action = interpreter.run_plain(&table, &mut DummyHost::default());
+        (action, interpreter)
+    };
+
+    let (action, interp) = run_after_one_word(MLOAD, &[U256::from(1)]);
+    assert_eq!(action.instruction_result(), Some(InstructionResult::MemoryOOG));
+    assert_eq!(interp.memory.len(), 32);
+
+    let (action, interp) = run_after_one_word(MSTORE, &[U256::MAX, U256::from(1)]);
+    assert_eq!(action.instruction_result(), Some(InstructionResult::MemoryOOG));
+    assert_eq!(interp.memory.len(), 32);
+    assert_eq!(&*interp.memory.slice_len(0, 32), &[0xA5; 32]);
+
+    let (action, interp) = run_after_one_word(MSTORE8, &[U256::from(0xFF), U256::from(32)]);
+    assert_eq!(action.instruction_result(), Some(InstructionResult::MemoryOOG));
+    assert_eq!(interp.memory.len(), 32);
+    assert_eq!(&*interp.memory.slice_len(0, 32), &[0xA5; 32]);
+
+    // In-bounds final byte/word within the already-paid word still succeed with 3 gas.
+    let (action, interp) = run_after_one_word(MSTORE8, &[U256::from(0x11), U256::from(31)]);
+    assert_eq!(action.instruction_result(), Some(InstructionResult::Stop));
+    assert_eq!(interp.memory.len(), 32);
+    assert_eq!(interp.memory.get_byte(31), 0x11);
 }
