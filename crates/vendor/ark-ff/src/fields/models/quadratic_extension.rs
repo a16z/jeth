@@ -159,6 +159,48 @@ impl<P: QuadExtConfig> QuadExtField<P> {
         self.c0 *= element;
         self.c1 *= element;
     }
+
+    #[inline(always)]
+    pub(crate) fn add_ref(&self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_add(self, other);
+        }
+        Self::new(self.c0 + &other.c0, self.c1 + &other.c1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub_ref(&self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_sub(self, other);
+        }
+        Self::new(self.c0 - &other.c0, self.c1 - &other.c1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mul_ref(&self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_mul(self, other);
+        }
+        if Self::extension_degree() == 2 {
+            let mut result = *self;
+            result.mul_assign(other);
+            result
+        } else {
+            let v0 = self.c0 * &other.c0;
+            let mut v1 = self.c1 * &other.c1;
+            let mut c1 = self.c0 + &self.c1;
+            let s_other = other.c0 + &other.c1;
+            c1 *= &s_other;
+            c1 -= &v0;
+            c1 -= &v1;
+            P::mul_base_field_by_nonresidue_in_place(&mut v1);
+            v1 += &v0;
+            Self::new(v1, c1)
+        }
+    }
 }
 
 impl<P: QuadExtConfig> Zero for QuadExtField<P> {
@@ -186,10 +228,13 @@ impl<P: QuadExtConfig> AdditiveGroup for QuadExtField<P> {
 
     const ZERO: Self = Self::new(P::BaseField::ZERO, P::BaseField::ZERO);
 
+    #[inline(always)]
     fn double(&self) -> Self {
-        let mut result = *self;
-        result.double_in_place();
-        result
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_double(self);
+        }
+        Self::new(self.c0.double(), self.c1.double())
     }
 
     fn double_in_place(&mut self) -> &mut Self {
@@ -244,7 +289,12 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
         }
     }
 
+    #[inline(always)]
     fn square(&self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_square(self);
+        }
         let mut result = *self;
         result.square_in_place();
         result
@@ -269,6 +319,11 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
     }
 
     fn square_in_place(&mut self) -> &mut Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            crate::bls12_381_sw::rv64::fq2_square_in_place(self);
+            return self;
+        }
         // (c0, c1)^2 = (c0 + x*c1)^2
         //            = c0^2 + 2 c0 c1 x + c1^2 x^2
         //            = c0^2 + beta * c1^2 + 2 c0 * c1 * x
@@ -296,33 +351,28 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
 
             self
         } else {
-            // v0 = c0 - c1
+            // Complex squaring without extra by-value base-field copies.
             let mut v0 = self.c0 - &self.c1;
-            // v3 = c0 - beta * c1
             let mut v3 = self.c1;
-            P::sub_and_mul_base_field_by_nonresidue(&mut v3, &self.c0);
-            // v2 = c0 * c1
-            let v2 = self.c0 * &self.c1;
-
-            // v0 = (v0 * v3)
-            // v0 = (c0 - c1) * (c0 - beta*c1)
-            // v0 = c0^2 - beta * c0 * c1 - c0 * c1 + beta * c1^2
+            P::mul_base_field_by_nonresidue_in_place(&mut v3);
+            v3.neg_in_place();
+            v3 += &self.c0;
+            let mut v2 = self.c0 * &self.c1;
             v0 *= &v3;
-
-            // result.c1 = 2 * c0 * c1
-            self.c1 = v2;
-            self.c1.double_in_place();
-            // result.c0 = (c0^2 - beta * c0 * c1 - c0 * c1 + beta * c1^2) + ((beta + 1) c0 * c1)
-            // result.c0 = (c0^2 - beta * c0 * c1 + beta * c1^2) + (beta * c0 * c1)
-            // result.c0 = c0^2 + beta * c1^2
-            self.c0 = v2;
-            P::mul_base_field_by_nonresidue_plus_one_and_add(&mut self.c0, &v0);
-
+            self.c1 = v2.double();
+            self.c0 = v0;
+            self.c0 += &v2;
+            P::mul_base_field_by_nonresidue_in_place(&mut v2);
+            self.c0 += &v2;
             self
         }
     }
 
     fn inverse(&self) -> Option<Self> {
+        #[cfg(not(feature = "jolt-bls12-381-inline"))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::fq2_inv(self);
+        }
         if self.is_zero() {
             None
         } else {
@@ -371,6 +421,10 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
     }
 
     fn sqrt(&self) -> Option<Self> {
+        #[cfg(not(feature = "jolt-bls12-381-inline"))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::fq2_sqrt(self);
+        }
         // Square root based on the complex method. See
         // https://eprint.iacr.org/2012/685.pdf (page 15, algorithm 8)
         if self.c1.is_zero() {
@@ -590,10 +644,9 @@ impl<P: QuadExtConfig> Distribution<QuadExtField<P>> for Standard {
 impl<'a, P: QuadExtConfig> Add<&'a QuadExtField<P>> for QuadExtField<P> {
     type Output = Self;
 
-    #[inline]
-    fn add(mut self, other: &Self) -> Self {
-        self += other;
-        self
+    #[inline(always)]
+    fn add(self, other: &Self) -> Self {
+        self.add_ref(other)
     }
 }
 
@@ -601,9 +654,8 @@ impl<'a, P: QuadExtConfig> Sub<&'a QuadExtField<P>> for QuadExtField<P> {
     type Output = Self;
 
     #[inline(always)]
-    fn sub(mut self, other: &Self) -> Self {
-        self -= other;
-        self
+    fn sub(self, other: &Self) -> Self {
+        self.sub_ref(other)
     }
 }
 
@@ -611,9 +663,8 @@ impl<'a, P: QuadExtConfig> Mul<&'a QuadExtField<P>> for QuadExtField<P> {
     type Output = Self;
 
     #[inline(always)]
-    fn mul(mut self, other: &Self) -> Self {
-        self *= other;
-        self
+    fn mul(self, other: &Self) -> Self {
+        self.mul_ref(other)
     }
 }
 
@@ -643,8 +694,8 @@ impl<'a, P: QuadExtConfig> SubAssign<&'a Self> for QuadExtField<P> {
     }
 }
 
-impl_additive_ops_from_ref!(QuadExtField, QuadExtConfig);
-impl_multiplicative_ops_from_ref!(QuadExtField, QuadExtConfig);
+impl_additive_ops_direct!(QuadExtField, QuadExtConfig);
+impl_multiplicative_ops_direct!(QuadExtField, QuadExtConfig);
 
 impl<'a, P: QuadExtConfig> MulAssign<&'a Self> for QuadExtField<P> {
     #[inline]
@@ -657,6 +708,10 @@ impl<'a, P: QuadExtConfig> MulAssign<&'a Self> for QuadExtField<P> {
         if Self::JOLT_BLS12_381_FQ2 {
             return crate::jolt_bls12_381::fp2_mul_assign(self, other);
         }
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ2_SW {
+            return crate::bls12_381_sw::rv64::fq2_mul_assign(self, other);
+        }
         if Self::extension_degree() == 2 {
             let c1_input = [self.c0, self.c1];
             P::mul_base_field_by_nonresidue_in_place(&mut self.c1);
@@ -667,17 +722,17 @@ impl<'a, P: QuadExtConfig> MulAssign<&'a Self> for QuadExtField<P> {
         } else {
             // Karatsuba multiplication;
             // Guide to Pairing-based cryprography, Algorithm 5.16.
-            let mut v0 = self.c0;
-            v0 *= &other.c0;
-            let mut v1 = self.c1;
-            v1 *= &other.c1;
+            let v0 = self.c0 * &other.c0;
+            let mut v1 = self.c1 * &other.c1;
+            let s_other = other.c0 + &other.c1;
 
             self.c1 += &self.c0;
-            self.c1 *= &(other.c0 + &other.c1);
+            self.c1 *= &s_other;
             self.c1 -= &v0;
             self.c1 -= &v1;
+            P::mul_base_field_by_nonresidue_in_place(&mut v1);
+            v1 += &v0;
             self.c0 = v1;
-            P::mul_base_field_by_nonresidue_and_add(&mut self.c0, &v0);
         }
     }
 }

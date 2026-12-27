@@ -131,6 +131,56 @@ impl<P: CubicExtConfig> CubicExtField<P> {
         assert!(self_to_p.c1.is_zero() && self_to_p.c2.is_zero());
         self_to_p.c0
     }
+
+    #[inline(always)]
+    pub(crate) fn add_ref(&self, other: &Self) -> Self {
+        Self::new(
+            self.c0 + &other.c0,
+            self.c1 + &other.c1,
+            self.c2 + &other.c2,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub_ref(&self, other: &Self) -> Self {
+        Self::new(
+            self.c0 - &other.c0,
+            self.c1 - &other.c1,
+            self.c2 - &other.c2,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn mul_ref(&self, other: &Self) -> Self {
+        let ad = self.c0 * &other.c0;
+        let be = self.c1 * &other.c1;
+        let mut cf = self.c2 * &other.c2;
+
+        let mut c0 = self.c1 + &self.c2;
+        let t1 = other.c1 + &other.c2;
+        c0 *= &t1;
+        c0 -= &be;
+        c0 -= &cf;
+        P::mul_base_field_by_nonresidue_in_place(&mut c0);
+        c0 += &ad;
+
+        let mut c2 = self.c0 + &self.c2;
+        let t2 = other.c0 + &other.c2;
+        c2 *= &t2;
+        c2 -= &ad;
+        c2 += &be;
+        c2 -= &cf;
+
+        let mut c1 = self.c0 + &self.c1;
+        let t3 = other.c0 + &other.c1;
+        c1 *= &t3;
+        c1 -= &ad;
+        c1 -= &be;
+        P::mul_base_field_by_nonresidue_in_place(&mut cf);
+        c1 += &cf;
+
+        Self::new(c0, c1, c2)
+    }
 }
 
 impl<P: CubicExtConfig> Zero for CubicExtField<P> {
@@ -158,10 +208,9 @@ impl<P: CubicExtConfig> AdditiveGroup for CubicExtField<P> {
 
     const ZERO: Self = Self::new(P::BaseField::ZERO, P::BaseField::ZERO, P::BaseField::ZERO);
 
+    #[inline(always)]
     fn double(&self) -> Self {
-        let mut result = *self;
-        result.double_in_place();
-        result
+        Self::new(self.c0.double(), self.c1.double(), self.c2.double())
     }
 
     fn double_in_place(&mut self) -> &mut Self {
@@ -506,30 +555,27 @@ impl<P: CubicExtConfig> Distribution<CubicExtField<P>> for Standard {
 impl<'a, P: CubicExtConfig> Add<&'a CubicExtField<P>> for CubicExtField<P> {
     type Output = Self;
 
-    #[inline]
-    fn add(mut self, other: &Self) -> Self {
-        self.add_assign(other);
-        self
+    #[inline(always)]
+    fn add(self, other: &Self) -> Self {
+        self.add_ref(other)
     }
 }
 
 impl<'a, P: CubicExtConfig> Sub<&'a CubicExtField<P>> for CubicExtField<P> {
     type Output = Self;
 
-    #[inline]
-    fn sub(mut self, other: &Self) -> Self {
-        self.sub_assign(other);
-        self
+    #[inline(always)]
+    fn sub(self, other: &Self) -> Self {
+        self.sub_ref(other)
     }
 }
 
 impl<'a, P: CubicExtConfig> Mul<&'a CubicExtField<P>> for CubicExtField<P> {
     type Output = Self;
 
-    #[inline]
-    fn mul(mut self, other: &Self) -> Self {
-        self.mul_assign(other);
-        self
+    #[inline(always)]
+    fn mul(self, other: &Self) -> Self {
+        self.mul_ref(other)
     }
 }
 
@@ -543,8 +589,8 @@ impl<'a, P: CubicExtConfig> Div<&'a CubicExtField<P>> for CubicExtField<P> {
     }
 }
 
-impl_additive_ops_from_ref!(CubicExtField, CubicExtConfig);
-impl_multiplicative_ops_from_ref!(CubicExtField, CubicExtConfig);
+impl_additive_ops_direct!(CubicExtField, CubicExtConfig);
+impl_multiplicative_ops_direct!(CubicExtField, CubicExtConfig);
 impl<'a, P: CubicExtConfig> AddAssign<&'a Self> for CubicExtField<P> {
     #[inline]
     fn add_assign(&mut self, other: &Self) {
@@ -570,26 +616,34 @@ impl<'a, P: CubicExtConfig> MulAssign<&'a Self> for CubicExtField<P> {
         // Devegili OhEig Scott Dahab --- Multiplication and Squaring on
         // AbstractPairing-Friendly
         // Fields.pdf; Section 4 (Karatsuba)
+        let ad = self.c0 * &other.c0;
+        let be = self.c1 * &other.c1;
+        let mut cf = self.c2 * &other.c2;
 
-        let a = other.c0;
-        let b = other.c1;
-        let c = other.c2;
+        let mut t0 = self.c1 + &self.c2;
+        let s1 = other.c1 + &other.c2;
+        t0 *= &s1;
+        t0 -= &be;
+        t0 -= &cf;
+        P::mul_base_field_by_nonresidue_in_place(&mut t0);
+        t0 += &ad;
 
-        let d = self.c0;
-        let e = self.c1;
-        let f = self.c2;
+        let s2 = other.c0 + &other.c2;
+        self.c2 += &self.c0;
+        self.c2 *= &s2;
+        self.c2 -= &ad;
+        self.c2 += &be;
+        self.c2 -= &cf;
 
-        let ad = d * &a;
-        let be = e * &b;
-        let cf = f * &c;
+        let s3 = other.c0 + &other.c1;
+        self.c1 += &self.c0;
+        self.c1 *= &s3;
+        self.c1 -= &ad;
+        self.c1 -= &be;
+        P::mul_base_field_by_nonresidue_in_place(&mut cf);
+        self.c1 += &cf;
 
-        let x = (e + &f) * &(b + &c) - &be - &cf;
-        let y = (d + &e) * &(a + &b) - &ad - &be;
-        let z = (d + &f) * &(a + &c) - &ad + &be - &cf;
-
-        self.c0 = ad + &P::mul_base_field_by_nonresidue(x);
-        self.c1 = y + &P::mul_base_field_by_nonresidue(cf);
-        self.c2 = z;
+        self.c0 = t0;
     }
 }
 
