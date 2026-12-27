@@ -1,4 +1,5 @@
 mod cycles;
+mod eest;
 mod fetch;
 mod library;
 mod merge;
@@ -48,6 +49,28 @@ enum Command {
     RunNative {
         #[arg(long)]
         input: String,
+        /// Chain fork schedule: `mainnet` (default) or `osaka` (Osaka active from genesis, for EEST fixtures).
+        #[arg(long, value_enum, default_value_t = NativeFork::Mainnet)]
+        fork: NativeFork,
+    },
+    /// Convert one EEST blockchain_test fixture block into a cached block folder
+    /// (block.rlp, witness.json, meta.json, input.bin) and validate it natively.
+    Eest {
+        /// Path to an EEST blockchain_test JSON fixture file.
+        #[arg(long)]
+        fixture: String,
+        /// Test case key inside the JSON file (optional if the file has one test).
+        #[arg(long)]
+        case: Option<String>,
+        /// 0-based block index inside `blocks` (default: last block).
+        #[arg(long)]
+        block_index: Option<usize>,
+        /// Output directory for block.rlp, witness.json, meta.json, and input.bin.
+        #[arg(long)]
+        out: String,
+        /// Embedded code-library manifest used to omit covered witness codes.
+        #[arg(long, default_value = library::DEFAULT_MANIFEST)]
+        library: String,
     },
     /// Merge N consecutive block inputs into one synthetic block input
     /// (block 1's header context, all txs + withdrawals concatenated). An output
@@ -204,6 +227,12 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum NativeFork {
+    Mainnet,
+    Osaka,
+}
+
 #[derive(clap::Args)]
 struct InputLayout {
     /// Use the guest with the 128 MiB committed-input region (`validate_block_128m`)
@@ -278,7 +307,14 @@ fn main() -> Result<()> {
             out,
             library,
         } => fetch::run(block, latest_minus, rpc_list, &out, &library).map(|_| ()),
-        Command::RunNative { input } => run_native(&input),
+        Command::RunNative { input, fork } => run_native_with_fork(&input, fork),
+        Command::Eest {
+            fixture,
+            case,
+            block_index,
+            out,
+            library,
+        } => eest::run(&fixture, case.as_deref(), block_index, &out, &library).map(|_| ()),
         Command::Merge {
             inputs,
             out,
@@ -392,6 +428,10 @@ fn main() -> Result<()> {
 }
 
 pub(crate) fn run_native(input_path: &str) -> Result<()> {
+    run_native_with_fork(input_path, NativeFork::Mainnet)
+}
+
+fn run_native_with_fork(input_path: &str, fork: NativeFork) -> Result<()> {
     use std::time::Instant;
 
     let bytes = std::fs::read(input_path)?;
@@ -409,21 +449,33 @@ pub(crate) fn run_native(input_path: &str) -> Result<()> {
     println!("block {number}: {txs} txs, {header_gas} gas (header)");
 
     let start = Instant::now();
-    #[cfg(feature = "secp-inline")]
-    let validation = {
-        jeth_core::install_jolt_crypto();
-        jeth_core::recover_block(input.block, input.signers)
-            .and_then(|block| jeth_core::validate_recovered(block, input.witness))
+    let (block_hash, gas_used) = match fork {
+        NativeFork::Mainnet => {
+            #[cfg(feature = "secp-inline")]
+            let validation = {
+                jeth_core::install_jolt_crypto();
+                jeth_core::recover_block(input.block, input.signers)
+                    .and_then(|block| jeth_core::validate_recovered(block, input.witness))
+            };
+            #[cfg(not(feature = "secp-inline"))]
+            let validation = jeth_core::validate_mainnet(input);
+            let result =
+                validation.map_err(|e| anyhow::anyhow!("stateless validation FAILED: {e}"))?;
+            (result.block_hash, result.gas_used)
+        }
+        NativeFork::Osaka => {
+            #[cfg(feature = "secp-inline")]
+            jeth_core::install_jolt_crypto();
+            let result = eest::validate_osaka(input.block, input.signers, input.witness)?;
+            (result.block_hash.0, result.gas_used)
+        }
     };
-    #[cfg(not(feature = "secp-inline"))]
-    let validation = jeth_core::validate_mainnet(input);
-    let result = validation.map_err(|e| anyhow::anyhow!("stateless validation FAILED: {e}"))?;
     let elapsed = start.elapsed();
 
     println!(
         "✅ stateless validation passed in {elapsed:.2?}\n   block_hash: 0x{}\n   gas_used:   {}",
-        alloy_primitives::hex::encode(result.block_hash),
-        result.gas_used,
+        alloy_primitives::hex::encode(block_hash),
+        gas_used,
     );
     #[cfg(feature = "premeasure")]
     {
