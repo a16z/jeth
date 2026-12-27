@@ -3895,9 +3895,10 @@ mod tests {
                         rlp_str(&encode_hp(&key_nibbles_vec(&k2, 1, 64), true)),
                         rlp_str(&rng.bytes(40)),
                     ]));
+                    let opaque_len = 256 + rng.range(16);
                     let leaf_opaque = Bytes::from(rlp_list(&[
                         rlp_str(&encode_hp(&key_nibbles_vec(&k3, 1, 64), true)),
-                        rlp_str(&rng.bytes(256 + rng.range(16))),
+                        rlp_str(&rng.bytes(opaque_len)),
                     ]));
                     let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
                     br[n1 as usize] = rlp_str(keccak256(&leaf_del).as_slice());
