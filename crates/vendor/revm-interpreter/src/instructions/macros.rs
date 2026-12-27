@@ -188,10 +188,10 @@ macro_rules! popn_top {
         */
 
         // Workaround for https://github.com/rust-lang/rust/issues/144329.
-        if $interpreter.stack.len() < (1 + $crate::_count!($($x)*)) {
+        if !$interpreter.stack.has_items(1 + $crate::_count!($($x)*)) {
             return $interpreter.halt_underflow();
         }
-        let ([$( $x ),*], $top) = unsafe { $interpreter.stack.popn_top().unwrap_unchecked() };
+        let ([$( $x ),*], $top) = unsafe { $interpreter.stack.popn_top_unchecked() };
     };
 }
 

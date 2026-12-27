@@ -137,10 +137,11 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, CALLDATALOAD);
-    let data = context.interpreter.stack.data();
-    let Some(offset_word) = data.last() else {
+    if !context.interpreter.stack.has_items(1) {
         return context.interpreter.halt_underflow();
-    };
+    }
+    // SAFETY: `has_items(1)` checked above.
+    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
     let offset = as_usize_saturated!(*offset_word);
     let val = match context.interpreter.input.input() {
         CallInput::Bytes(bytes) => {
@@ -167,8 +168,8 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             }
         }
     };
-    // SAFETY: `data.last()` succeeded above and the stack has not been modified.
-    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
+    // SAFETY: `has_items(1)` checked above and the stack has not been modified.
+    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
     *top = val;
     ip
 }
@@ -187,8 +188,8 @@ fn calldataload_partial<WIRE: InterpreterTypes>(
     let count = 32.min(input_len - offset);
     // SAFETY: `offset < input_len` was checked by the caller and `count <= 32`.
     unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
-    // SAFETY: caller checked stack is non-empty.
-    let top = unsafe { interpreter.stack.top().unwrap_unchecked() };
+    // SAFETY: caller checked `has_items(1)`.
+    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
     *top = word.into();
     ip
 }

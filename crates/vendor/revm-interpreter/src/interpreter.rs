@@ -152,7 +152,7 @@ impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
         }
         *bytecode_ref = bytecode;
         *gas = Gas::new_with_regular_gas_and_reservoir(gas_limit, reservoir_remaining_gas);
-        if stack.data().capacity() == 0 {
+        if stack.capacity() == 0 {
             *stack = Stack::new();
         } else {
             stack.clear();

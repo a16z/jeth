@@ -81,16 +81,18 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
     {
         return fallback::<EQUAL, _, _>(ip, context);
     }
-    let values = context.interpreter.stack.data();
     let pops = if EQUAL { 2 } else { 1 };
-    if values.len() < pops {
+    if !context.interpreter.stack.has_items(pops) {
         return fallback::<EQUAL, _, _>(ip, context);
     }
-    let top = values.last().unwrap();
-    let taken = if EQUAL {
-        *top == values[values.len() - 2]
-    } else {
-        top.is_zero()
+    // SAFETY: `has_items(pops)` checked above.
+    let taken = unsafe {
+        let top = context.interpreter.stack.peek_unchecked(0);
+        if EQUAL {
+            *top == *context.interpreter.stack.peek_unchecked(1)
+        } else {
+            top.is_zero()
+        }
     };
     let target = if taken {
         // SAFETY: the two immediates of the PUSH2 at `ip`.
@@ -145,9 +147,11 @@ pub(crate) fn push2<W: InterpreterTypes, H: Host + ?Sized>(
         return stack::push::<2, _, _>(ip, context);
     }
     let taken = if opcode == JUMPI {
-        let Some(condition) = context.interpreter.stack.data().last() else {
+        if !context.interpreter.stack.has_items(1) {
             return stack::push::<2, _, _>(ip, context);
-        };
+        }
+        // SAFETY: `has_items(1)` checked above.
+        let condition = unsafe { context.interpreter.stack.peek_unchecked(0) };
         !condition.is_zero()
     } else {
         true

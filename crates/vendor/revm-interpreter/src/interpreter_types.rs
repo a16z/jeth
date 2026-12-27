@@ -183,6 +183,12 @@ pub trait StackTr {
     /// Returns stack length.
     fn len(&self) -> usize;
 
+    /// Returns `true` when at least `n` items are on the stack.
+    #[inline]
+    fn has_items(&self, n: usize) -> bool {
+        self.len() >= n
+    }
+
     /// Returns stack content.
     fn data(&self) -> &[U256];
 
@@ -226,6 +232,27 @@ pub trait StackTr {
     /// Pop N values from the stack and return top value.
     #[must_use]
     fn popn_top<const POPN: usize>(&mut self) -> Option<([U256; POPN], &mut U256)>;
+
+    /// Pops `POPN` values and returns a mutable reference to the new top without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(POPN + 1)`.
+    #[inline]
+    unsafe fn popn_top_unchecked<const POPN: usize>(&mut self) -> ([U256; POPN], &mut U256) {
+        self.popn_top().unwrap_unchecked()
+    }
+
+    /// Peeks the `n`-th item from the top (0 = top) without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(n + 1)`.
+    #[inline]
+    unsafe fn peek_unchecked(&self, n: usize) -> &U256 {
+        let data = self.data();
+        data.get_unchecked(data.len() - 1 - n)
+    }
 
     /// Returns top value from the stack.
     #[must_use]

@@ -14,10 +14,11 @@ pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MLOAD);
-    let data = context.interpreter.stack.data();
-    let Some(top) = data.last() else {
+    if !context.interpreter.stack.has_items(1) {
         return context.interpreter.halt_underflow();
-    };
+    }
+    // SAFETY: `has_items(1)` checked above.
+    let top = unsafe { context.interpreter.stack.peek_unchecked(0) };
     let offset = as_usize_or_fail!(context.interpreter, top);
     if !crate::interpreter::memory_fits_word(
         &context.interpreter.gas,
@@ -27,8 +28,8 @@ pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return mload_resize(ip, context, offset);
     }
     let val = context.interpreter.memory.get_u256(offset);
-    // SAFETY: `data.last()` succeeded above and the stack has not been modified.
-    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
+    // SAFETY: `has_items(1)` checked above and the stack has not been modified.
+    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
     *top = val;
     ip
 }
@@ -41,8 +42,8 @@ fn mload_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     offset: usize,
 ) -> Ip {
     resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
-    // SAFETY: caller checked stack is non-empty.
-    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
+    // SAFETY: caller checked `has_items(1)`.
+    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
     *top = context.interpreter.memory.get_u256(offset);
     ip
 }
@@ -56,13 +57,11 @@ pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MSTORE);
-    let data = context.interpreter.stack.data();
-    let len = data.len();
-    if len < 2 {
+    if !context.interpreter.stack.has_items(2) {
         return context.interpreter.halt_underflow();
     }
-    // SAFETY: `len >= 2` checked above.
-    let offset_word = unsafe { data.get_unchecked(len - 1) };
+    // SAFETY: `has_items(2)` checked above.
+    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
     let limbs = offset_word.as_limbs();
     if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
         let _ = context.interpreter.stack.popn::<2>();
@@ -78,7 +77,7 @@ pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ) {
         return mstore_resize(ip, context, offset);
     }
-    // SAFETY: `len >= 2` checked above and the stack has not been modified.
+    // SAFETY: `has_items(2)` checked above and the stack has not been modified.
     let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
     context.interpreter.memory.set_u256(offset, value);
     ip
@@ -91,7 +90,7 @@ fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
     offset: usize,
 ) -> Ip {
-    // SAFETY: caller checked `stack.len() >= 2`.
+    // SAFETY: caller checked `has_items(2)`.
     let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
     resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
     context.interpreter.memory.set_u256(offset, value);
@@ -106,13 +105,11 @@ pub fn mstore8<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MSTORE8);
-    let data = context.interpreter.stack.data();
-    let len = data.len();
-    if len < 2 {
+    if !context.interpreter.stack.has_items(2) {
         return context.interpreter.halt_underflow();
     }
-    // SAFETY: `len >= 2` checked above.
-    let offset_word = unsafe { data.get_unchecked(len - 1) };
+    // SAFETY: `has_items(2)` checked above.
+    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
     let limbs = offset_word.as_limbs();
     if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
         let _ = context.interpreter.stack.popn::<2>();
@@ -128,7 +125,7 @@ pub fn mstore8<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ) {
         return mstore8_resize(ip, context, offset);
     }
-    // SAFETY: `len >= 2` checked above and the stack has not been modified.
+    // SAFETY: `has_items(2)` checked above and the stack has not been modified.
     let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
     context.interpreter.memory.set(offset, &[value.byte(0)]);
     ip
