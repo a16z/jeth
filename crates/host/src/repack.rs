@@ -13,13 +13,17 @@ pub fn run(dir: &str, library_manifest: &str) -> Result<()> {
     let block: Block = alloy_rlp::decode_exact(&block_rlp)
         .map_err(|error| anyhow::anyhow!("decoding block.rlp: {error}"))?;
     let signers = crate::fetch::recover_signers(&block.body.transactions)?;
+    let kzg_witnesses =
+        jeth_core::advice::kzg_witnesses::compute_for_block(&block, &signers, &witness)
+            .context("computing KZG pairing witnesses")?;
     let (library_id, coverage) = crate::library::filter_witness(&mut witness, library_manifest)?;
-    let input = jeth_core::container::ContainerWriter::write(
+    let input = jeth_core::container::ContainerWriter::write_with_kzg_witnesses(
         &block_rlp,
         &signers,
         &witness,
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
+        &kzg_witnesses,
     )
     .map_err(anyhow::Error::msg)?;
 
