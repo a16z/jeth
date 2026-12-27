@@ -1,12 +1,11 @@
 //! Vendored from paradigmxyz/stateless `crates/tries/src/zeth.rs` @ 6e55612
-//! (zeth-backed sparse MPT; Copyright 2025 RISC Zero, Inc., Apache-2.0).
+//! (sparse MPT; Copyright 2025 RISC Zero, Inc., Apache-2.0).
 //!
-//! jeth modification: `SparseState::new` can consume PRE-COMPUTED node digests
-//! and code hashes (delivered as Jolt TRUSTED ADVICE) instead of keccak-hashing
-//! every witness node in-guest. See `set_trusted_digests` for the soundness
-//! contract: the digest map becomes verifier-trusted input, so this variant
-//! proves "the block is valid GIVEN this digest map" — appropriate when the
-//! verifier (or proving customer) independently possesses the witness.
+//! jeth modifications:
+//! - Lazy slot-indexed traversal and single-pass post-state root hashing over
+//!   immutable witness slices (no eager `Node` graph materialization).
+//! - `SparseState::new` can consume pre-computed node digests and code hashes
+//!   delivered as Jolt trusted advice via [`set_trusted_digests`].
 // Copyright 2025 RISC Zero, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,10 +19,25 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use alloc::vec::Vec;
-use core::{cell::RefCell, marker::PhantomData};
 
+use crate::keccak_memo::{
+    address_words, hash_address, hash_address_words, hash_slot, hashed_post_state, AddressMemo,
+    AlignedB256, LastRead, SlotMemo,
+};
+use crate::resolver::{b256_from_le_words, post_root, words_eq, WitnessResolver, EMPTY_ROOT_WORDS};
+use alloc::vec::Vec;
+use alloy_primitives::{keccak256, map::B256IndexMap, Address, B256, KECCAK256_EMPTY, U256};
+use alloy_rlp::Encodable;
+use alloy_rpc_types_debug::ExecutionWitness;
+use alloy_trie::{TrieAccount, EMPTY_ROOT_HASH};
+use core::cell::RefCell;
+use reth_evm::revm::database::BundleAccount;
+use reth_trie_common::HashedPostState;
+use revm_bytecode::Bytecode;
 use tries::{StatelessTrie, StatelessTrieError, WitnessDbError};
+use zeth_mpt::le_words_32;
+
+const VERIFIED_SLOT_BIT: u64 = 1u64 << 63;
 
 /// Pre-computed digests: (state trie node keccaks, bytecode keccaks), in
 /// witness order. Set by the guest from trusted advice before validation.
@@ -37,10 +51,10 @@ static mut TRUSTED_DIGESTS: Option<(&'static [[u8; 32]], &'static [[u8; 32]])> =
 ///
 /// # Soundness
 /// The supplied digests are NOT verified in-guest. A wrong digest either makes
-/// the corresponding node unreachable (reveal/read failure ⇒ panic) or, if
-/// adversarially crafted, substitutes node content — which is exactly the trust
-/// granted to Jolt trusted advice (verifier-attested input). The pre-state root
-/// linkage still anchors the trie shape: only nodes whose (claimed) digest is
+/// the corresponding node unreachable (reveal/read failure => panic) or, if
+/// adversarially crafted, substitutes node content, which is the trust granted
+/// to Jolt trusted advice (verifier-attested input). The pre-state root
+/// linkage still anchors the trie shape: only nodes whose claimed digest is
 /// referenced from the root are reachable.
 pub fn set_trusted_digests(state: &'static [[u8; 32]], codes: &'static [[u8; 32]]) {
     // SAFETY: assumes single-hart guest use; this public API does not enforce that restriction.
@@ -56,95 +70,143 @@ fn take_trusted_digests() -> Option<(&'static [[u8; 32]], &'static [[u8; 32]])> 
     unsafe { core::ptr::replace(core::ptr::addr_of_mut!(TRUSTED_DIGESTS), None) }
 }
 
-use crate::keccak_memo::{
-    address_words, hash_address, hash_address_words, hash_slot, hashed_post_state, AddressMemo,
-    AlignedB256, LastRead, SlotMemo,
-};
-use crate::resolver::{b256_from_le_words, words_eq, WitnessResolver};
-use alloy_primitives::{
-    keccak256,
-    map::{indexmap::map::Entry, B256IndexMap},
-    Address, B256, KECCAK256_EMPTY, U256,
-};
-use alloy_rpc_types_debug::ExecutionWitness;
-use alloy_trie::{TrieAccount, EMPTY_ROOT_HASH};
-use reth_evm::revm::database::BundleAccount;
-use reth_trie_common::HashedPostState;
-use revm_bytecode::Bytecode;
-use zeth_mpt::CachedTrie;
-
-#[derive(Debug, Clone, Default)]
-#[repr(transparent)]
-struct RlpTrie<T> {
-    inner: CachedTrie,
-    phantom: PhantomData<T>,
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct StorageAnchor {
+    live: u64,
+    /// `0` = no hint, `1..VERIFIED_SLOT_BIT` = unverified 1-based slot hint,
+    /// `>= VERIFIED_SLOT_BIT` = verified `(slot + 1) | VERIFIED_SLOT_BIT`.
+    slot_state: u64,
+    key: [u64; 4],
+    root: [u64; 4],
 }
 
-impl<T: alloy_rlp::Decodable + alloy_rlp::Encodable> RlpTrie<T> {
-    fn new(inner: CachedTrie) -> Self {
+impl StorageAnchor {
+    const EMPTY: Self = Self {
+        live: 0,
+        slot_state: 0,
+        key: [0; 4],
+        root: [0; 4],
+    };
+}
+
+/// Flat open-addressed table mapping `hashed_address` words to the account's
+/// pre-state `(storage_root_words, slot_state)`.
+#[derive(Debug, Clone)]
+struct StorageAnchorMap {
+    entries: Vec<StorageAnchor>,
+    len: usize,
+    shift: u32,
+}
+
+impl StorageAnchorMap {
+    fn with_capacity(expected: usize) -> Self {
+        Self::with_slots(expected.next_power_of_two().max(64))
+    }
+
+    fn with_slots(slots: usize) -> Self {
         Self {
-            inner,
-            phantom: PhantomData,
+            entries: alloc::vec![StorageAnchor::EMPTY; slots],
+            len: 0,
+            shift: 64 - slots.trailing_zeros(),
         }
     }
 
-    pub fn from_resolver(root: B256, resolver: &mut WitnessResolver) -> alloy_rlp::Result<Self> {
-        Ok(Self::new(CachedTrie::from_resolver_zc(root, resolver)?))
+    #[inline]
+    fn bucket(&self, key: &[u64; 4]) -> usize {
+        (key[0].wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
-    pub fn from_digest_root(root: B256) -> Self {
-        Self::new(CachedTrie::from_digest(root))
+    #[inline]
+    fn get(&self, key: &[u64; 4]) -> Option<([u64; 4], u64)> {
+        let mask = self.entries.len() - 1;
+        let mut i = self.bucket(key);
+        loop {
+            let entry = &self.entries[i];
+            if entry.live == 0 {
+                return None;
+            }
+            if words_eq(&entry.key, key) {
+                return Some((entry.root, entry.slot_state));
+            }
+            i = (i + 1) & mask;
+        }
     }
 
-    pub fn remove_with(&mut self, key: impl AsRef<[u8]>, r: &mut WitnessResolver) -> bool {
-        self.inner.remove_with(key, r)
+    #[inline]
+    fn insert(&mut self, key: [u64; 4], root: [u64; 4], hint_slot: u32) -> u64 {
+        let mask = self.entries.len() - 1;
+        let mut i = self.bucket(&key);
+        loop {
+            let entry = &mut self.entries[i];
+            if entry.live == 0 {
+                let slot_state = u64::from(hint_slot);
+                *entry = StorageAnchor {
+                    live: 1,
+                    slot_state,
+                    key,
+                    root,
+                };
+                self.len += 1;
+                if 10 * self.len > 7 * self.entries.len() {
+                    self.grow();
+                }
+                return slot_state;
+            }
+            if words_eq(&entry.key, &key) {
+                if entry.slot_state & VERIFIED_SLOT_BIT == 0 && hint_slot != 0 {
+                    entry.slot_state = u64::from(hint_slot);
+                }
+                return entry.slot_state;
+            }
+            i = (i + 1) & mask;
+        }
     }
 
-    pub fn get(&self, key: impl AsRef<[u8]>) -> alloy_rlp::Result<Option<T>> {
-        self.inner.get(key).map(alloy_rlp::decode_exact).transpose()
+    #[inline]
+    fn set_verified_slot(&mut self, key: &[u64; 4], slot_state: u64) {
+        let mask = self.entries.len() - 1;
+        let mut i = self.bucket(key);
+        loop {
+            let entry = &mut self.entries[i];
+            if entry.live == 0 {
+                return;
+            }
+            if words_eq(&entry.key, key) {
+                entry.slot_state = slot_state;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
     }
 
-    pub fn remove(&mut self, key: impl AsRef<[u8]>) -> bool {
-        self.inner.remove(key)
-    }
-
-    pub fn hash(&mut self) -> B256 {
-        self.inner.hash()
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let mut grown = Self::with_slots(2 * self.entries.len());
+        let mask = grown.entries.len() - 1;
+        for entry in self.entries.iter().filter(|e| e.live != 0) {
+            let mut i = grown.bucket(&entry.key);
+            while grown.entries[i].live != 0 {
+                i = (i + 1) & mask;
+            }
+            grown.entries[i] = *entry;
+        }
+        grown.len = self.len;
+        *self = grown;
     }
 }
 
-/// Freeze each completed encoding while retaining the unused slab tail.
-/// BytesMut's split/freeze API owns the shared backing allocation; subsequent
-/// writes cannot mutate the immutable Bytes already installed in trie leaves.
-fn encode_trie_value<const MAX: usize>(
-    value: &impl alloy_rlp::Encodable,
-    slab: &mut alloy_primitives::bytes::BytesMut,
-) -> alloy_primitives::Bytes {
-    let old_len = slab.len();
-    slab.reserve(MAX);
-    let mut remaining = &mut slab.spare_capacity_mut()[..MAX];
-    value.encode(&mut remaining);
-    let written = MAX - remaining.len();
-    // SAFETY: BufMut advances only over bytes initialized by the encoder.
-    // reserve provided the whole bounded view, and the old prefix stays live.
-    unsafe {
-        slab.set_len(old_len + written);
-    }
-    slab.split().freeze().into()
-}
-
-/// Storage tries are never materialized for reads —
-/// `storage()` byte-walks raw witness RLP anchored at the account's
-/// `storage_root` (recorded by `account()`); tries exist only for WRITTEN
-/// accounts, created at post-root and hydrated on demand along dirty paths.
+/// Lazy stateless MPT state over immutable witness slices.
+///
+/// Neither the account trie nor storage tries are materialized as heap node
+/// graphs. Execution reads walk cached slot descriptors lazily, and
+/// `calculate_state_root` computes the post-state root in one pass over sorted
+/// updates.
 #[derive(Debug, Clone)]
 pub struct SparseState {
-    state: RlpTrie<TrieAccount>,
-    storages: B256IndexMap<RlpTrie<U256>>,
-    /// hashed_address → storage_root (as words), recorded on every successful
-    /// `account()` (pre-state leaves are immutable during execution, so
-    /// re-records agree)
-    storage_roots: RefCell<B256IndexMap<[u64; 4]>>,
+    account_root_slot: Option<usize>,
+    storage_roots: RefCell<StorageAnchorMap>,
     resolver: RefCell<WitnessResolver>,
     address_hashes: RefCell<AddressMemo>,
     slot_hashes: RefCell<SlotMemo>,
@@ -152,16 +214,29 @@ pub struct SparseState {
 }
 
 impl SparseState {
-    fn remove_account(&mut self, hashed_address: &B256) {
-        self.state.remove(hashed_address);
-        self.storages.swap_remove(hashed_address);
+    fn from_witness(
+        witness: &ExecutionWitness,
+        pre_state_root: B256,
+        trusted_state: Option<&[[u8; 32]]>,
+    ) -> Result<Self, StatelessTrieError> {
+        let mut resolver = WitnessResolver::new(&witness.state, trusted_state);
+        let account_root_slot = resolver.authenticate_account_root(pre_state_root)?;
+        #[cfg(feature = "premeasure")]
+        crate::premeasure::STATE_BUILD.record();
+
+        let n = witness.state.len();
+        Ok(Self {
+            account_root_slot,
+            storage_roots: RefCell::new(StorageAnchorMap::with_capacity(n / 16)),
+            resolver: RefCell::new(resolver),
+            address_hashes: RefCell::new(AddressMemo::with_capacity(n / 8)),
+            slot_hashes: RefCell::new(SlotMemo::with_capacity(n / 8)),
+            last_read: RefCell::new(LastRead::NONE),
+        })
     }
 
     /// `HashedPostState::from_bundle_state::<KeccakKeyHasher>` with the address
-    /// and slot digests taken from the execution-time memos: every changed
-    /// account went through `account()` and every SSTORE'd slot was first
-    /// read by SLOAD through `storage()`. Memo misses (slots of created accounts,
-    /// never read) fall back to keccak.
+    /// and slot digests taken from the execution-time memos.
     pub fn hashed_post_state<'a>(
         &self,
         state: impl IntoIterator<Item = (&'a Address, &'a BundleAccount)>,
@@ -169,17 +244,13 @@ impl SparseState {
         hashed_post_state(state, &self.address_hashes, &self.slot_hashes)
     }
 
-    /// `keccak256(address)` through the `account()` memo (log emitters were
-    /// all loaded during execution).
+    /// `keccak256(address)` through the `account()` memo.
     pub fn hashed_address(&self, address: Address) -> B256 {
         hash_address(&address, &self.address_hashes).0
     }
-}
 
-impl SparseState {
     /// Like [`StatelessTrie::new`] but returns a [`crate::validation::CodeMap`]
-    /// (raw bytes when `lazy-analysis` is enabled) instead of eagerly analyzed
-    /// [`Bytecode`] — used by the vendored per-tx validation path.
+    /// instead of eagerly analyzed [`Bytecode`].
     pub fn new_with_codes(
         witness: &ExecutionWitness,
         pre_state_root: B256,
@@ -188,12 +259,7 @@ impl SparseState {
             state_digests.len() == witness.state.len() && code_hashes.len() == witness.codes.len()
         });
 
-        let mut resolver = WitnessResolver::new(&witness.state, trusted.map(|(s, _)| s));
-
-        let state = RlpTrie::from_resolver(pre_state_root, &mut resolver)
-            .map_err(|_| StatelessTrieError::WitnessRevealFailed { pre_state_root })?;
-        #[cfg(feature = "premeasure")]
-        crate::premeasure::STATE_BUILD.record();
+        let state = Self::from_witness(witness, pre_state_root, trusted.map(|(s, _)| s))?;
 
         let codes = crate::validation::CodeMap::build(match trusted {
             Some((_, code_hashes)) => itertools_either::Either::Left(
@@ -207,21 +273,7 @@ impl SparseState {
             ),
         });
 
-        Ok((
-            Self {
-                state,
-                storages: B256IndexMap::default(),
-                storage_roots: RefCell::new(B256IndexMap::with_capacity_and_hasher(
-                    witness.state.len(),
-                    Default::default(),
-                )),
-                resolver: RefCell::new(resolver),
-                address_hashes: RefCell::new(AddressMemo::with_capacity(witness.state.len() / 8)),
-                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 8)),
-                last_read: RefCell::new(LastRead::NONE),
-            },
-            codes,
-        ))
+        Ok((state, codes))
     }
 }
 
@@ -241,6 +293,32 @@ mod itertools_either {
     }
 }
 
+fn lookup_pre_storage_anchor(
+    account_root_slot: Option<usize>,
+    storage_roots: &StorageAnchorMap,
+    resolver: &mut WitnessResolver,
+    hashed_address: &B256,
+) -> Result<([u64; 4], u64), StatelessTrieError> {
+    let key_words = le_words_32(hashed_address.as_slice());
+    if let Some(found) = storage_roots.get(&key_words) {
+        return Ok(found);
+    }
+    let Some(root_slot) = account_root_slot else {
+        return Ok((EMPTY_ROOT_WORDS, 0));
+    };
+    let walked = resolver
+        .walk_from_slot(root_slot, hashed_address)
+        .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
+    let Some((leaf_slot, range)) = walked else {
+        return Ok((EMPTY_ROOT_WORDS, 0));
+    };
+    let account: TrieAccount = alloy_rlp::decode_exact(&resolver.entry(leaf_slot)[range])
+        .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
+    let root = le_words_32(account.storage_root.as_slice());
+    let hint = u64::from(resolver.leaf_storage_root_hint(leaf_slot));
+    Ok((root, hint))
+}
+
 impl StatelessTrie for SparseState {
     fn new(
         witness: &ExecutionWitness,
@@ -250,12 +328,7 @@ impl StatelessTrie for SparseState {
             state_digests.len() == witness.state.len() && code_hashes.len() == witness.codes.len()
         });
 
-        let mut resolver = WitnessResolver::new(&witness.state, trusted.map(|(s, _)| s));
-
-        let state = RlpTrie::from_resolver(pre_state_root, &mut resolver)
-            .map_err(|_| StatelessTrieError::WitnessRevealFailed { pre_state_root })?;
-        #[cfg(feature = "premeasure")]
-        crate::premeasure::STATE_BUILD.record();
+        let state = Self::from_witness(witness, pre_state_root, trusted.map(|(s, _)| s))?;
 
         let bytecode = match trusted {
             Some((_, code_hashes)) => code_hashes
@@ -270,21 +343,7 @@ impl StatelessTrie for SparseState {
                 .collect(),
         };
 
-        Ok((
-            Self {
-                state,
-                storages: B256IndexMap::default(),
-                storage_roots: RefCell::new(B256IndexMap::with_capacity_and_hasher(
-                    witness.state.len(),
-                    Default::default(),
-                )),
-                resolver: RefCell::new(resolver),
-                address_hashes: RefCell::new(AddressMemo::with_capacity(witness.state.len() / 8)),
-                slot_hashes: RefCell::new(SlotMemo::with_capacity(witness.state.len() / 8)),
-                last_read: RefCell::new(LastRead::NONE),
-            },
-            bytecode,
-        ))
+        Ok((state, bytecode))
     }
 
     fn account(&self, address: Address) -> Result<Option<TrieAccount>, WitnessDbError> {
@@ -297,231 +356,230 @@ impl StatelessTrie for SparseState {
                 hash_address_words(words, &self.address_hashes)
             }
         };
-        match self.state.get(hashed_address.0)? {
-            None => Ok(None),
-            Some(account) => {
-                // record the storage anchor for byte-walk reads; no
-                // materialization (the account leaf is authenticated chain to
-                // pre_state_root, so the root is authenticated too)
-                let root = zeth_mpt::le_words_32(account.storage_root.as_slice());
-                self.storage_roots
-                    .borrow_mut()
-                    .insert(hashed_address.0, root);
-                *self.last_read.borrow_mut() = LastRead {
-                    root,
-                    hashed: hashed_address.words(),
-                    address: words,
-                };
-                Ok(Some(account))
+        let Some(root_slot) = self.account_root_slot else {
+            return Ok(None);
+        };
+        let (account, hint_slot) = {
+            let mut resolver = self.resolver.borrow_mut();
+            match resolver.walk_from_slot(root_slot, &hashed_address.0)? {
+                None => return Ok(None),
+                Some((leaf_slot, range)) => {
+                    let account: TrieAccount =
+                        alloy_rlp::decode_exact(&resolver.entry(leaf_slot)[range])?;
+                    let hint = resolver.leaf_storage_root_hint(leaf_slot);
+                    (account, hint)
+                }
             }
-        }
+        };
+        let root = le_words_32(account.storage_root.as_slice());
+        let hashed_words = hashed_address.words();
+        let slot_state = self
+            .storage_roots
+            .borrow_mut()
+            .insert(hashed_words, root, hint_slot);
+        *self.last_read.borrow_mut() = LastRead {
+            root,
+            root_slot: slot_state,
+            hashed: hashed_words,
+            address: words,
+        };
+        Ok(Some(account))
     }
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, WitnessDbError> {
-        // storage() is always called after account(), so the anchor must exist
-        // (same revm-enforced invariant as the old trie-must-exist unwrap)
         let words = address_words(&address);
-        let memo = {
+        let cached = {
             let last = self.last_read.borrow();
-            words_eq(&last.address, &words).then_some(last.root)
+            words_eq(&last.address, &words).then_some((last.root, last.root_slot, last.hashed))
         };
-        let root = if let Some(root) = memo {
-            root
+        let (root, slot_state, hashed_words) = if let Some(cached) = cached {
+            cached
         } else {
             let hashed = hash_address_words(words, &self.address_hashes);
-            let root = *self.storage_roots.borrow().get(&hashed.0).ok_or_else(|| {
-                WitnessDbError::TrieWitness(alloc::format!("storage anchor missing for {address}"))
-            })?;
+            let hashed_words = hashed.words();
+            let (root, slot_state) =
+                self.storage_roots
+                    .borrow()
+                    .get(&hashed_words)
+                    .ok_or_else(|| {
+                        WitnessDbError::TrieWitness(alloc::format!(
+                            "storage anchor missing for {address}"
+                        ))
+                    })?;
             *self.last_read.borrow_mut() = LastRead {
                 root,
-                hashed: hashed.words(),
+                root_slot: slot_state,
+                hashed: hashed_words,
                 address: words,
             };
-            root
+            (root, slot_state, hashed_words)
         };
+
+        let root_slot = if slot_state & VERIFIED_SLOT_BIT != 0 {
+            (slot_state & !VERIFIED_SLOT_BIT) as usize - 1
+        } else {
+            if words_eq(&root, &EMPTY_ROOT_WORDS) {
+                return Ok(U256::ZERO);
+            }
+            let verified_slot = self
+                .resolver
+                .borrow_mut()
+                .resolve_storage_root(slot_state as u32, root)?;
+            let verified_state = (verified_slot as u64 + 1) | VERIFIED_SLOT_BIT;
+            self.storage_roots
+                .borrow_mut()
+                .set_verified_slot(&hashed_words, verified_state);
+            let mut last = self.last_read.borrow_mut();
+            if words_eq(&last.address, &words) {
+                last.root_slot = verified_state;
+            }
+            verified_slot
+        };
+
         let key = hash_slot(slot, &self.slot_hashes);
         Ok(self
             .resolver
             .borrow_mut()
-            .walk_storage(root, &key.0)?
+            .walk_storage_from_slot(root_slot, &key.0)?
             .unwrap_or(U256::ZERO))
     }
 
     fn calculate_state_root(&mut self, state: HashedPostState) -> Result<B256, StatelessTrieError> {
         #[cfg(feature = "premeasure")]
         crate::premeasure::EXEC_END.record();
-        let Self {
-            state: state_trie,
-            storages,
-            storage_roots,
-            resolver,
-            ..
-        } = self;
-        let storage_roots = storage_roots.get_mut();
-        let resolver = resolver.get_mut();
 
-        // Each storage integer uses at most 33 RLP bytes; an account uses
-        // at most 110. Counting map lengths neither hashes nor reads advice.
-        // On a theoretical size overflow, normal BytesMut growth remains valid.
-        let slots = state
-            .storages
-            .values()
-            .try_fold(0usize, |n, storage| n.checked_add(storage.storage.len()));
-        let capacity = slots
-            .and_then(|n| n.checked_mul(33))
-            .and_then(|n| {
-                state
-                    .accounts
-                    .len()
-                    .checked_mul(110)
-                    .and_then(|a| n.checked_add(a))
-            })
-            .unwrap_or(0);
-        let mut encoded_values = alloy_primitives::bytes::BytesMut::with_capacity(capacity);
-        let mut removed_accounts = Vec::new();
-        // `state.accounts` is a foldhash HashMap — advice calls
-        // (on-demand dirty-path resolution) must never be sequenced under
-        // unsorted map iteration. Sorting also pins the perm order.
+        let account_root_slot = self.account_root_slot;
+        let storage_roots = self.storage_roots.get_mut();
+        let resolver = self.resolver.get_mut();
+
+        let mut scratch = post_root::AlignedBuf::new();
+        // `state.accounts` is a hash map: sorting keeps advice reads on legacy
+        // inputs deterministic and provides the sorted order `compute_post_root` requires.
         let mut accounts: Vec<_> = state.accounts.iter().collect();
         accounts.sort_unstable_by_key(|(hashed_address, _)| **hashed_address);
+
+        let mut account_buf = Vec::with_capacity(accounts.len().saturating_mul(110));
+        let mut account_updates = Vec::with_capacity(accounts.len());
+        let mut slot_buf = Vec::new();
+        let mut slot_updates = Vec::new();
+        let mut slots_scratch = Vec::new();
+
         for (hashed_address, account) in accounts {
             let Some(account) = account else {
-                removed_accounts.push(*hashed_address);
+                account_updates.push(post_root::Update {
+                    key: *hashed_address,
+                    value: None,
+                });
                 continue;
             };
 
             let storage_root = match state.storages.get(hashed_address) {
-                None => match storage_roots.get(hashed_address) {
-                    Some(root) => b256_from_le_words(*root),
-                    None => state_trie
-                        .get(*hashed_address)
-                        .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?
-                        .map_or(EMPTY_ROOT_HASH, |a| a.storage_root),
-                },
+                None => {
+                    let (root_words, _) = lookup_pre_storage_anchor(
+                        account_root_slot,
+                        storage_roots,
+                        resolver,
+                        hashed_address,
+                    )?;
+                    b256_from_le_words(root_words)
+                }
                 Some(storage) => {
-                    let storage_trie = if storage.wiped {
-                        // fresh empty trie, discard the pre-root: merging
-                        // against the pre-trie would demand witness paths that
-                        // legitimately don't exist (selfdestruct/recreate)
-                        storages
-                            .entry(*hashed_address)
-                            .insert_entry(RlpTrie::default())
-                            .into_mut()
+                    let pre_slot = if storage.wiped {
+                        None
                     } else {
-                        match storages.entry(*hashed_address) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => {
-                                let anchor = match storage_roots.get(hashed_address) {
-                                    Some(root) => b256_from_le_words(*root),
-                                    None => state_trie
-                                        .get(*hashed_address)
-                                        .map_err(|_| {
-                                            StatelessTrieError::StatelessStateRootCalculationFailed
-                                        })?
-                                        .map_or(EMPTY_ROOT_HASH, |a| a.storage_root),
-                                };
-                                entry.insert(RlpTrie::from_digest_root(anchor))
-                            }
+                        let (root_words, slot_state) = lookup_pre_storage_anchor(
+                            account_root_slot,
+                            storage_roots,
+                            resolver,
+                            hashed_address,
+                        )?;
+                        if slot_state & VERIFIED_SLOT_BIT != 0 {
+                            Some((slot_state & !VERIFIED_SLOT_BIT) as usize - 1)
+                        } else if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
+                            None
+                        } else {
+                            Some(
+                                resolver
+                                    .resolve_storage_root(slot_state as u32, root_words)
+                                    .map_err(|_| {
+                                        StatelessTrieError::StatelessStateRootCalculationFailed
+                                    })?,
+                            )
                         }
                     };
 
-                    let mut slots: Vec<_> = storage.storage.iter().collect();
-                    slots.sort_unstable_by_key(|(hashed_key, _)| *hashed_key);
-                    for &(hashed_key, value) in &slots {
-                        if !value.is_zero() {
-                            storage_trie.inner.insert_with(
-                                hashed_key,
-                                encode_trie_value::<33>(value, &mut encoded_values),
-                                resolver,
-                            );
+                    if storage.storage.is_empty() {
+                        match pre_slot {
+                            None => EMPTY_ROOT_HASH,
+                            Some(s) => resolver
+                                .compute_post_root(Some(s), &[], &[], &mut scratch)
+                                .map_err(|_| {
+                                    StatelessTrieError::StatelessStateRootCalculationFailed
+                                })?,
                         }
-                    }
-                    // removals must happen last, otherwise unresolved orphans might still exist
-                    // (insert-before-remove preserved)
-                    for &(hashed_key, value) in &slots {
-                        if value.is_zero() {
-                            storage_trie.remove_with(hashed_key, resolver);
+                    } else {
+                        slots_scratch.clear();
+                        slots_scratch.extend(storage.storage.iter().map(|(&k, &v)| (k, v)));
+                        if slots_scratch.len() > 1 {
+                            slots_scratch.sort_unstable_by_key(|(k, _)| *k);
                         }
-                    }
 
-                    storage_trie.hash()
+                        slot_buf.clear();
+                        slot_updates.clear();
+                        slot_updates.reserve(slots_scratch.len());
+                        slot_buf.reserve(slots_scratch.len().saturating_mul(33));
+
+                        for &(hashed_key, value) in &slots_scratch {
+                            if value.is_zero() {
+                                slot_updates.push(post_root::Update {
+                                    key: hashed_key,
+                                    value: None,
+                                });
+                            } else {
+                                let start = slot_buf.len() as u32;
+                                value.encode(&mut slot_buf);
+                                let end = slot_buf.len() as u32;
+                                slot_updates.push(post_root::Update {
+                                    key: hashed_key,
+                                    value: Some((start, end)),
+                                });
+                            }
+                        }
+
+                        resolver
+                            .compute_post_root(pre_slot, &slot_updates, &slot_buf, &mut scratch)
+                            .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?
+                    }
                 }
             };
 
-            let account = TrieAccount {
+            let trie_account = TrieAccount {
                 nonce: account.nonce,
                 balance: account.balance,
                 storage_root,
                 code_hash: account.bytecode_hash.unwrap_or(KECCAK256_EMPTY),
             };
-            state_trie.inner.insert(
-                *hashed_address,
-                encode_trie_value::<110>(&account, &mut encoded_values),
-            );
-        }
-        for hashed_address in &removed_accounts {
-            self.remove_account(hashed_address);
+            let start = account_buf.len() as u32;
+            trie_account.encode(&mut account_buf);
+            let end = account_buf.len() as u32;
+            account_updates.push(post_root::Update {
+                key: *hashed_address,
+                value: Some((start, end)),
+            });
         }
 
         #[cfg(feature = "premeasure")]
         crate::premeasure::PRE_STATE_HASH.record();
-        let root = self.state.hash();
+        let root = resolver
+            .compute_post_root(
+                account_root_slot,
+                &account_updates,
+                &account_buf,
+                &mut scratch,
+            )
+            .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
         #[cfg(feature = "premeasure")]
         crate::premeasure::POST_ROOT.record();
         Ok(root)
-    }
-}
-
-#[cfg(test)]
-mod encoding_slab_tests {
-    use super::*;
-    use alloy_primitives::{bytes::BytesMut, keccak256};
-
-    #[test]
-    fn shared_value_encodings_and_roots_match_independent_allocations() {
-        let mut seed = 0x826e_c45b_710a_3df9u64;
-        let mut random = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut slab = BytesMut::with_capacity(1);
-        let mut retained = Vec::new();
-        let mut actual = CachedTrie::default();
-        let mut reference = CachedTrie::default();
-        for i in 0..256u64 {
-            let value =
-                U256::from_limbs([random(), random(), random(), random()]) >> (i as usize % 256);
-            let encoded = encode_trie_value::<33>(&value, &mut slab);
-            let expected = alloy_rlp::encode(value);
-            assert_eq!(encoded.as_ref(), expected.as_slice());
-            assert_eq!(keccak256(&encoded), keccak256(&expected));
-            let key = keccak256(i.to_be_bytes());
-            actual.insert(key, encoded.clone());
-            reference.insert(key, expected.clone());
-            retained.push((encoded, expected));
-            let account = TrieAccount {
-                nonce: random(),
-                balance: value,
-                storage_root: B256::from(value.to_be_bytes::<32>()),
-                code_hash: B256::from(
-                    U256::from_limbs([random(), random(), random(), random()]).to_be_bytes::<32>(),
-                ),
-            };
-            let encoded = encode_trie_value::<110>(&account, &mut slab);
-            let expected = alloy_rlp::encode(account);
-            assert_eq!(encoded.as_ref(), expected.as_slice());
-            assert_eq!(keccak256(&encoded), keccak256(&expected));
-            let key = keccak256((i + 256).to_be_bytes());
-            actual.insert(key, encoded.clone());
-            reference.insert(key, expected.clone());
-            retained.push((encoded, expected));
-        }
-        drop(slab);
-        for (encoded, expected) in retained {
-            assert_eq!(encoded.as_ref(), expected.as_slice());
-        }
-        assert_eq!(actual.hash(), reference.hash());
     }
 }
