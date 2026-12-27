@@ -1,4 +1,4 @@
-use super::{recover_block, verify_and_compute_sender};
+use super::{is_homestead_block, prepare_tx_batch, recover_block, verify_and_compute_sender};
 use crate::{StatelessValidationError, UncompressedPublicKey};
 use alloc::{vec, vec::Vec};
 use alloy_eips::eip2718::Decodable2718;
@@ -134,7 +134,32 @@ fn tx_sender_enforces_homestead_boundary() {
     .unwrap();
     assert_eq!(recovered.senders(), [HIGH_S.sender]);
     assert!(matches!(
-        recover_block(block(HOMESTEAD_BLOCK, vec![tx]), vec![HIGH_S.signer()]),
+        recover_block(
+            block(HOMESTEAD_BLOCK, vec![tx.clone()]),
+            vec![HIGH_S.signer()]
+        ),
+        Err(StatelessValidationError::HomesteadSignatureNotNormalized)
+    ));
+
+    let (items, senders) = prepare_tx_batch(
+        &[HIGH_S.signer()],
+        core::slice::from_ref(&tx),
+        is_homestead_block(HOMESTEAD_BLOCK - 1),
+    )
+    .unwrap();
+    assert_eq!(senders, [HIGH_S.sender]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].r, *tx.signature().r().as_limbs());
+    assert_eq!(items[0].s, *tx.signature().s().as_limbs());
+    assert_eq!(items[0].msg, tx.signature_hash().0);
+    assert_eq!(items[0].key, HIGH_S.key);
+    assert_eq!(items[0].recid, u8::from(tx.signature().v()));
+    assert!(matches!(
+        prepare_tx_batch(
+            &[HIGH_S.signer()],
+            &[tx],
+            is_homestead_block(HOMESTEAD_BLOCK),
+        ),
         Err(StatelessValidationError::HomesteadSignatureNotNormalized)
     ));
 }
@@ -243,6 +268,44 @@ fn tx_sender_rejects_compact_valid_wrong_key() {
             Err(StatelessValidationError::SignerRecovery)
         ));
     });
+}
+
+#[test]
+fn tx_sender_rejects_signature_for_another_message_and_point_at_infinity() {
+    const ORDER: U256 = U256::from_be_bytes(hex!(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+    ));
+    const G_X: U256 = U256::from_be_bytes(hex!(
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    ));
+
+    let eip155_sig = *EIP155.transaction().signature();
+    let wrong_msg_tx = TransactionSigned::new_unhashed(
+        RIGHT_VRS.transaction().into_signed().tx().clone(),
+        eip155_sig,
+    );
+    assert!(matches!(
+        recover_block(
+            block(HOMESTEAD_BLOCK, vec![wrong_msg_tx]),
+            vec![EIP155.signer()]
+        ),
+        Err(StatelessValidationError::SignerRecovery)
+    ));
+
+    // Choose R = ±G with low s so that s·R − z·G = ∞.
+    let signed = EIP155.transaction().into_signed();
+    let z = U256::from_be_bytes(EIP155.transaction().signature_hash().0) % ORDER;
+    let (s, parity) = if z > alloy_consensus::crypto::SECP256K1N_HALF {
+        (ORDER - z, true)
+    } else {
+        (z, false)
+    };
+    let inf_tx =
+        TransactionSigned::new_unhashed(signed.tx().clone(), Signature::new(G_X, s, parity));
+    assert!(matches!(
+        recover_block(block(HOMESTEAD_BLOCK, vec![inf_tx]), vec![EIP155.signer()]),
+        Err(StatelessValidationError::SignerRecovery)
+    ));
 }
 
 #[test]
