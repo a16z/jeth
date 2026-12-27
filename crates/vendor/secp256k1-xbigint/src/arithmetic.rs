@@ -1,18 +1,19 @@
 use core::ops::{Deref, DerefMut};
 
-/// Four little-endian `u64` limbs, aligned to 32 bytes.
-#[repr(C, align(32))]
+/// Four little-endian `u64` limbs, 8-byte aligned for Xbigint ports.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, Eq)]
 pub struct U256(pub [u64; 4]);
 
 /// Compares limbs. A derived comparison of `[u64; 4]` compiles to a byte-wise
 /// `memcmp` call on RV64IM, about 200 cycles for equal values.
 impl PartialEq for U256 {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(&other.0)
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
+        ((self.0[0] ^ other.0[0])
+            | (self.0[1] ^ other.0[1])
+            | (self.0[2] ^ other.0[2])
+            | (self.0[3] ^ other.0[3]))
             == 0
     }
 }
@@ -32,6 +33,16 @@ impl DerefMut for U256 {
 }
 
 impl U256 {
+    #[inline(always)]
+    pub(crate) const fn is_zero(&self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_u128(value: u128) -> Self {
+        Self([value as u64, (value >> 64) as u64, 0, 0])
+    }
+
     /// Reads a big-endian 32-byte integer.
     pub fn from_be_bytes(bytes: &[u8; 32]) -> Self {
         let limb = |i: usize| {
@@ -74,10 +85,26 @@ pub(super) const P_COMPLEMENT: [u64; 1] = [C];
 /// `2^256 − N`.
 pub(super) const N_COMPLEMENT: [u64; 3] = [0x402d_a173_2fc9_bebf, 0x4551_2319_50b7_5fc4, 1];
 
-pub(super) fn lt(a: &U256, b: &U256) -> bool {
-    sub4(a, b).1
+#[inline(always)]
+pub(super) fn lt_p(a: &U256) -> bool {
+    !(a[3] == u64::MAX && a[2] == u64::MAX && a[1] == u64::MAX && a[0] >= P[0])
 }
 
+#[inline(always)]
+pub(super) fn lt_n(a: &U256) -> bool {
+    if a[3] != u64::MAX {
+        return true;
+    }
+    if a[2] != N[2] {
+        return a[2] < N[2];
+    }
+    if a[1] != N[1] {
+        return a[1] < N[1];
+    }
+    a[0] < N[0]
+}
+
+#[inline(always)]
 pub(super) fn add4(a: &U256, b: &U256) -> (U256, bool) {
     let mut sum = ZERO;
     let mut carry = false;
@@ -90,6 +117,7 @@ pub(super) fn add4(a: &U256, b: &U256) -> (U256, bool) {
     (sum, carry)
 }
 
+#[inline(always)]
 pub(super) fn sub4(a: &U256, b: &U256) -> (U256, bool) {
     let mut difference = ZERO;
     let mut borrow = false;
@@ -136,8 +164,9 @@ pub(super) fn sub_mod(a: &U256, b: &U256, m: &U256) -> U256 {
 /// `a mod P` for any `a < 2^256`. The top three limbs of `P` are all ones,
 /// so `a ≥ P` exactly when those of `a` are too and its low limb is at least
 /// `P`'s; then `a − P` is the excess of that limb.
+#[inline(always)]
 pub(super) fn canonical_p(a: &U256) -> U256 {
-    if a[1] & a[2] & a[3] == u64::MAX && a[0] >= P[0] {
+    if a[3] == u64::MAX && a[2] == u64::MAX && a[1] == u64::MAX && a[0] >= P[0] {
         U256([a[0] - P[0], 0, 0, 0])
     } else {
         *a
@@ -147,25 +176,99 @@ pub(super) fn canonical_p(a: &U256) -> U256 {
 /// `a + b mod P` for `a, b < P`.
 #[inline(always)]
 pub(super) fn add_p(a: &U256, b: &U256) -> U256 {
-    let (sum, carry) = add4(a, b);
+    let (mut sum, carry) = add4(a, b);
     if carry {
         // `a + b − P = sum + C`, which is below `P`.
-        add4(&sum, &U256([C, 0, 0, 0])).0
+        let (low, c) = sum[0].overflowing_add(C);
+        sum[0] = low;
+        if c {
+            let (s1, c) = sum[1].overflowing_add(1);
+            sum[1] = s1;
+            if c {
+                let (s2, c) = sum[2].overflowing_add(1);
+                sum[2] = s2;
+                if c {
+                    sum[3] = sum[3].wrapping_add(1);
+                }
+            }
+        }
+        sum
     } else {
         canonical_p(&sum)
+    }
+}
+
+/// Returns `P[0] = 2^64 − C` as a register value so LLVM reuses one register
+/// for both `d0 + P[0]` and the carry check `low < d0` instead of
+/// rematerializing `C − 1` at every `sub_p` borrow site.
+#[inline(always)]
+fn p0_reg() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut p0 = P[0];
+        // SAFETY: empty asm with `pure, nomem, nostack` passes `p0` through unchanged.
+        unsafe {
+            core::arch::asm!("/* {0} */", inout(reg) p0, options(pure, nomem, nostack));
+        }
+        p0
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        P[0]
+    }
+}
+
+/// Completes `a − b + P = (a − b mod 2^256) − C` after a borrowing 4-limb
+/// subtraction. Adding `P[0] = 2^64 − C` carries iff `difference[0] ≥ C`, so
+/// both the low-limb update and borrow test reuse the same constant `P[0]`.
+#[inline(always)]
+pub(super) fn sub_c(difference: &mut U256) {
+    let d0 = difference[0];
+    let low = d0.wrapping_add(p0_reg());
+    difference[0] = low;
+    if low >= d0 {
+        let (d1, b1) = difference[1].overflowing_sub(1);
+        difference[1] = d1;
+        if b1 {
+            let (d2, b2) = difference[2].overflowing_sub(1);
+            difference[2] = d2;
+            if b2 {
+                difference[3] = difference[3].wrapping_sub(1);
+            }
+        }
     }
 }
 
 /// `a − b mod P` for `a, b < P`.
 #[inline(always)]
 pub(super) fn sub_p(a: &U256, b: &U256) -> U256 {
-    let (difference, borrow) = sub4(a, b);
+    let (mut difference, borrow) = sub4(a, b);
     if borrow {
-        // `a − b + P = difference − C`, which is positive.
-        sub4(&difference, &U256([C, 0, 0, 0])).0
-    } else {
-        difference
+        sub_c(&mut difference);
     }
+    difference
+}
+
+/// `P − a` for `0 < a < P`.
+#[inline(always)]
+pub(super) fn neg_nonzero_p(a: &U256) -> U256 {
+    debug_assert!(!a.is_zero() && lt_p(a));
+    let (d0, borrow) = P[0].overflowing_sub(a[0]);
+    let mut d1 = !a[1];
+    let mut d2 = !a[2];
+    let mut d3 = !a[3];
+    if borrow {
+        let (v1, b1) = d1.overflowing_sub(1);
+        d1 = v1;
+        if b1 {
+            let (v2, b2) = d2.overflowing_sub(1);
+            d2 = v2;
+            if b2 {
+                d3 = d3.wrapping_sub(1);
+            }
+        }
+    }
+    U256([d0, d1, d2, d3])
 }
 
 pub(super) fn mul_wide(a: &U256, b: &U256) -> [u64; 8] {
@@ -296,6 +399,11 @@ mod tests {
         let values = values();
         assert!(values.iter().all(|value| big(value) < p));
         for a in &values {
+            if !a.is_zero() {
+                let expected_neg = (&p - big(a)) % &p;
+                assert_eq!(big(&neg_nonzero_p(a)), expected_neg, "neg_nonzero_p {a:?}");
+            }
+            assert!(lt_p(a));
             for b in &values {
                 assert_eq!(big(&add_p(a, b)), (big(a) + big(b)) % &p, "{a:?} {b:?}");
                 assert_eq!(
@@ -305,7 +413,24 @@ mod tests {
                 );
             }
         }
+        // Multi-limb carry/borrow propagation edges for add_p, sub_p, and neg_nonzero_p.
         let max = u64::MAX;
+        for a in [
+            U256([max, max, max, 0]),
+            U256([P[0] + 1, 0, 0, 0]),
+            U256([P[0] + 1, max, 0, 0]),
+            U256([P[0] + 1, max, max, 0]),
+            U256([0, 0, 0, 1]),
+        ] {
+            assert!(lt_p(&a));
+            assert_eq!(big(&neg_nonzero_p(&a)), &p - big(&a), "neg edge {a:?}");
+            assert_eq!(
+                big(&add_p(&a, &U256([P[0] - 1, max, max, max]))),
+                (big(&a) + &p - 1u32) % &p
+            );
+            assert_eq!(big(&sub_p(&U256([0, 0, 0, 0]), &a)), &p - big(&a));
+            assert_eq!(big(&sub_p(&ONE, &U256([2, 0, 0, 0]))), &p - 1u32);
+        }
         for a in [
             P,
             add4(&P, &ONE).0,
@@ -313,7 +438,22 @@ mod tests {
             U256([P[0] - 1, max, max, max]),
             U256([max, max, max - 1, max]),
         ] {
+            assert_eq!(lt_p(&a), big(&a) < p, "lt_p {a:?}");
             assert_eq!(big(&canonical_p(&a)), big(&a) % &p, "{a:?}");
+        }
+        let n = big(&N);
+        for a in [
+            ZERO,
+            ONE,
+            sub4(&N, &ONE).0,
+            N,
+            add4(&N, &ONE).0,
+            U256([N[0], N[1] - 1, N[2], N[3]]),
+            U256([N[0], N[1], N[2] - 1, N[3]]),
+            U256([N[0], N[1], N[2] + 1, N[3]]),
+            U256([max; 4]),
+        ] {
+            assert_eq!(lt_n(&a), big(&a) < n, "lt_n {a:?}");
         }
     }
 

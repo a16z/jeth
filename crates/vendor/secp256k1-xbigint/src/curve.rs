@@ -6,11 +6,14 @@
 //! addition one inverse and three, against seven and eleven to sixteen
 //! products in Jacobian coordinates.
 
-use crate::arithmetic::{add_mod, add_p, mul_shift_384, sub4, sub_mod, sub_p};
-use crate::{chain, square_times, Backend, Event, Modulus, Phase, N, U256, ZERO};
+use crate::arithmetic::{
+    add_mod, add_p, mul_shift_384, neg_nonzero_p, sub4, sub_c, sub_mod, sub_p,
+};
+use crate::{chain, square_times_into, Backend, Event, Modulus, Phase, N, U256, ZERO};
+use core::mem::MaybeUninit;
 
 /// A cube root of unity mod `P`: `λ·(x, y) = (β·x, y)` for every point.
-const BETA: U256 = U256([
+pub(crate) const BETA: U256 = U256([
     0xc139_6c28_7195_01ee,
     0x9cf0_4975_12f5_8995,
     0x6e64_479e_ac34_34e9,
@@ -64,7 +67,7 @@ const TABLE: usize = 1 << (W - 2);
 const DIGITS: usize = 129;
 
 /// `(2i + 1)·G` in affine coordinates.
-const G_ODD: [Affine; TABLE] = [
+pub(crate) const G_ODD: [Affine; TABLE] = [
     affine(
         [
             0x59f2_815b_16f8_1798,
@@ -179,6 +182,58 @@ const G_ODD: [Affine; TABLE] = [
     ),
 ];
 
+/// `β·G_ODD[i].x mod P`, the abscissae of `(2i + 1)·λ·G`.
+pub(crate) const G_LAMBDA_X: [U256; TABLE] = [
+    U256([
+        0xa7bb_a044_00b8_8fcb,
+        0x8728_4406_7f15_e98d,
+        0xab01_02b6_9690_2325,
+        0xbcac_e2e9_9da0_1887,
+    ]),
+    U256([
+        0xf7f0_728c_7720_6b2f,
+        0x8af1_e022_c6dc_8e1c,
+        0x8dcd_8dcf_2a28_fa2f,
+        0xdf6e_df03_731f_9b4b,
+    ]),
+    U256([
+        0x138c_6946_95a8_3668,
+        0xa045_693e_e0d0_97cc,
+        0xf79f_54fb_ccb9_4671,
+        0x337b_52e3_acda_49df,
+    ]),
+    U256([
+        0x3bc4_686e_4e53_bc94,
+        0x0d3b_20e2_0faf_7aaa,
+        0xa4fe_c4d1_c095_c06e,
+        0x13f2_6e75_4bea_0b77,
+    ]),
+    U256([
+        0x20cd_912e_6595_3a52,
+        0xb565_cdf5_ef6d_44e1,
+        0x7b65_58af_ec58_ab20,
+        0x87b4_0403_7e44_e819,
+    ]),
+    U256([
+        0xc5ff_4334_bb20_9ce7,
+        0x7985_9bb7_0b5f_f620,
+        0x8d89_7c41_bebf_1a26,
+        0x51f4_d3d1_171d_ac1d,
+    ]),
+    U256([
+        0x60aa_ee6a_475f_b678,
+        0x3290_7ed7_4a3d_0562,
+        0x0704_6c45_78fc_783b,
+        0xf14d_5837_4bb8_90a2,
+    ]),
+    U256([
+        0x3ac0_a40c_71b1_b3b4,
+        0x05cc_3bc9_c1c0_a639,
+        0x0e1b_4825_512b_6948,
+        0x805f_1105_f5f9_454a,
+    ]),
+];
+
 /// A finite point. `None` stands for the point at infinity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Affine {
@@ -195,9 +250,9 @@ const fn affine(x: [u64; 4], y: [u64; 4]) -> Affine {
 
 /// A GLV half `±magnitude` with `magnitude < 2^128`.
 #[derive(Clone, Copy, Debug)]
-struct Half {
-    magnitude: u128,
-    negative: bool,
+pub(crate) struct Half {
+    pub(crate) magnitude: u128,
+    pub(crate) negative: bool,
 }
 
 /// Field and scalar operations on canonical values (below their modulus).
@@ -223,7 +278,6 @@ impl<B: Backend> Ctx<'_, B> {
 
         self.phase(Phase::Tables);
         // `λ·(x, y) = (β·x, y)`, so the endomorphism tables hold only `x`.
-        let g_lambda_x: [U256; TABLE] = core::array::from_fn(|i| self.fmul(&BETA, &G_ODD[i].x));
         let Some(r_odd) = self.odd_multiples(point) else {
             // `2·point = ∞` has no solution on a curve of odd order.
             return Some(None);
@@ -231,44 +285,61 @@ impl<B: Backend> Ctx<'_, B> {
         let r_lambda_x: [U256; TABLE] = core::array::from_fn(|i| self.fmul(&BETA, &r_odd[i].x));
 
         self.phase(Phase::Ladder);
-        let digits = [wnaf(k1), wnaf(k2), wnaf(m1), wnaf(m2)];
+        let mut digits = [[0i8; 4]; DIGITS];
+        wnaf_col(k1, &mut digits, 0);
+        wnaf_col(k2, &mut digits, 1);
+        wnaf_col(m1, &mut digits, 2);
+        wnaf_col(m2, &mut digits, 3);
         // The accumulator is updated in place: moving a 96-byte `Option<Affine>`
         // compiles to a `memcpy` call.
         let mut q = Affine { x: ZERO, y: ZERO };
         let mut finite = false;
-        for i in (0..DIGITS).rev() {
+        for row in digits.iter().rev() {
             if finite {
-                finite = self.double(&mut q);
+                self.double(&mut q);
             }
-            // The digits of `k1`, `k2`, `m1` and `m2` select multiples of `G`,
-            // `λ·G`, `point` and `λ·point`.
-            for (j, expansion) in digits.iter().enumerate() {
-                let Some((index, negative)) = digit(expansion[i]) else {
-                    continue;
-                };
-                let (x, y) = match j {
-                    0 => (&G_ODD[index].x, &G_ODD[index].y),
-                    1 => (&g_lambda_x[index], &G_ODD[index].y),
-                    2 => (&r_odd[index].x, &r_odd[index].y),
-                    _ => (&r_lambda_x[index], &r_odd[index].y),
-                };
-                let negated;
-                let y = if negative {
-                    negated = self.fneg(y);
-                    &negated
-                } else {
-                    y
-                };
-                if finite {
-                    finite = self.add(&mut q, x, y);
-                } else {
-                    q.x = *x;
-                    q.y = *y;
-                    finite = true;
-                }
+            if u32::from_ne_bytes(row.map(|d| d as u8)) == 0 {
+                continue;
             }
+            self.ladder_step(&mut q, &mut finite, row[0], |i| (&G_ODD[i].x, &G_ODD[i].y));
+            self.ladder_step(&mut q, &mut finite, row[1], |i| {
+                (&G_LAMBDA_X[i], &G_ODD[i].y)
+            });
+            self.ladder_step(&mut q, &mut finite, row[2], |i| (&r_odd[i].x, &r_odd[i].y));
+            self.ladder_step(&mut q, &mut finite, row[3], |i| {
+                (&r_lambda_x[i], &r_odd[i].y)
+            });
         }
         Some(finite.then_some(q))
+    }
+
+    #[inline(always)]
+    fn ladder_step<'a>(
+        &mut self,
+        q: &mut Affine,
+        finite: &mut bool,
+        d: i8,
+        lookup: impl FnOnce(usize) -> (&'a U256, &'a U256),
+    ) {
+        if d == 0 {
+            return;
+        }
+        let index = (d.unsigned_abs() >> 1) as usize;
+        let (x, y) = lookup(index);
+        let negated;
+        let y = if d < 0 {
+            negated = self.fneg_nonzero(y);
+            &negated
+        } else {
+            y
+        };
+        if *finite {
+            *finite = self.add(q, x, y);
+        } else {
+            q.x = *x;
+            q.y = *y;
+            *finite = true;
+        }
     }
 
     pub(crate) fn phase(&mut self, phase: Phase) {
@@ -277,10 +348,6 @@ impl<B: Backend> Ctx<'_, B> {
 
     pub(crate) fn fmul(&mut self, a: &U256, b: &U256) -> U256 {
         self.backend.mul(Modulus::Base, a, b)
-    }
-
-    fn finv(&mut self, a: &U256) -> U256 {
-        self.backend.inv(Modulus::Base, a)
     }
 
     fn fadd(&mut self, a: &U256, b: &U256) -> U256 {
@@ -293,40 +360,50 @@ impl<B: Backend> Ctx<'_, B> {
         sub_p(a, b)
     }
 
-    pub(crate) fn fneg(&mut self, a: &U256) -> U256 {
-        self.fsub(&ZERO, a)
+    pub(crate) fn fneg_nonzero(&mut self, a: &U256) -> U256 {
+        self.backend.observe(Event::Sub(Modulus::Base));
+        neg_nonzero_p(a)
     }
 
     /// `x³ + 7`.
     pub(crate) fn curve_rhs(&mut self, x: &U256) -> U256 {
-        let x2 = self.fmul(x, x);
-        let x3 = self.fmul(&x2, x);
-        self.fadd(&x3, &B)
+        let mut x2 = MaybeUninit::<U256>::uninit();
+        let mut x3 = MaybeUninit::<U256>::uninit();
+        let x2 = self.backend.mul_into(Modulus::Base, x, x, &mut x2);
+        let x3 = self.backend.mul_into(Modulus::Base, x2, x, &mut x3);
+        self.fadd(x3, &B)
     }
 
     /// The square root `a^((P+1)/4)`, or `None` when `a` is not a square.
     pub(crate) fn fsqrt(&mut self, a: &U256) -> Option<U256> {
         let [x2, x22, x223] = chain(self.backend, a);
-        let t = square_times(self.backend, &x223, 23, &x22);
-        let t = square_times(self.backend, &t, 6, &x2);
-        let t = self.fmul(&t, &t);
-        let root = self.fmul(&t, &t);
-        (self.fmul(&root, &root) == *a).then_some(root)
+        let mut t0 = MaybeUninit::<U256>::uninit();
+        let mut t1 = MaybeUninit::<U256>::uninit();
+        let t = square_times_into(self.backend, &x223, 23, &x22, &mut t0);
+        let t = square_times_into(self.backend, t, 6, &x2, &mut t1);
+        let sq = self.backend.mul_into(Modulus::Base, t, t, &mut t0);
+        let root = self.backend.mul_into(Modulus::Base, sq, sq, &mut t1);
+        let check = self.backend.mul_into(Modulus::Base, root, root, &mut t0);
+        (*check == *a).then_some(*root)
     }
 
     /// Writes `k = k1 + k2·λ mod N` with `|k1|, |k2| < 2^128`
     /// (libsecp256k1 `secp256k1_scalar_split_lambda`).
-    fn split(&mut self, k: &U256) -> Option<[Half; 2]> {
+    pub(crate) fn split(&mut self, k: &U256) -> Option<[Half; 2]> {
         let c1 = mul_shift_384(k, &G1);
         let c2 = mul_shift_384(k, &G2);
-        let k2 = add_mod(
-            &self.backend.mul(Modulus::Order, &c1, &MINUS_B1),
-            &self.backend.mul(Modulus::Order, &c2, &MINUS_B2),
-            &N,
-        );
-        let k2_lambda = self.backend.mul(Modulus::Order, &k2, &LAMBDA);
+        let mut t0 = MaybeUninit::<U256>::uninit();
+        let mut t1 = MaybeUninit::<U256>::uninit();
+        let p1 = self
+            .backend
+            .mul_into(Modulus::Order, &c1, &MINUS_B1, &mut t0);
+        let p2 = self
+            .backend
+            .mul_into(Modulus::Order, &c2, &MINUS_B2, &mut t1);
+        let k2 = add_mod(p1, p2, &N);
+        let k2_lambda = self.backend.mul_into(Modulus::Order, &k2, &LAMBDA, &mut t0);
         // `k < N`, so it is already canonical.
-        let k1 = sub_mod(k, &k2_lambda, &N);
+        let k1 = sub_mod(k, k2_lambda, &N);
         Some([half(&k1)?, half(&k2)?])
     }
 
@@ -334,9 +411,7 @@ impl<B: Backend> Ctx<'_, B> {
     /// point at infinity, which needs an even-order point.
     fn odd_multiples(&mut self, point: &Affine) -> Option<[Affine; TABLE]> {
         let mut double = *point;
-        if !self.double(&mut double) {
-            return None;
-        }
+        self.double(&mut double);
         let mut table = [*point; TABLE];
         for i in 1..TABLE {
             table[i] = table[i - 1];
@@ -348,54 +423,73 @@ impl<B: Backend> Ctx<'_, B> {
     }
 
     /// Replaces `p` by `2·p`, with slope `λ = (3/2)·x²/y`: one inverse and
-    /// five products. Returns `false` for the point at infinity, at `y = 0`,
-    /// which keeps zero away from the inverse; it does not occur on
-    /// secp256k1, whose order is odd.
-    fn double(&mut self, p: &mut Affine) -> bool {
-        if p.y == ZERO {
-            return false;
+    /// five products. Every finite point on secp256k1 has `y ≠ 0` because the
+    /// curve has odd prime order (no 2-torsion), so `p.y` is never zero.
+    #[inline(never)]
+    pub(crate) fn double(&mut self, p: &mut Affine) {
+        debug_assert!(!p.y.is_zero());
+        let mut tmp0 = MaybeUninit::<U256>::uninit();
+        let mut tmp1 = MaybeUninit::<U256>::uninit();
+        let mut slope = MaybeUninit::<U256>::uninit();
+        let xx = self.backend.mul_into(Modulus::Base, &p.x, &p.x, &mut tmp0);
+        let numerator = self
+            .backend
+            .mul_into(Modulus::Base, xx, &THREE_HALVES, &mut tmp1);
+        let y_inv = self.backend.inv_into(Modulus::Base, &p.y, &mut tmp0);
+        let slope = self
+            .backend
+            .mul_into(Modulus::Base, numerator, y_inv, &mut slope);
+        let slope2 = self
+            .backend
+            .mul_into(Modulus::Base, slope, slope, &mut tmp0);
+        let t = self.fsub(slope2, &p.x);
+        let x3 = self.fsub(&t, &p.x);
+        let dx = self.fsub(&p.x, &x3);
+        p.x = x3;
+        let prod = self.backend.mul_into(Modulus::Base, slope, &dx, &mut tmp1);
+        p.y = self.fsub(prod, &p.y);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_same_x(&mut self, p: &mut Affine, y: &U256) -> bool {
+        if *y == p.y {
+            self.double(p);
+            true
+        } else {
+            false
         }
-        let xx = self.fmul(&p.x, &p.x);
-        let numerator = self.fmul(&xx, &THREE_HALVES);
-        let y_inv = self.finv(&p.y);
-        let slope = self.fmul(&numerator, &y_inv);
-        let x_other = p.x;
-        self.chord_end(&slope, p, &x_other);
-        true
     }
 
     /// Replaces `p` by `p + (x, y)`, with slope `λ = (y − y_p)/(x − x_p)`:
     /// one inverse and three products. Equal abscissae give the doubling or
     /// the point at infinity (`false`), so the inverse never sees zero.
-    fn add(&mut self, p: &mut Affine, x: &U256, y: &U256) -> bool {
-        let dx = self.fsub(x, &p.x);
-        let dy = self.fsub(y, &p.y);
-        if dx == ZERO {
-            return dy == ZERO && self.double(p);
+    #[inline(never)]
+    pub(crate) fn add(&mut self, p: &mut Affine, x: &U256, y: &U256) -> bool {
+        self.backend.observe(Event::Sub(Modulus::Base));
+        let (mut dx, borrow) = sub4(x, &p.x);
+        if borrow {
+            sub_c(&mut dx);
+        } else if dx.is_zero() {
+            return self.add_same_x(p, y);
         }
-        let dx_inv = self.finv(&dx);
-        let slope = self.fmul(&dy, &dx_inv);
-        self.chord_end(&slope, p, x);
+        let mut inv = MaybeUninit::<U256>::uninit();
+        let mut slope = MaybeUninit::<U256>::uninit();
+        let mut tmp = MaybeUninit::<U256>::uninit();
+        let dx_inv = self.backend.inv_into(Modulus::Base, &dx, &mut inv);
+        let dy = self.fsub(y, &p.y);
+        let slope = self
+            .backend
+            .mul_into(Modulus::Base, &dy, dx_inv, &mut slope);
+        let slope2 = self.backend.mul_into(Modulus::Base, slope, slope, &mut tmp);
+        let t = self.fsub(slope2, &p.x);
+        let x3 = self.fsub(&t, x);
+        let d = self.fsub(&p.x, &x3);
+        p.x = x3;
+        let prod = self.backend.mul_into(Modulus::Base, slope, &d, &mut tmp);
+        p.y = self.fsub(prod, &p.y);
         true
     }
-
-    /// Replaces `p` by the third intersection, negated, of the line through
-    /// `p` with slope `λ`, where `x_other` is the abscissa of the second point
-    /// on the line: `x₃ = λ² − x_p − x_other`, `y₃ = λ·(x_p − x₃) − y_p`.
-    fn chord_end(&mut self, slope: &U256, p: &mut Affine, x_other: &U256) {
-        let slope2 = self.fmul(slope, slope);
-        let t = self.fsub(&slope2, &p.x);
-        let x = self.fsub(&t, x_other);
-        let dx = self.fsub(&p.x, &x);
-        let t = self.fmul(slope, &dx);
-        p.y = self.fsub(&t, &p.y);
-        p.x = x;
-    }
-}
-
-/// The table index and sign of a nonzero wNAF digit.
-fn digit(d: i8) -> Option<(usize, bool)> {
-    (d != 0).then(|| ((d.unsigned_abs() >> 1) as usize, d < 0))
 }
 
 fn half(k: &U256) -> Option<Half> {
@@ -410,9 +504,10 @@ fn half(k: &U256) -> Option<Half> {
     })
 }
 
-/// The width-`W` NAF of a GLV half, with its sign folded into the digits
-/// (libsecp256k1 `secp256k1_ecmult_wnaf`).
-fn wnaf(half: Half) -> [i8; DIGITS] {
+/// Writes the width-`W` NAF of a GLV half, with its sign folded into the
+/// digits (libsecp256k1 `secp256k1_ecmult_wnaf`), into column `col` of a zeroed
+/// row-major buffer.
+fn wnaf_col(half: Half, digits: &mut [[i8; 4]; DIGITS], col: usize) {
     let k = half.magnitude;
     let bits = |position: usize, count: usize| -> i32 {
         if position >= 128 {
@@ -421,7 +516,6 @@ fn wnaf(half: Half) -> [i8; DIGITS] {
             ((k >> position) & ((1 << count) - 1)) as i32
         }
     };
-    let mut digits = [0; DIGITS];
     let mut carry = 0;
     let mut bit = 0;
     while bit < DIGITS {
@@ -433,8 +527,24 @@ fn wnaf(half: Half) -> [i8; DIGITS] {
         let mut word = bits(bit, now) + carry;
         carry = (word >> (W - 1)) & 1;
         word -= carry << W;
-        digits[bit] = (if half.negative { -word } else { word }) as i8;
+        digits[bit][col] = (if half.negative { -word } else { word }) as i8;
         bit += now;
     }
-    digits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Software;
+
+    #[test]
+    fn precomputed_g_lambda_x_matches_endomorphism() {
+        let mut backend = Software;
+        for i in 0..TABLE {
+            assert_eq!(
+                G_LAMBDA_X[i],
+                backend.mul(Modulus::Base, &BETA, &G_ODD[i].x)
+            );
+        }
+    }
 }

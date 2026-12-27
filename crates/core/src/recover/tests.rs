@@ -246,6 +246,44 @@ fn tx_sender_rejects_compact_valid_wrong_key() {
 }
 
 #[test]
+fn tx_sender_rejects_signature_for_another_message_and_point_at_infinity() {
+    const ORDER: U256 = U256::from_be_bytes(hex!(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+    ));
+    const G_X: U256 = U256::from_be_bytes(hex!(
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    ));
+
+    let eip155_sig = *EIP155.transaction().signature();
+    let wrong_msg_tx = TransactionSigned::new_unhashed(
+        RIGHT_VRS.transaction().into_signed().tx().clone(),
+        eip155_sig,
+    );
+    assert!(matches!(
+        recover_block(
+            block(HOMESTEAD_BLOCK, vec![wrong_msg_tx]),
+            vec![EIP155.signer()]
+        ),
+        Err(StatelessValidationError::SignerRecovery)
+    ));
+
+    // Choose R = ±G with low s so that s·R − z·G = ∞.
+    let signed = EIP155.transaction().into_signed();
+    let z = U256::from_be_bytes(EIP155.transaction().signature_hash().0) % ORDER;
+    let (s, parity) = if z > alloy_consensus::crypto::SECP256K1N_HALF {
+        (ORDER - z, true)
+    } else {
+        (z, false)
+    };
+    let inf_tx =
+        TransactionSigned::new_unhashed(signed.tx().clone(), Signature::new(G_X, s, parity));
+    assert!(matches!(
+        recover_block(block(HOMESTEAD_BLOCK, vec![inf_tx]), vec![EIP155.signer()]),
+        Err(StatelessValidationError::SignerRecovery)
+    ));
+}
+
+#[test]
 fn native_validation_rejects_compact_valid_wrong_key() {
     check_compact_valid_wrong_keys(|tx, key| {
         let input = crate::BlockInput {

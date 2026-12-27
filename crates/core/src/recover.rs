@@ -21,6 +21,19 @@ pub fn recover_block(
     let chain_spec = crate::mainnet_spec();
     let is_homestead = chain_spec.is_homestead_active_at_block(block.header.number);
 
+    #[cfg(all(
+        target_arch = "riscv64",
+        feature = "portable",
+        feature = "guest-instrument",
+        not(feature = "secp-inline")
+    ))]
+    let senders = verify_tx_batch(&public_keys, &block.body().transactions, is_homestead)?;
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        feature = "portable",
+        feature = "guest-instrument",
+        not(feature = "secp-inline")
+    )))]
     let senders = public_keys
         .iter()
         .zip(block.body().transactions())
@@ -31,6 +44,93 @@ pub fn recover_block(
     Ok(RecoveredBlock::new(block, senders, block_hash))
 }
 
+/// Layout mirrored by `crates/rv64-guest/src/crypto.rs` for `jeth_verify_tx_batch`.
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "portable",
+    feature = "guest-instrument",
+    not(feature = "secp-inline")
+))]
+#[repr(C)]
+struct TxSignature {
+    r: [u64; 4],
+    s: [u64; 4],
+    msg: [u8; 32],
+    key: [u8; 65],
+    recid: u8,
+    _pad: [u8; 6],
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "portable",
+    feature = "guest-instrument",
+    not(feature = "secp-inline")
+))]
+const _: () = assert!(
+    core::mem::size_of::<TxSignature>() == 168 && core::mem::align_of::<TxSignature>() == 8
+);
+
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "portable",
+    feature = "guest-instrument",
+    not(feature = "secp-inline")
+))]
+extern "C" {
+    fn jeth_verify_tx_batch(items: *const TxSignature, len: usize) -> u8;
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "portable",
+    feature = "guest-instrument",
+    not(feature = "secp-inline")
+))]
+fn verify_tx_batch(
+    public_keys: &[UncompressedPublicKey],
+    transactions: &[TransactionSigned],
+    is_homestead: bool,
+) -> Result<Vec<Address>, StatelessValidationError> {
+    if transactions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::with_capacity(transactions.len());
+    let mut senders = Vec::with_capacity(transactions.len());
+    for (vk, tx) in public_keys.iter().zip(transactions) {
+        let sig = tx.signature();
+        // EIP-2: non-normalized (high-s) signatures are only valid pre-homestead.
+        if is_homestead && sig.s() > alloy_consensus::crypto::SECP256K1N_HALF {
+            return Err(StatelessValidationError::HomesteadSignatureNotNormalized);
+        }
+        if vk.0[0] != 0x04 {
+            return Err(StatelessValidationError::SignerRecovery);
+        }
+        items.push(TxSignature {
+            r: *sig.r().as_limbs(),
+            s: *sig.s().as_limbs(),
+            msg: tx.signature_hash().0,
+            key: vk.0,
+            recid: u8::from(sig.v()),
+            _pad: [0; 6],
+        });
+        senders.push(Address::from_word(alloy_primitives::keccak256(&vk.0[1..])));
+    }
+    // SAFETY: `jeth_verify_tx_batch` is exported by `crates/rv64-guest/src/crypto.rs`
+    // with the identical `TxSignature` layout; `items` is live for `items.len()`.
+    let ok = unsafe { jeth_verify_tx_batch(items.as_ptr(), items.len()) };
+    if ok == 0 {
+        return Err(StatelessValidationError::SignerRecovery);
+    }
+    Ok(senders)
+}
+
+#[cfg(not(all(
+    target_arch = "riscv64",
+    feature = "portable",
+    feature = "guest-instrument",
+    not(feature = "secp-inline")
+)))]
 pub(crate) fn verify_and_compute_sender(
     vk: &UncompressedPublicKey,
     tx: &TransactionSigned,
