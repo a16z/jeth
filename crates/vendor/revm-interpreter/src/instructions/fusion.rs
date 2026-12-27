@@ -70,7 +70,6 @@ fn finish_cond_jump<
     const FALLTHROUGH_COST: u64,
     const TAKEN_COST: u64,
     W: InterpreterTypes,
-    H: Host + ?Sized,
 >(
     interpreter: &mut crate::Interpreter<W>,
     push2_imm_ip: Ip,
@@ -148,7 +147,6 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-        H,
     >(
         context.interpreter,
         unsafe { ip.add(1) },
@@ -201,7 +199,6 @@ pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Size
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-        H,
     >(
         context.interpreter,
         unsafe { ip.add(1) },
@@ -320,7 +317,6 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST },
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-        H,
     >(
         context.interpreter,
         unsafe { ip.add(6) },

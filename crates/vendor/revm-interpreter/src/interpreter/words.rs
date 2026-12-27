@@ -103,8 +103,8 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
         let sh = (s * 8) as u32;
         let inv = 64 - sh;
         // SAFETY: `a` is the 8-aligned word containing `p`; each of the five words
-        // read holds at least one byte of [offset, offset + 32) — containing-word
-        // rule (module docs); natively the window was checked to lie in `data`.
+        // read holds at least one byte of [offset, offset + 32) (containing-word
+        // rule in module docs); natively the window was checked to lie in `data`.
         unsafe {
             let a = (p as usize & !7) as *const u64;
             let w0 = load_word::<0>(a);

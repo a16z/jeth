@@ -374,7 +374,7 @@ impl Stack {
     #[inline(always)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub unsafe fn popn_top<const POPN: usize>(&mut self) -> ([U256; POPN], &mut U256) {
-        debug_assert!(self.len() >= POPN + 1);
+        debug_assert!(self.len() > POPN);
         let top = self.top;
         let new_top = top.sub(POPN);
         self.top = new_top;
