@@ -131,6 +131,13 @@ impl StackTr for Stack {
         self.top != self.end
     }
 
+    #[cfg(feature = "push-jump-fusion")]
+    #[inline(always)]
+    unsafe fn discard_unchecked(&mut self, n: usize) {
+        debug_assert!(self.len() >= n);
+        self.top = self.top.sub(n);
+    }
+
     #[inline(always)]
     fn len(&self) -> usize {
         self.len()

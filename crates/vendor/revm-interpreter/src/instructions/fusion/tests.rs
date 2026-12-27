@@ -350,3 +350,64 @@ fn immediate_is_big_endian() {
         );
     }
 }
+
+#[test]
+fn cmp_and_push4_fusions_match_single_step_across_boundaries() {
+    let table = instruction_table::<EthInterpreter, DummyHost>();
+    assert!(matches(&table));
+
+    for op in [LT, GT] {
+        for target in [0_u16, 5] {
+            let [hi, lo] = target.to_be_bytes();
+            let code = [op, PUSH2, hi, lo, JUMPI, JUMPDEST, GAS, STOP];
+            for depth in [0, 1, 2, 1023, 1024] {
+                for &a in &[U256::ZERO, U256::from(1), U256::MAX] {
+                    for &b in &[U256::ZERO, U256::from(2), U256::MAX] {
+                        let mut v = vec![a; depth];
+                        if depth >= 2 {
+                            v[depth - 2] = b;
+                        }
+                        for gas in 0..24 {
+                            compare_values(&code, &v, gas, &table, SpecId::AMSTERDAM);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for cmp_op in [EQ, LT, GT] {
+        for target in [0_u16, 9] {
+            let [hi, lo] = target.to_be_bytes();
+            let code = [
+                PUSH4, 0x12, 0x34, 0x56, 0x78, cmp_op, PUSH2, hi, lo, JUMPI, JUMPDEST, GAS, STOP,
+            ];
+            for depth in [0, 1, 1023, 1024] {
+                for &x in &[
+                    U256::ZERO,
+                    U256::from(0x1234_5678_u64),
+                    U256::from(0x1234_5679_u64),
+                    U256::MAX,
+                ] {
+                    let v = vec![x; depth];
+                    for gas in [0, 2, 3, 5, 6, 9, 18, 19, 20, 40] {
+                        compare_values(&code, &v, gas, &table, SpecId::AMSTERDAM);
+                    }
+                }
+            }
+        }
+    }
+
+    for op in [JUMP, JUMPI, JUMPDEST, PUSH2, PUSH4, ISZERO, EQ, LT, GT] {
+        let mut custom = instruction_table::<EthInterpreter, DummyHost>();
+        custom[op as usize] = Instruction::new(custom_halt);
+        assert!(!matches(&custom), "custom slot {op:#x} must disable fusion");
+        compare(
+            &[PUSH4, 0, 0, 0, 1, EQ, PUSH2, 0, 9, JUMPI, JUMPDEST, STOP],
+            1,
+            U256::from(1),
+            100,
+            &custom,
+        );
+    }
+}

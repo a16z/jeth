@@ -180,6 +180,19 @@ pub trait StackTr {
         false
     }
 
+    /// Discards the top `n` items without checking stack depth.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(n)`.
+    #[cfg(feature = "push-jump-fusion")]
+    #[inline]
+    unsafe fn discard_unchecked(&mut self, n: usize) {
+        for _ in 0..n {
+            let _ = self.pop();
+        }
+    }
+
     /// Returns stack length.
     fn len(&self) -> usize;
 

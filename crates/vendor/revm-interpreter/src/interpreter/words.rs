@@ -423,6 +423,20 @@ pub(crate) unsafe fn read_be_immediate<const N: usize>(p: *const u8) -> U256 {
     // is `<< (64 - sh)` that is also defined for sh == 0. Swapped, chunk 0 is
     // the most significant limb of the left-aligned value.
     let mut y = [0u64; 4];
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    {
+        let (m16, m8) = bswap64_masks();
+        for m in 0..c {
+            y[3 - m] = bswap64_with_masks((w[m] >> sh) | ((w[m + 1] << (63 - sh)) << 1), m16, m8);
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    )))]
     for m in 0..c {
         y[3 - m] = bswap64((w[m] >> sh) | ((w[m + 1] << (63 - sh)) << 1));
     }
