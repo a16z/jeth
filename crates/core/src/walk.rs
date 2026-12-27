@@ -1,69 +1,109 @@
-//! Execution-phase byte-walks: authenticated reads straight off raw
-//! witness RLP — no node materialization, no allocation, no mutation.
+//! Execution-phase RLP parsing and inline walks over raw witness bytes.
 //!
-//! A walk consumes one advice hint per trie level, authenticates the located
-//! witness entry (`keccak == digest`, memoized in [`WitnessResolver`]), and
-//! parses just enough of the entry to pick the next child. The guest extracts
-//! every branch nibble from its own key — advice only locates bytes; `None`
-//! derives only from authenticated content.
-//!
-//! Parity: on FIRST authentication of an entry the whole node is
-//! validated against `Node::decode`'s exact grammar (canonical RLP via
-//! `alloy_rlp::Header`, 17/2 item shapes, empty branch value, ≥2 children,
-//! recursive inline-child validation, HP flag ≤ 3 with the even-path pad
-//! nibble deliberately UNchecked — upstream is lax there, exact-length
-//! consumption). The verdict + node kind is memoized (2 bits/entry). One
-//! documented narrowing: a bare-string witness entry (`0x80` / digest-for-
-//! digest) returns an RLP error where the eager build resolved-to-Null or kept
-//! a stub — refusal-only divergence, unreachable from digest-anchored mainnet
-//! state; the native gate runs this same code so guest/native always agree.
-//!
-//! Inline children (any list first byte, incl. long-form `0xf8+`) are
-//! walked in place on the parent's bytes: no advice call, no digest check
-//! (bytes already authenticated).
+//! On first authentication of a witness entry, the parsers validate the whole
+//! node against `zeth-mpt`'s `Node::decode` grammar plus canonical Ethereum MPT
+//! invariants that `post_root` relies on:
+//! - no bare-string nodes (`0x80` / digest-for-digest)
+//! - embedded inline children are strictly shorter than 32 bytes (Yellow Paper
+//!   Appendix D; this also precludes 33-byte digests inside any inline node)
+//! - even-length hex-prefix paths have zero low nibble (Yellow Paper Appendix C)
+//! - extension paths are non-empty (`>= 1` nibble)
 
 #![expect(
     clippy::inline_always,
     reason = "Guest trie decoding keeps its byte cursor in registers."
 )]
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use alloy_rlp::{Error, Result, EMPTY_STRING_CODE};
+use alloy_trie::Nibbles;
 use core::ops::Range;
 use zeth_mpt::{decode_header, le_words_32};
 
-const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
-const DIGEST_ITEM_LENGTH: usize = 33;
+pub(crate) const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
+pub(crate) const DIGEST_ITEM_LENGTH: usize = 33;
 
-/// Node kind memo values (2 bits per witness entry in `WitnessResolver`).
+/// Per-child slot tag in [`ParsedBranch`] and [`ParsedExt`]:
+/// - `0`: empty child (`0x80`)
+/// - `1`: unverified 33-byte digest (`0xa0 ++ digest`)
+/// - `2..TAG_INLINE_FLAG`: verified witness slot (`slot = tag - TAG_SLOT_BASE`)
+/// - `>= TAG_INLINE_FLAG`: inline child RLP (`len = tag & !TAG_INLINE_FLAG`, always `< 32`)
+pub(crate) const TAG_EMPTY: u32 = 0;
+pub(crate) const TAG_UNVERIFIED_DIGEST: u32 = 1;
+pub(crate) const TAG_SLOT_BASE: u32 = 2;
+pub(crate) const TAG_INLINE_FLAG: u32 = 0x8000_0000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedBranch {
+    pub(crate) tags: [u32; 16],
+    pub(crate) offsets: [u16; 16],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParsedExt {
+    pub(crate) path_off: u16,
+    pub(crate) path_len: u16,
+    pub(crate) child_off: u16,
+    pub(crate) child_tag: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParsedLeaf {
+    pub(crate) path_off: u16,
+    pub(crate) path_len: u16,
+    pub(crate) val_off: u16,
+}
+
+pub(crate) enum ParsedEntry {
+    Branch(ParsedBranch),
+    Extension(ParsedExt),
+    Leaf(ParsedLeaf),
+}
+
+pub(crate) enum InlineStep {
+    Absent,
+    Value(Range<usize>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InlineChild<'a> {
+    Empty,
+    Inline(&'a [u8]),
+}
+
+pub(crate) enum InlineNode<'a> {
+    Leaf {
+        compact_path: &'a [u8],
+        value: &'a [u8],
+    },
+    Extension {
+        compact_path: &'a [u8],
+        child: &'a [u8],
+    },
+    Branch {
+        children: alloc::boxed::Box<[InlineChild<'a>; 16]>,
+    },
+}
+
+#[cfg(any(feature = "std", test))]
+pub(crate) enum IndexedEntry {
+    Branch {
+        child_digests: alloc::boxed::Box<[Option<B256>; 16]>,
+    },
+    Extension {
+        child_digest: Option<B256>,
+    },
+    Leaf {
+        #[cfg(feature = "std")]
+        value_range: Range<usize>,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub(crate) enum NodeKind {
-    Unvalidated = 0,
+enum NodeKind {
     Branch = 1,
     Extension = 2,
     Leaf = 3,
-}
-
-impl NodeKind {
-    #[inline(always)]
-    pub(crate) fn from_bits(bits: u64) -> Self {
-        match bits & 3 {
-            1 => NodeKind::Branch,
-            2 => NodeKind::Extension,
-            3 => NodeKind::Leaf,
-            _ => NodeKind::Unvalidated,
-        }
-    }
-}
-
-pub(crate) enum Step {
-    /// Continue at a child digest: its four little-endian words, gathered from
-    /// the parent's bytes ([`le_words_32`]).
-    Digest([u64; 4]),
-    /// Authenticated absence (empty child / path divergence) — exclusion.
-    Absent,
-    /// Leaf hit: value = RLP string payload at this range of the entry bytes.
-    Value(Range<usize>),
 }
 
 #[inline(always)]
@@ -76,15 +116,47 @@ pub(crate) fn key_nibble(key: &B256, d: usize) -> u8 {
     }
 }
 
-/// Header of the RLP item at the start of `p`: `(is_list, header length,
-/// payload length)`, validated exactly like [`Header::decode`] (the general
-/// arm is its local twin [`decode_header`]). Fast paths for the two dominant branch items, which cannot fail:
-/// `0x80` is the empty string and `0xa0` a 32-byte string whose payload is
-/// present when `p` holds the whole item.
+#[inline(always)]
+pub(crate) fn nibbles_from_b256_slice(bytes: &[u8]) -> Nibbles {
+    let w = le_words_32(bytes);
+    let mut n = Nibbles::unpack_array(&[0; 32]);
+    *n.as_mut_uint_unchecked() = U256::from_limbs([
+        w[3].swap_bytes(),
+        w[2].swap_bytes(),
+        w[1].swap_bytes(),
+        w[0].swap_bytes(),
+    ]);
+    n
+}
+
+#[inline(always)]
+pub(crate) fn nibbles_from_key(key: &B256, start_depth: usize) -> Nibbles {
+    nibbles_from_b256_slice(key.as_slice()).slice_unchecked(start_depth, 64)
+}
+
+#[inline]
+pub(crate) fn decode_compact_path(compact: &[u8]) -> Nibbles {
+    debug_assert!(!compact.is_empty() && compact.len() <= 33);
+    let odd = compact[0] >> 4 & 1 == 1;
+    if odd {
+        let mut buf = [0u8; 32];
+        buf[..compact.len()].copy_from_slice(compact);
+        nibbles_from_b256_slice(&buf).slice_unchecked(1, compact.len() * 2)
+    } else {
+        let body = &compact[1..];
+        if body.len() == 32 {
+            return nibbles_from_b256_slice(body);
+        }
+        let mut buf = [0u8; 32];
+        buf[..body.len()].copy_from_slice(body);
+        nibbles_from_b256_slice(&buf).slice_unchecked(0, body.len() * 2)
+    }
+}
+
 #[inline(always)]
 fn item_header(p: &[u8]) -> Result<(bool, usize, usize)> {
     match p.first() {
-        None => Err(alloy_rlp::Error::InputTooShort),
+        None => Err(Error::InputTooShort),
         Some(&EMPTY_STRING_CODE) => Ok((false, 1, 0)),
         Some(&DIGEST_ITEM_PREFIX) if p.len() >= DIGEST_ITEM_LENGTH => Ok((false, 1, 32)),
         Some(_) => {
@@ -95,7 +167,6 @@ fn item_header(p: &[u8]) -> Result<(bool, usize, usize)> {
     }
 }
 
-/// Skip one RLP item (header + payload). Canonicality is [`Header::decode`]'s.
 #[inline(always)]
 fn skip_item(p: &mut &[u8]) -> Result<()> {
     let (_, hlen, plen) = item_header(p)?;
@@ -103,12 +174,30 @@ fn skip_item(p: &mut &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Branch child slot rule (items 0..16): empty, a digest, or an inline node
-/// (full recursive validation of exactly that item). Returns the
-/// number of children the item contributes.
+#[inline(always)]
+fn validate_hp_header(first_byte: u8, plen: usize) -> Result<bool> {
+    let flag = first_byte >> 4;
+    if flag > 3 {
+        return Err(Error::Custom("node is not an extension or leaf"));
+    }
+    if (flag & 1 == 0) && (first_byte & 0x0f) != 0 {
+        return Err(Error::Custom("non-canonical hex-prefix padding"));
+    }
+    if plen > 33 || (flag & 1 == 1 && plen > 32) {
+        return Err(Error::UnexpectedLength);
+    }
+    if flag == 0 && plen == 1 {
+        return Err(Error::Custom("empty extension path"));
+    }
+    Ok(flag >= 2)
+}
+
 #[inline(always)]
 fn validate_branch_child(item: &[u8], list: bool, plen: usize) -> Result<usize> {
     if list {
+        if item.len() >= 32 {
+            return Err(Error::UnexpectedLength);
+        }
         let mut child = item;
         validate_at(&mut child)?;
         Ok(1)
@@ -116,7 +205,7 @@ fn validate_branch_child(item: &[u8], list: bool, plen: usize) -> Result<usize> 
         match plen {
             0 => Ok(0),
             32 => Ok(1),
-            _ => Err(alloy_rlp::Error::UnexpectedLength),
+            _ => Err(Error::UnexpectedLength),
         }
     }
 }
@@ -140,23 +229,11 @@ fn is_plain_branch(mut p: &[u8]) -> bool {
     p == [EMPTY_STRING_CODE] && children >= 2
 }
 
-/// Full `Node::decode`-parity validation of one node encoding, advancing `r`
-/// past it. Recurses into inline (list) children. Returns the node kind.
-///
-/// Single pass over the items: the count decides the grammar (2 vs 17), so
-/// items 0 and 1 are checked after the scan while items 2.. are checked as
-/// branch slots on the spot (with three or more items nothing but a 17-item
-/// branch can validate). The accepted set is exactly `Node::decode`'s; when
-/// several defects coexist the reported error is the first one met in this
-/// order rather than `decode_raw`'s header-scan-first order.
 fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
     let h = decode_header(r)?;
     if !h.list {
-        // As an inline child this is handled at the item site (empty/digest);
-        // as a top-level walk entry a bare string is unusable (see module docs).
-        return Err(alloy_rlp::Error::Custom("bare string node in walk"));
+        return Err(Error::Custom("bare string node in walk"));
     }
-    // `decode_header` checked `r.len() >= payload_length`.
     let (mut p, rest) = r.split_at(h.payload_length);
     *r = rest;
 
@@ -176,10 +253,10 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
             2..=15 => children += validate_branch_child(item, list, plen)?,
             16 => {
                 if list || plen != 0 {
-                    return Err(alloy_rlp::Error::Custom("branch node with value"));
+                    return Err(Error::Custom("branch node with value"));
                 }
             }
-            _ => return Err(alloy_rlp::Error::Custom("unexpected list length")),
+            _ => return Err(Error::Custom("unexpected list length")),
         }
         items += 1;
     }
@@ -189,65 +266,423 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
                 children += validate_branch_child(item, list, plen)?;
             }
             if children < 2 {
-                return Err(alloy_rlp::Error::Custom("branch node without two children"));
+                return Err(Error::Custom("branch node without two children"));
             }
             Ok(NodeKind::Branch)
         }
         2 => {
-            // item 0: compact HP path (string, non-empty, flag nibble <= 3).
             let (path, path_list, plen) = first[0];
             if path_list {
-                return Err(alloy_rlp::Error::UnexpectedList);
+                return Err(Error::UnexpectedList);
             }
             if plen == 0 {
-                return Err(alloy_rlp::Error::InputTooShort);
+                return Err(Error::InputTooShort);
             }
-            let flag = path[path.len() - plen] >> 4;
-            if flag > 3 {
-                return Err(alloy_rlp::Error::Custom("node is not an extension or leaf"));
-            }
-            let is_leaf = flag >= 2;
+            let is_leaf = validate_hp_header(path[path.len() - plen], plen)?;
             let (value, value_list, vlen) = first[1];
             if is_leaf {
-                // value must be a string (Bytes::decode parity); contents are
-                // not validated here — exactly like the eager decode.
                 if value_list {
-                    return Err(alloy_rlp::Error::UnexpectedList);
+                    return Err(Error::UnexpectedList);
                 }
                 Ok(NodeKind::Leaf)
             } else {
-                // extension child: digest or inline node that must be a branch.
                 if value_list {
+                    if value.len() >= 32 {
+                        return Err(Error::UnexpectedLength);
+                    }
                     let mut child = value;
                     if validate_at(&mut child)? != NodeKind::Branch {
-                        return Err(alloy_rlp::Error::Custom(
-                            "extension node with invalid child",
-                        ));
+                        return Err(Error::Custom("extension node with invalid child"));
                     }
                 } else if vlen != 32 {
-                    return Err(alloy_rlp::Error::Custom(
-                        "extension node with invalid child",
-                    ));
+                    return Err(Error::Custom("extension node with invalid child"));
                 }
                 Ok(NodeKind::Extension)
             }
         }
-        _ => Err(alloy_rlp::Error::Custom("unexpected list length")),
+        _ => Err(Error::Custom("unexpected list length")),
     }
 }
 
-/// Validate a complete top-level witness entry (exact consumption — the
-/// `decode_exact` parity) and return its kind for the memo.
-pub(crate) fn validate_entry(bytes: &[u8]) -> Result<NodeKind> {
+/// Fast-path parser for plain branch nodes (16 children each `0x80` or
+/// `0xa0 ++ digest`, empty 17th item). Returns `(payload_off, present_mask)`.
+#[inline]
+pub(crate) fn parse_plain_branch_fast(bytes: &[u8]) -> Option<(u8, u16)> {
+    let len = bytes.len();
+    if len == 532 {
+        if bytes[0] != 0xf9
+            || bytes[1] != 0x02
+            || bytes[2] != 0x11
+            || bytes[531] != EMPTY_STRING_CODE
+        {
+            return None;
+        }
+        // `(b0 & ... & b15) == 0xa0 && (b0 | ... | b15) == 0xa0` iff every `bi == 0xa0`.
+        let mut and_all = 0xffu8;
+        let mut or_all = 0u8;
+        let mut i = 0usize;
+        while i < 16 {
+            let b = bytes[3 + i * DIGEST_ITEM_LENGTH];
+            and_all &= b;
+            or_all |= b;
+            i += 1;
+        }
+        if and_all == DIGEST_ITEM_PREFIX && or_all == DIGEST_ITEM_PREFIX {
+            return Some((3, 0xffff));
+        }
+        return None;
+    }
+    if !(83..=531).contains(&len) {
+        return None;
+    }
+    let (payload_off, plen) = match bytes[0] {
+        0xf9 => {
+            let plen = ((bytes[1] as usize) << 8) | (bytes[2] as usize);
+            if plen < 256 || plen + 3 != len {
+                return None;
+            }
+            (3usize, plen)
+        }
+        0xf8 => {
+            let plen = bytes[1] as usize;
+            if plen < 81 || plen + 2 != len {
+                return None;
+            }
+            (2usize, plen)
+        }
+        _ => return None,
+    };
+    if (plen & 31) != 17 {
+        return None;
+    }
+    let limit = len - 1;
+    if bytes[limit] != EMPTY_STRING_CODE {
+        return None;
+    }
+    let mut off = payload_off;
+    let mut mask = 0u16;
+    let mut nib = 0u32;
+    while nib < 16 {
+        if off >= limit {
+            return None;
+        }
+        // `0x80 ^ 0x80 == 0` (stride 1), `0xa0 ^ 0x80 == 32` (stride 33).
+        let d = (bytes[off] ^ EMPTY_STRING_CODE) as usize;
+        if (d & !0x20) != 0 {
+            return None;
+        }
+        off += 1 + d;
+        mask = (mask >> 1) | ((d as u16) << 10);
+        nib += 1;
+    }
+    if off == limit && (mask & mask.wrapping_sub(1)) != 0 {
+        Some((payload_off as u8, mask))
+    } else {
+        None
+    }
+}
+
+/// Fast-path parser for canonical leaf nodes (`[compact_path, value]`, total
+/// length `<= 257`). Returns `(path_off, path_len, val_off)`.
+#[inline]
+pub(crate) fn parse_leaf_fast(bytes: &[u8]) -> Option<(u8, u8, u16)> {
+    let len = bytes.len();
+    if len < 3 {
+        return None;
+    }
+    let b0 = bytes[0];
+    let payload_off = if (0xc0..=0xf7).contains(&b0) {
+        if (b0 - 0xc0) as usize + 1 != len {
+            return None;
+        }
+        1usize
+    } else if b0 == 0xf8 {
+        let plen = bytes[1] as usize;
+        if plen < 56 || plen + 2 != len {
+            return None;
+        }
+        2usize
+    } else {
+        return None;
+    };
+
+    let pb = bytes[payload_off];
+    let (path_off, path_len, next) = if pb == 0x20 || (0x30..0x40).contains(&pb) {
+        (payload_off, 1usize, payload_off + 1)
+    } else if (0x82..=0xa1).contains(&pb) {
+        let plen = (pb - EMPTY_STRING_CODE) as usize;
+        let poff = payload_off + 1;
+        let end = poff + plen;
+        if end >= len {
+            return None;
+        }
+        let first = bytes[poff];
+        if !(first == 0x20 || ((first >> 4) == 3 && plen <= 32)) {
+            return None;
+        }
+        (poff, plen, end)
+    } else {
+        return None;
+    };
+    if next >= len {
+        return None;
+    }
+
+    let vb = bytes[next];
+    let val_off = if vb < EMPTY_STRING_CODE {
+        if next + 1 != len {
+            return None;
+        }
+        next
+    } else if vb <= 0xb7 {
+        let vlen = (vb - EMPTY_STRING_CODE) as usize;
+        let voff = next + 1;
+        if voff + vlen != len || (vlen == 1 && bytes[voff] < EMPTY_STRING_CODE) {
+            return None;
+        }
+        voff
+    } else if vb == 0xb8 {
+        if next + 1 >= len {
+            return None;
+        }
+        let vlen = bytes[next + 1] as usize;
+        let voff = next + 2;
+        if vlen < 56 || voff + vlen != len {
+            return None;
+        }
+        voff
+    } else {
+        return None;
+    };
+
+    Some((path_off as u8, path_len as u8, val_off as u16))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_entry_slow(bytes: &[u8]) -> Result<ParsedEntry> {
     let mut r = bytes;
-    let kind = validate_at(&mut r)?;
-    if !r.is_empty() {
-        return Err(alloy_rlp::Error::UnexpectedLength);
+    let h = decode_header(&mut r)?;
+    if !h.list {
+        return Err(Error::Custom("bare string node in walk"));
     }
-    Ok(kind)
+    if r.len() != h.payload_length {
+        return Err(Error::UnexpectedLength);
+    }
+    let payload_off = bytes.len() - r.len();
+
+    let mut p = r;
+    let mut pos = payload_off;
+    let mut tags = [TAG_EMPTY; 16];
+    let mut offsets = [0u16; 16];
+    let mut first: [(&[u8], bool, usize, usize, usize); 2] = [(&[], false, 0, 0, 0); 2];
+    let mut items = 0usize;
+    let mut children = 0usize;
+    while !p.is_empty() {
+        let (list, hlen, plen) = item_header(p)?;
+        let item_len = hlen + plen;
+        let (item, rest) = p.split_at(item_len);
+        p = rest;
+        match items {
+            0 | 1 => {
+                first[items] = (item, list, hlen, plen, pos);
+            }
+            2..=15 => {
+                children += validate_branch_child(item, list, plen)?;
+                offsets[items] = u16::try_from(pos).map_err(|_| Error::Custom("node too large"))?;
+                tags[items] = if list {
+                    TAG_INLINE_FLAG | (item_len as u32)
+                } else if plen == 32 {
+                    TAG_UNVERIFIED_DIGEST
+                } else {
+                    TAG_EMPTY
+                };
+            }
+            16 => {
+                if list || plen != 0 {
+                    return Err(Error::Custom("branch node with value"));
+                }
+            }
+            _ => return Err(Error::Custom("unexpected list length")),
+        }
+        pos += item_len;
+        items += 1;
+    }
+
+    match items {
+        17 => {
+            for (idx, &(item, list, hlen, plen, item_pos)) in first.iter().enumerate() {
+                children += validate_branch_child(item, list, plen)?;
+                offsets[idx] =
+                    u16::try_from(item_pos).map_err(|_| Error::Custom("node too large"))?;
+                tags[idx] = if list {
+                    TAG_INLINE_FLAG | ((hlen + plen) as u32)
+                } else if plen == 32 {
+                    TAG_UNVERIFIED_DIGEST
+                } else {
+                    TAG_EMPTY
+                };
+            }
+            if children < 2 {
+                return Err(Error::Custom("branch node without two children"));
+            }
+            Ok(ParsedEntry::Branch(ParsedBranch { tags, offsets }))
+        }
+        2 => {
+            let (path, path_list, path_hlen, plen, path_pos) = first[0];
+            if path_list {
+                return Err(Error::UnexpectedList);
+            }
+            if plen == 0 {
+                return Err(Error::InputTooShort);
+            }
+            let is_leaf = validate_hp_header(path[path_hlen], plen)?;
+            let path_off =
+                u16::try_from(path_pos + path_hlen).map_err(|_| Error::Custom("node too large"))?;
+            let path_len = u16::try_from(plen).map_err(|_| Error::Custom("node too large"))?;
+            let (value, value_list, val_hlen, vlen, val_pos) = first[1];
+            if is_leaf {
+                if value_list {
+                    return Err(Error::UnexpectedList);
+                }
+                let val_off = u16::try_from(val_pos + val_hlen)
+                    .map_err(|_| Error::Custom("node too large"))?;
+                Ok(ParsedEntry::Leaf(ParsedLeaf {
+                    path_off,
+                    path_len,
+                    val_off,
+                }))
+            } else {
+                let child_tag = if value_list {
+                    if value.len() >= 32 {
+                        return Err(Error::UnexpectedLength);
+                    }
+                    let mut child = value;
+                    if validate_at(&mut child)? != NodeKind::Branch {
+                        return Err(Error::Custom("extension node with invalid child"));
+                    }
+                    TAG_INLINE_FLAG | ((val_hlen + vlen) as u32)
+                } else if vlen == 32 {
+                    TAG_UNVERIFIED_DIGEST
+                } else {
+                    return Err(Error::Custom("extension node with invalid child"));
+                };
+                let child_off =
+                    u16::try_from(val_pos).map_err(|_| Error::Custom("node too large"))?;
+                Ok(ParsedEntry::Extension(ParsedExt {
+                    path_off,
+                    path_len,
+                    child_off,
+                    child_tag,
+                }))
+            }
+        }
+        _ => Err(Error::Custom("unexpected list length")),
+    }
 }
 
-/// Classify an (already-validated) inline node span: item count + HP flag.
+#[cfg(any(feature = "std", test))]
+pub(crate) fn parse_entry_for_index(bytes: &[u8]) -> Result<IndexedEntry> {
+    if let Some((payload_off, present_mask)) = parse_plain_branch_fast(bytes) {
+        let mut child_digests = alloc::boxed::Box::new([None; 16]);
+        let mut off = payload_off as usize;
+        for (nib, slot) in child_digests.iter_mut().enumerate() {
+            if present_mask & (1u16 << nib) != 0 {
+                *slot = Some(B256::from_slice(&bytes[off + 1..off + 33]));
+                off += DIGEST_ITEM_LENGTH;
+            } else {
+                off += 1;
+            }
+        }
+        return Ok(IndexedEntry::Branch { child_digests });
+    }
+    if let Some((_, _, val_off)) = parse_leaf_fast(bytes) {
+        #[cfg(not(feature = "std"))]
+        let _ = val_off;
+        return Ok(IndexedEntry::Leaf {
+            #[cfg(feature = "std")]
+            value_range: (val_off as usize)..bytes.len(),
+        });
+    }
+    match parse_entry_slow(bytes)? {
+        ParsedEntry::Branch(branch) => {
+            let mut child_digests = alloc::boxed::Box::new([None; 16]);
+            for (slot, (&tag, &off)) in child_digests
+                .iter_mut()
+                .zip(branch.tags.iter().zip(branch.offsets.iter()))
+            {
+                if tag == TAG_UNVERIFIED_DIGEST {
+                    let off = off as usize;
+                    *slot = Some(B256::from_slice(&bytes[off + 1..off + 33]));
+                }
+            }
+            Ok(IndexedEntry::Branch { child_digests })
+        }
+        ParsedEntry::Extension(ext) => {
+            let child_digest = (ext.child_tag == TAG_UNVERIFIED_DIGEST).then(|| {
+                let off = ext.child_off as usize;
+                B256::from_slice(&bytes[off + 1..off + 33])
+            });
+            Ok(IndexedEntry::Extension { child_digest })
+        }
+        ParsedEntry::Leaf(leaf) => {
+            #[cfg(not(feature = "std"))]
+            let _ = leaf;
+            Ok(IndexedEntry::Leaf {
+                #[cfg(feature = "std")]
+                value_range: (leaf.val_off as usize)..bytes.len(),
+            })
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn compact_path_nibble_len(compact: &[u8]) -> usize {
+    if (compact[0] >> 4) & 1 == 1 {
+        2 * compact.len() - 1
+    } else {
+        2 * (compact.len() - 1)
+    }
+}
+
+/// Compare the compact HP path at `compact` against key nibbles starting at
+/// `depth`. Returns the nibble count on a full prefix match, `None` on any
+/// divergence or if fewer than `plen` key nibbles remain.
+#[inline]
+pub(crate) fn match_path(
+    compact: &[u8],
+    key: &B256,
+    depth: usize,
+    require_exhaust: bool,
+) -> Option<usize> {
+    let odd = compact[0] >> 4 & 1 == 1;
+    let plen = compact_path_nibble_len(compact);
+    if plen > 64 - depth || (require_exhaust && plen != 64 - depth) {
+        return None;
+    }
+    let mut d = depth;
+    if odd {
+        if compact[0] & 0xf != key_nibble(key, d) {
+            return None;
+        }
+        d += 1;
+    }
+    let body = &compact[1..];
+    if d & 1 == 0 {
+        if body != &key[d / 2..d / 2 + body.len()] {
+            return None;
+        }
+    } else {
+        for (j, &b) in body.iter().enumerate() {
+            let n0 = d + 2 * j;
+            if b >> 4 != key_nibble(key, n0) || b & 0xf != key_nibble(key, n0 + 1) {
+                return None;
+            }
+        }
+    }
+    Some(plen)
+}
+
 fn classify(span: &[u8]) -> Result<NodeKind> {
     let mut r = span;
     let h = decode_header(&mut r)?;
@@ -272,65 +707,19 @@ fn classify(span: &[u8]) -> Result<NodeKind> {
     }
 }
 
-/// Compare the compact HP path at `compact` against key nibbles starting at
-/// `depth`. Returns the nibble count on a full prefix match, `None` on any
-/// divergence or if fewer than `plen` key nibbles remain.
-#[inline]
-fn match_path(compact: &[u8], key: &B256, depth: usize, require_exhaust: bool) -> Option<usize> {
-    let odd = compact[0] >> 4 & 1 == 1;
-    let plen = if odd {
-        2 * compact.len() - 1
-    } else {
-        2 * (compact.len() - 1)
-    };
-    if plen > 64 - depth || (require_exhaust && plen != 64 - depth) {
-        return None;
-    }
-    let mut d = depth;
-    if odd {
-        if compact[0] & 0xf != key_nibble(key, d) {
-            return None;
-        }
-        d += 1;
-    }
-    // Fast path: after the optional odd first nibble, if `d` is byte-aligned
-    // the rest is a straight byte compare (HP was designed for this) — always
-    // the case for leaves (remainder parity == depth parity).
-    let body = &compact[1..];
-    if d & 1 == 0 {
-        if body != &key[d / 2..d / 2 + body.len()] {
-            return None;
-        }
-    } else {
-        for (j, &b) in body.iter().enumerate() {
-            let n0 = d + 2 * j;
-            if b >> 4 != key_nibble(key, n0) || b & 0xf != key_nibble(key, n0 + 1) {
-                return None;
-            }
-        }
-    }
-    Some(plen)
-}
-
-/// Walk one authenticated entry from `depth`, following inline children in
-/// place, until it yields a digest / absence / value (spans index into
-/// `entry`). `kind` is the entry's memoized kind.
-pub(crate) fn walk_entry(
-    entry: &[u8],
-    top_kind: NodeKind,
-    key: &B256,
-    depth: &mut usize,
-) -> Result<Step> {
-    let mut span = entry;
-    let mut kind = top_kind;
+/// Walk a validated `< 32`-byte inline node span from `depth`. Returned value
+/// ranges are relative to `inline_root`.
+pub(crate) fn walk_inline(inline_root: &[u8], key: &B256, depth: &mut usize) -> Result<InlineStep> {
+    let mut span = inline_root;
+    let mut kind = classify(span)?;
     loop {
         let mut p = span;
         let h = decode_header(&mut p)?;
         p = &p[..h.payload_length];
         match kind {
             NodeKind::Branch => {
-                if *depth == 64 {
-                    return Ok(Step::Absent); // exhausted key at a branch (node.rs:92-98 parity)
+                if *depth >= 64 {
+                    return Ok(InlineStep::Absent);
                 }
                 let nib = key_nibble(key, *depth) as usize;
                 *depth += 1;
@@ -343,18 +732,17 @@ pub(crate) fn walk_entry(
                     kind = classify(span)?;
                     continue;
                 }
-                match plen {
-                    0 => return Ok(Step::Absent), // authenticated-empty ⇒ exclusion
-                    32 => return Ok(Step::Digest(le_words_32(&p[hlen..]))),
-                    _ => return Err(Error::UnexpectedLength),
+                if plen == 0 {
+                    return Ok(InlineStep::Absent);
                 }
+                return Err(Error::UnexpectedLength);
             }
             NodeKind::Extension => {
                 let ph = decode_header(&mut p)?;
                 let compact = &p[..ph.payload_length];
                 p = &p[ph.payload_length..];
                 let Some(plen) = match_path(compact, key, *depth, false) else {
-                    return Ok(Step::Absent); // authenticated divergence ⇒ exclusion
+                    return Ok(InlineStep::Absent);
                 };
                 *depth += plen;
                 let before = p;
@@ -364,22 +752,97 @@ pub(crate) fn walk_entry(
                     kind = classify(span)?;
                     continue;
                 }
-                debug_assert_eq!(vh.payload_length, 32);
-                return Ok(Step::Digest(le_words_32(p)));
+                return Err(Error::UnexpectedLength);
             }
             NodeKind::Leaf => {
                 let ph = decode_header(&mut p)?;
                 let compact = &p[..ph.payload_length];
                 p = &p[ph.payload_length..];
                 if match_path(compact, key, *depth, true).is_none() {
-                    return Ok(Step::Absent);
+                    return Ok(InlineStep::Absent);
                 }
                 let vh = decode_header(&mut p)?;
-                let start = p.as_ptr() as usize - entry.as_ptr() as usize;
-                return Ok(Step::Value(start..start + vh.payload_length));
+                let start = p.as_ptr() as usize - inline_root.as_ptr() as usize;
+                return Ok(InlineStep::Value(start..start + vh.payload_length));
             }
-            NodeKind::Unvalidated => return Err(Error::Custom("unvalidated trie node")),
         }
+    }
+}
+
+/// Parse a validated `< 32`-byte inline node span. Because an inline node is
+/// shorter than 32 bytes, it cannot contain a 33-byte digest item.
+pub(crate) fn parse_inline_node(span: &[u8]) -> Result<InlineNode<'_>> {
+    let mut r = span;
+    let h = decode_header(&mut r)?;
+    if !h.list || r.len() != h.payload_length {
+        return Err(Error::UnexpectedLength);
+    }
+    let mut p = r;
+    let mut children = [InlineChild::Empty; 16];
+    let mut first: [(&[u8], bool, usize, usize); 2] = [(&[], false, 0, 0); 2];
+    let mut items = 0usize;
+    while !p.is_empty() {
+        let (list, hlen, plen) = item_header(p)?;
+        let (item, rest) = p.split_at(hlen + plen);
+        p = rest;
+        match items {
+            0 | 1 => first[items] = (item, list, hlen, plen),
+            2..=15 => {
+                children[items] = if list {
+                    InlineChild::Inline(item)
+                } else if plen == 0 {
+                    InlineChild::Empty
+                } else {
+                    return Err(Error::UnexpectedLength);
+                };
+            }
+            16 => {
+                if list || plen != 0 {
+                    return Err(Error::Custom("branch node with value"));
+                }
+            }
+            _ => return Err(Error::Custom("unexpected list length")),
+        }
+        items += 1;
+    }
+    if items == 17 {
+        for (idx, &(item, list, _, plen)) in first.iter().enumerate() {
+            children[idx] = if list {
+                InlineChild::Inline(item)
+            } else if plen == 0 {
+                InlineChild::Empty
+            } else {
+                return Err(Error::UnexpectedLength);
+            };
+        }
+        Ok(InlineNode::Branch {
+            children: alloc::boxed::Box::new(children),
+        })
+    } else if items == 2 {
+        let (path_item, path_list, path_hlen, path_plen) = first[0];
+        if path_list || path_plen == 0 {
+            return Err(Error::UnexpectedLength);
+        }
+        let compact_path = &path_item[path_hlen..path_hlen + path_plen];
+        let (val_item, val_list, val_hlen, val_plen) = first[1];
+        if compact_path[0] >> 4 >= 2 {
+            if val_list {
+                return Err(Error::UnexpectedList);
+            }
+            Ok(InlineNode::Leaf {
+                compact_path,
+                value: &val_item[val_hlen..val_hlen + val_plen],
+            })
+        } else if val_list {
+            Ok(InlineNode::Extension {
+                compact_path,
+                child: val_item,
+            })
+        } else {
+            Err(Error::UnexpectedLength)
+        }
+    } else {
+        Err(Error::Custom("unexpected list length"))
     }
 }
 
@@ -388,6 +851,20 @@ mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
     use alloy_rlp::Header;
+
+    fn validate_entry(bytes: &[u8]) -> Result<NodeKind> {
+        if parse_plain_branch_fast(bytes).is_some() {
+            return Ok(NodeKind::Branch);
+        }
+        if parse_leaf_fast(bytes).is_some() {
+            return Ok(NodeKind::Leaf);
+        }
+        parse_entry_slow(bytes).map(|entry| match entry {
+            ParsedEntry::Branch(_) => NodeKind::Branch,
+            ParsedEntry::Extension(_) => NodeKind::Extension,
+            ParsedEntry::Leaf(_) => NodeKind::Leaf,
+        })
+    }
 
     #[test]
     fn item_header_matches_header_decode() {
@@ -502,8 +979,6 @@ mod tests {
                     1
                 };
             }
-            // 32 bytes, not one: a payload length other than 17 mod 32 returns at
-            // `is_plain_branch`'s length precheck, before its value check.
             let mut extended = payload.to_vec();
             extended.extend_from_slice(&[EMPTY_STRING_CODE; 32]);
             check(&extended);
@@ -513,10 +988,15 @@ mod tests {
     #[test]
     fn validate_entry_matches_node_decode() {
         let leaf = list(&[vec![0x83, 0x20, 0x12, 0x34], vec![0x82, 0xab, 0xcd]]);
+        let tiny_leaf = list(&[vec![0x20], vec![0x01]]);
+        assert!(tiny_leaf.len() < 32);
         let mut long_value = vec![0xb8, 0x40];
         long_value.extend(core::iter::repeat_n(0x11u8, 0x40));
         let long_leaf = list(&[vec![0x82, 0x20, 0x12], long_value]);
-        let inline_branch = branch(&[(1, digest_item(3)), (2, digest_item(4))], vec![0x80]);
+        let inline_branch = branch(&[(1, tiny_leaf.clone()), (2, tiny_leaf)], vec![0x80]);
+        assert!(inline_branch.len() < 32);
+        let inline_ext = list(&[vec![0x1f], inline_branch.clone()]);
+        assert!(inline_ext.len() < 32);
         let mut path32 = vec![0xa0, 0x20];
         path32.extend(core::iter::repeat_n(0x77u8, 31));
         let cases: Vec<(Vec<u8>, Option<NodeKind>)> = vec![
@@ -537,6 +1017,10 @@ mod tests {
                     &[(0, digest_item(1)), (7, inline_branch.clone())],
                     vec![0x80],
                 ),
+                Some(NodeKind::Branch),
+            ),
+            (
+                branch(&[(0, digest_item(1)), (7, inline_ext)], vec![0x80]),
                 Some(NodeKind::Branch),
             ),
             (
@@ -601,23 +1085,26 @@ mod tests {
                 None,
             ),
             (leaf.clone(), Some(NodeKind::Leaf)),
-            (long_leaf, Some(NodeKind::Leaf)),
-            (list(&[path32, digest_item(9)]), Some(NodeKind::Leaf)),
+            (long_leaf.clone(), Some(NodeKind::Leaf)),
+            (
+                list(&[path32.clone(), digest_item(9)]),
+                Some(NodeKind::Leaf),
+            ),
             (
                 list(&[vec![0x1f], digest_item(2)]),
                 Some(NodeKind::Extension),
             ),
             (
-                list(&[vec![0x00], digest_item(2)]),
+                list(&[vec![0x82, 0x00, 0x12], digest_item(2)]),
                 Some(NodeKind::Extension),
             ),
             (
-                list(&[vec![0x00], inline_branch.clone()]),
+                list(&[vec![0x1f], inline_branch]),
                 Some(NodeKind::Extension),
             ),
-            (list(&[vec![0x00], leaf.clone()]), None),
-            (list(&[vec![0x00], vec![0x80]]), None),
-            (list(&[vec![0x00], vec![0x83, 1, 2, 3]]), None),
+            (list(&[vec![0x1f], leaf.clone()]), None),
+            (list(&[vec![0x1f], vec![0x80]]), None),
+            (list(&[vec![0x1f], vec![0x83, 1, 2, 3]]), None),
             (list(&[vec![0x81, 0x40], digest_item(2)]), None),
             (list(&[vec![0x80], digest_item(2)]), None),
             (list(&[vec![0xc1, 0x20], digest_item(2)]), None),
@@ -626,6 +1113,35 @@ mod tests {
                 None,
             ),
             (list(&[vec![0x82, 0x20, 0x12], vec![0x81, 0x05]]), None),
+            (list(&[vec![0x81, 0x20], vec![0x01]]), None),
+            (vec![0xf8, 0x02, 0x20, 0x01], None),
+            (
+                {
+                    let mut bad = vec![0xf9, 0x00, 0x3a, 0x20, 0xb8, 0x37];
+                    bad.extend(core::iter::repeat_n(0x11u8, 0x37));
+                    bad
+                },
+                None,
+            ),
+            (list(&[vec![0x20], vec![0xb8, 0x01, 0x80]]), None),
+            (
+                {
+                    let mut val = vec![0xb9, 0x00, 0x38];
+                    val.extend(core::iter::repeat_n(0x22u8, 0x38));
+                    list(&[vec![0x20], val])
+                },
+                None,
+            ),
+            (
+                branch(
+                    &[
+                        (0, digest_item(1)),
+                        (1, list(&[vec![0x20], vec![0x81, 0x01]])),
+                    ],
+                    vec![0x80],
+                ),
+                None,
+            ),
             (list(&[vec![0x82, 0x20, 0x12]]), None),
             (
                 list(&[vec![0x82, 0x20, 0x12], vec![0x80], vec![0x80]]),
@@ -640,10 +1156,69 @@ mod tests {
                 let decodes = zeth_mpt::Trie::from_rlp([&bytes]).is_ok();
                 let got = validate_entry(&bytes);
                 assert_eq!(got.is_ok(), decodes, "{bytes:02x?}: {got:?}");
+                if let Some((poff, mask)) = parse_plain_branch_fast(&bytes) {
+                    assert!(decodes, "parse_plain_branch_fast accepted {bytes:02x?}");
+                    assert!(poff == 2 || poff == 3);
+                    assert_ne!(mask & mask.wrapping_sub(1), 0);
+                }
+                if parse_leaf_fast(&bytes).is_some() {
+                    assert!(decodes, "parse_leaf_fast accepted {bytes:02x?}");
+                }
                 if trailing == 0 {
                     assert_eq!(got.ok(), *kind, "{bytes:02x?}");
                 }
             }
         }
+
+        // Canonical MPT narrowings beyond `zeth-mpt::Trie::from_rlp`:
+        // bare strings, >= 32B inline children, non-zero even HP padding, and 0-nibble extensions.
+        let over_32_inline_branch = branch(&[(1, digest_item(3)), (2, digest_item(4))], vec![0x80]);
+        assert!(over_32_inline_branch.len() >= 32);
+        let over_32_inline_ext = list(&[vec![0x18], digest_item(7)]);
+        assert!(over_32_inline_ext.len() >= 32);
+        let narrowed_rejects = [
+            vec![0x80],
+            digest_item(1),
+            branch(
+                &[(0, digest_item(1)), (7, over_32_inline_branch)],
+                vec![0x80],
+            ),
+            branch(&[(0, digest_item(1)), (7, over_32_inline_ext)], vec![0x80]),
+            branch(&[(0, digest_item(1)), (7, long_leaf.clone())], vec![0x80]),
+            list(&[vec![0x00], digest_item(2)]),
+            list(&[vec![0x21], vec![0x01]]),
+            list(&[vec![0x82, 0x29, 0x12], vec![0x01]]),
+            list(&[vec![0x82, 0x09, 0x12], digest_item(2)]),
+        ];
+        for bytes in &narrowed_rejects {
+            assert!(
+                validate_entry(bytes).is_err(),
+                "expected canonical MPT rejection for {bytes:02x?}"
+            );
+        }
+
+        let (poff, plen, voff) = parse_leaf_fast(&leaf).expect("short leaf fast path");
+        assert_eq!(
+            &leaf[poff as usize..(poff + plen) as usize],
+            &[0x20, 0x12, 0x34]
+        );
+        assert_eq!(&leaf[voff as usize..], &[0xab, 0xcd]);
+
+        let (poff, plen, voff) = parse_leaf_fast(&long_leaf).expect("long leaf fast path");
+        assert_eq!(
+            &long_leaf[poff as usize..(poff + plen) as usize],
+            &[0x20, 0x12]
+        );
+        assert_eq!(&long_leaf[voff as usize..], &[0x11u8; 0x40]);
+
+        let leaf_p32 = list(&[path32, digest_item(9)]);
+        let (poff, plen, voff) = parse_leaf_fast(&leaf_p32).expect("32-byte path leaf fast path");
+        assert_eq!(plen, 32);
+        assert_eq!(leaf_p32[poff as usize], 0x20);
+        assert_eq!(
+            &leaf_p32[poff as usize + 1..poff as usize + 32],
+            &[0x77u8; 31]
+        );
+        assert_eq!(leaf_p32[voff as usize..].len(), 32);
     }
 }

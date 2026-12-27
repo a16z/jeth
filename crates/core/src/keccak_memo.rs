@@ -168,6 +168,7 @@ pub(crate) fn address_words(address: &Address) -> [u64; 3] {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LastRead {
     pub(crate) root: [u64; 4],
+    pub(crate) root_slot: u64,
     pub(crate) hashed: [u64; 4],
     pub(crate) address: [u64; 3],
 }
@@ -177,6 +178,7 @@ impl LastRead {
     /// below 2^32.
     pub(crate) const NONE: Self = Self {
         root: [0; 4],
+        root_slot: 0,
         hashed: [0; 4],
         address: [u64::MAX; 3],
     };
@@ -231,8 +233,17 @@ pub(crate) fn hashed_post_state<'a>(
 }
 
 pub(crate) fn hash_slot(slot: U256, memo: &RefCell<SlotMemo>) -> AlignedB256 {
-    let digest = memo.borrow_mut().get_or_insert_with(*slot.as_limbs(), || {
-        zeth_mpt::le_words_32(keccak256(B256::from(slot)).as_slice())
+    let limbs = *slot.as_limbs();
+    let digest = memo.borrow_mut().get_or_insert_with(limbs, || {
+        #[repr(C, align(8))]
+        struct Buffer([[u8; 8]; 4]);
+        let buffer = Buffer([
+            limbs[3].to_be_bytes(),
+            limbs[2].to_be_bytes(),
+            limbs[1].to_be_bytes(),
+            limbs[0].to_be_bytes(),
+        ]);
+        zeth_mpt::le_words_32(keccak256(buffer.0.as_flattened()).as_slice())
     });
     let digest = AlignedB256::from_le_words(digest);
     #[cfg(test)]
