@@ -10,9 +10,8 @@
     clippy::inline_always,
     reason = "Guest trie decoding keeps its byte cursor in registers."
 )]
-use alloy_primitives::{B256, U256};
+use alloy_primitives::B256;
 use alloy_rlp::{Error, Result, EMPTY_STRING_CODE};
-use alloy_trie::Nibbles;
 use core::ops::Range;
 use zeth_mpt::{decode_header, le_words_32};
 
@@ -63,27 +62,6 @@ pub(crate) enum InlineStep {
     Value(Range<usize>),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum InlineChild<'a> {
-    Empty,
-    Digest(&'a [u8]),
-    Inline(&'a [u8]),
-}
-
-pub(crate) enum InlineNode<'a> {
-    Leaf {
-        compact_path: &'a [u8],
-        value: &'a [u8],
-    },
-    Extension {
-        compact_path: &'a [u8],
-        child: InlineChild<'a>,
-    },
-    Branch {
-        children: alloc::boxed::Box<[InlineChild<'a>; 16]>,
-    },
-}
-
 #[cfg(any(feature = "std", test))]
 pub(crate) enum IndexedEntry {
     Branch {
@@ -112,43 +90,6 @@ pub(crate) fn key_nibble(key: &B256, d: usize) -> u8 {
         b >> 4
     } else {
         b & 0xf
-    }
-}
-
-#[inline(always)]
-pub(crate) fn nibbles_from_b256_slice(bytes: &[u8]) -> Nibbles {
-    let w = le_words_32(bytes);
-    let mut n = Nibbles::unpack_array(&[0; 32]);
-    *n.as_mut_uint_unchecked() = U256::from_limbs([
-        w[3].swap_bytes(),
-        w[2].swap_bytes(),
-        w[1].swap_bytes(),
-        w[0].swap_bytes(),
-    ]);
-    n
-}
-
-#[inline(always)]
-pub(crate) fn nibbles_from_key(key: &B256, start_depth: usize) -> Nibbles {
-    nibbles_from_b256_slice(key.as_slice()).slice_unchecked(start_depth, 64)
-}
-
-#[inline]
-pub(crate) fn decode_compact_path(compact: &[u8]) -> Nibbles {
-    debug_assert!(!compact.is_empty() && compact.len() <= 33);
-    let odd = compact[0] >> 4 & 1 == 1;
-    if odd {
-        let mut buf = [0u8; 32];
-        buf[..compact.len()].copy_from_slice(compact);
-        nibbles_from_b256_slice(&buf).slice_unchecked(1, compact.len() * 2)
-    } else {
-        let body = &compact[1..];
-        if body.len() == 32 {
-            return nibbles_from_b256_slice(body);
-        }
-        let mut buf = [0u8; 32];
-        buf[..body.len()].copy_from_slice(body);
-        nibbles_from_b256_slice(&buf).slice_unchecked(0, body.len() * 2)
     }
 }
 
@@ -620,7 +561,7 @@ pub(crate) fn parse_entry_for_index(bytes: &[u8]) -> Result<IndexedEntry> {
 }
 
 #[inline(always)]
-pub(crate) fn compact_path_nibble_len(compact: &[u8]) -> usize {
+fn compact_path_nibble_len(compact: &[u8]) -> usize {
     if (compact[0] >> 4) & 1 == 1 {
         2 * compact.len() - 1
     } else {
@@ -750,59 +691,6 @@ pub(crate) fn walk_inline(inline_root: &[u8], key: &B256, depth: &mut usize) -> 
                 let start = p.as_ptr() as usize - inline_root.as_ptr() as usize;
                 return Ok(InlineStep::Value(start..start + vh.payload_length));
             }
-        }
-    }
-}
-
-pub(crate) fn parse_inline_node(span: &[u8]) -> Result<InlineNode<'_>> {
-    let mut r = span;
-    let h = decode_header(&mut r)?;
-    let mut p = &r[..h.payload_length];
-    let mut children = [InlineChild::Empty; 16];
-    let mut first: [(&[u8], bool, usize, usize); 2] = [(&[], false, 0, 0); 2];
-    let mut items = 0usize;
-    while !p.is_empty() {
-        let (list, hlen, plen) = item_header(p)?;
-        let (item, rest) = p.split_at(hlen + plen);
-        p = rest;
-        if items < 2 {
-            first[items] = (item, list, hlen, plen);
-        }
-        if items < 16 {
-            children[items] = if list {
-                InlineChild::Inline(item)
-            } else if plen == 32 {
-                InlineChild::Digest(item)
-            } else {
-                InlineChild::Empty
-            };
-        }
-        items += 1;
-    }
-    if items == 17 {
-        Ok(InlineNode::Branch {
-            children: alloc::boxed::Box::new(children),
-        })
-    } else {
-        debug_assert_eq!(items, 2);
-        let (path_item, _, path_hlen, path_plen) = first[0];
-        let compact_path = &path_item[path_hlen..path_hlen + path_plen];
-        let (val_item, val_list, val_hlen, val_plen) = first[1];
-        if compact_path[0] >> 4 >= 2 {
-            Ok(InlineNode::Leaf {
-                compact_path,
-                value: &val_item[val_hlen..val_hlen + val_plen],
-            })
-        } else {
-            let child = if val_list {
-                InlineChild::Inline(val_item)
-            } else {
-                InlineChild::Digest(val_item)
-            };
-            Ok(InlineNode::Extension {
-                compact_path,
-                child,
-            })
         }
     }
 }

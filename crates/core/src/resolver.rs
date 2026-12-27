@@ -1,12 +1,13 @@
 //! Lazy witness authentication and slot-indexed trie traversal.
 //!
 //! When the JEF container carries a pre-indexed child-slot table
-//! (`FLAG_TRIE_INDEX`), slot lookups index directly into that table without
-//! hashing unvisited nodes or building a digest map. Legacy containers fall
-//! back to [`DigestIndex`] (or the untrusted advice tape on Jolt). In both
+//! (`FLAG_TRIE_INDEX`), execution lookups index directly into that table
+//! without hashing unvisited nodes or building a digest map. Legacy containers
+//! fall back to [`DigestIndex`] (or the untrusted advice tape on Jolt). In both
 //! modes every visited slot is Keccak-verified against the authenticated parent
 //! digest and parsed once; plain branch nodes and leaves live inline in
-//! `node_info: Vec<u64>` with no per-node heap struct.
+//! `node_info: Vec<u64>` with no per-node heap struct. Post-state root
+//! computation resolves dirty paths through [`DigestResolver`] into `zeth-mpt`.
 
 #![expect(
     clippy::inline_always,
@@ -23,11 +24,9 @@ use crate::walk::{
 use alloc::vec::Vec;
 use alloy_primitives::{keccak256, Bytes, B256, U256};
 use alloy_trie::EMPTY_ROOT_HASH;
-use core::{fmt, mem::MaybeUninit, ops::Range};
+use core::ops::Range;
 use tries::StatelessTrieError;
-use zeth_mpt::le_words_32;
-
-pub(crate) mod post_root;
+use zeth_mpt::{le_words_32, DigestResolver};
 
 #[cfg(any(
     feature = "portable",
@@ -44,13 +43,13 @@ mod index;
 ))]
 use index::DigestIndex;
 
-pub(crate) const KIND_SHIFT: u32 = 62;
-pub(crate) const KIND_PLAIN_BRANCH: u64 = 1;
-pub(crate) const KIND_LEAF: u64 = 2;
-pub(crate) const KIND_SLOW: u64 = 3;
-pub(crate) const SLOW_INLINE_BRANCH_BIT: u64 = 1u64 << 61;
-pub(crate) const PLAIN_OFF3_BIT: u64 = 1u64 << 61;
-pub(crate) const HASH_VALID_BIT: u64 = 1u64 << 60;
+const KIND_SHIFT: u32 = 62;
+const KIND_PLAIN_BRANCH: u64 = 1;
+const KIND_LEAF: u64 = 2;
+const KIND_SLOW: u64 = 3;
+const SLOW_INLINE_BRANCH_BIT: u64 = 1u64 << 61;
+const PLAIN_OFF3_BIT: u64 = 1u64 << 61;
+const HASH_VALID_BIT: u64 = 1u64 << 60;
 
 #[inline(always)]
 fn is_branch_info(info: u64) -> bool {
@@ -86,7 +85,7 @@ pub(crate) fn b256_from_le_words(words: [u64; 4]) -> B256 {
 /// Keccak-256 returning 4 little-endian words via an 8-aligned stack slot so
 /// extracting limbs is 4 aligned loads instead of an unaligned gather.
 #[inline(always)]
-pub(crate) fn keccak256_words(bytes: &[u8]) -> [u64; 4] {
+fn keccak256_words(bytes: &[u8]) -> [u64; 4] {
     AlignedB256(keccak256(bytes)).words()
 }
 
@@ -109,17 +108,17 @@ const fn le_words_const(bytes: [u8; 32]) -> [u64; 4] {
 pub(crate) const EMPTY_ROOT_WORDS: [u64; 4] = le_words_const(EMPTY_ROOT_HASH.0);
 
 #[inline(always)]
-pub(crate) fn plain_branch_payload_off(info: u64) -> usize {
+fn plain_branch_payload_off(info: u64) -> usize {
     2 + (((info >> 61) & 1) as usize)
 }
 
 #[inline(always)]
-pub(crate) fn plain_branch_present_mask(info: u64) -> u16 {
+fn plain_branch_present_mask(info: u64) -> u16 {
     ((info >> 16) & 0xffff) as u16
 }
 
 #[inline(always)]
-pub(crate) fn plain_branch_child_off(info: u64, nib: usize) -> usize {
+fn plain_branch_child_off(info: u64, nib: usize) -> usize {
     let present_mask = plain_branch_present_mask(info);
     if present_mask == 0xffff {
         return 3 + nib + (nib << 5);
@@ -144,123 +143,33 @@ fn encode_leaf_info(path_off: u8, path_len: u8, val_off: u16) -> u64 {
         | u64::from(val_off)
 }
 
-/// Lazily initialized 8-aligned `[u64; 4]` digest cache guarded by
-/// `HASH_VALID_BIT` in `ResolverState::node_info`. Using `MaybeUninit` avoids
-/// zero-filling 32 bytes per witness entry at startup.
-struct VerifiedCache {
-    digests: Vec<MaybeUninit<[u64; 4]>>,
-    all_init: bool,
-}
-
-impl VerifiedCache {
-    fn new_uninit(n: usize) -> Self {
-        let mut digests: Vec<MaybeUninit<[u64; 4]>> = Vec::with_capacity(n);
-        // SAFETY: `MaybeUninit<[u64; 4]>` requires no initialization; entries
-        // are read only when `HASH_VALID_BIT` is set in `node_info[slot]`.
-        unsafe {
-            digests.set_len(n);
-        }
-        Self {
-            digests,
-            all_init: n == 0,
-        }
-    }
-
-    fn new_trusted(trusted: &[[u8; 32]]) -> Self {
-        let n = trusted.len();
-        let mut digests: Vec<MaybeUninit<[u64; 4]>> = Vec::with_capacity(n);
-        // SAFETY: both buffers hold `n * 32` bytes and cannot overlap;
-        // little-endian `[u64; 4]` matches `le_words_32` on little-endian targets.
-        #[cfg(target_endian = "little")]
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                trusted.as_ptr().cast::<u8>(),
-                digests.as_mut_ptr().cast::<u8>(),
-                n * 32,
-            );
-            digests.set_len(n);
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            for d in trusted {
-                digests.push(MaybeUninit::new(le_words_32(d)));
-            }
-        }
-        Self {
-            digests,
-            all_init: true,
-        }
-    }
-
-    #[inline(always)]
-    fn write(&mut self, i: usize, words: [u64; 4]) {
-        self.digests[i].write(words);
-    }
-
-    /// SAFETY: caller must ensure `node_info[i] & HASH_VALID_BIT != 0`.
-    #[inline(always)]
-    unsafe fn read_assumed(&self, i: usize) -> [u64; 4] {
-        // SAFETY: guaranteed by caller precondition (`HASH_VALID_BIT` set).
-        unsafe { self.digests[i].assume_init() }
-    }
-
-    #[cfg(any(
-        feature = "portable",
-        not(feature = "advice-tape"),
-        feature = "compute_advice",
-        not(target_arch = "riscv64")
-    ))]
-    fn init_all(&mut self, witness: &[Bytes], node_info: &mut [u64]) -> &[[u64; 4]] {
-        if !self.all_init {
-            for ((slot, info), rlp) in self
-                .digests
-                .iter_mut()
-                .zip(node_info.iter_mut())
-                .zip(witness)
-            {
-                slot.write(keccak256_words(rlp));
-                *info |= HASH_VALID_BIT;
-            }
-            self.all_init = true;
-        }
-        self.as_all_init_slice()
-    }
-
-    #[cfg(any(
-        feature = "portable",
-        not(feature = "advice-tape"),
-        feature = "compute_advice",
-        not(target_arch = "riscv64")
-    ))]
-    #[inline(always)]
-    fn as_all_init_slice(&self) -> &[[u64; 4]] {
-        assert!(
-            self.all_init,
-            "DigestIndex requires all digests initialized"
-        );
-        // SAFETY: `self.all_init` guarantees every element in `0..self.digests.len()`
-        // is initialized, and `MaybeUninit<[u64; 4]>` has the same layout as `[u64; 4]`.
-        unsafe {
-            core::slice::from_raw_parts(
-                self.digests.as_ptr().cast::<[u64; 4]>(),
-                self.digests.len(),
-            )
-        }
-    }
-}
-
-impl fmt::Debug for VerifiedCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VerifiedCache")
-            .field("len", &self.digests.len())
-            .field("all_init", &self.all_init)
-            .finish()
-    }
+/// Pass-1 / native digest index built lazily for `DigestResolver::resolve` in
+/// pre-indexed mode so proven riscv64 builds still read 1-row `ADVICE_LD` hints
+/// without mutating guest-visible `verified` or `node_info`.
+#[cfg(any(
+    feature = "portable",
+    not(feature = "advice-tape"),
+    feature = "compute_advice",
+    not(target_arch = "riscv64")
+))]
+#[derive(Debug, Clone)]
+struct Pass1Index {
+    index: DigestIndex,
+    digests: Vec<[u64; 4]>,
 }
 
 #[derive(Debug, Clone)]
 enum SlotLookup {
-    PreIndexed(TrieIndex),
+    PreIndexed {
+        index: TrieIndex,
+        #[cfg(any(
+            feature = "portable",
+            not(feature = "advice-tape"),
+            feature = "compute_advice",
+            not(target_arch = "riscv64")
+        ))]
+        digest_index: Option<Pass1Index>,
+    },
     Legacy {
         #[cfg(any(
             feature = "portable",
@@ -272,20 +181,19 @@ enum SlotLookup {
     },
 }
 
-/// Mutable authentication and parsed-node state, separated from `witness` so
-/// walks and post-root computation can borrow witness slices immutably while
-/// mutating cached descriptors.
-#[derive(Debug)]
-pub(crate) struct ResolverState {
-    verified: VerifiedCache,
-    /// Per-slot descriptor (`0` = unhashed & unparsed; bit 60 = `HASH_VALID_BIT`):
-    /// - `KIND_PLAIN_BRANCH`: bit 61 = `payload_off - 2`, bits 16..32 = `present_mask`,
-    ///   bits 0..16 = `verified_mask` (pre-indexed mode only)
-    /// - `KIND_LEAF`: bits 24..30 = `path_off`, bits 16..24 = `path_len`, bits 0..16 = `val_off`
-    /// - `KIND_SLOW`: bit 61 = `0` (`exts[idx]`) or `1` (`inline_branches[idx]`), bits 0..32 = `idx`
-    pub(crate) node_info: Vec<u64>,
-    pub(crate) inline_branches: Vec<ParsedBranch>,
-    pub(crate) exts: Vec<ParsedExt>,
+/// Per-node authentication and parsed-metadata cache:
+/// - `node_info[slot] == 0`: unverified and unparsed
+/// - `node_info[slot] == HASH_VALID_BIT`: digest in `verified[slot]`, not yet parsed
+/// - `kind == KIND_PLAIN_BRANCH`: bits `0..16` = pre-indexed child-verified mask,
+///   bits `16..32` = RLP present-child mask, bit 61 = `payload_off == 3`
+/// - `kind == KIND_LEAF`: bits `0..16` = `val_off`, `16..24` = `path_len`, `24..30` = `path_off`
+/// - `kind == KIND_SLOW`: bit 61 = inline-branch (`inline_branches[low32]`) vs ext (`exts[low32]`)
+#[derive(Debug, Clone)]
+struct ResolverState {
+    verified: Vec<[u64; 4]>,
+    node_info: Vec<u64>,
+    inline_branches: Vec<ParsedBranch>,
+    exts: Vec<ParsedExt>,
     /// Hashed child digests of authenticated extensions whose child slot was
     /// unresolved when the extension was parsed. Any witness node subsequently
     /// parsed as a non-branch with a matching digest is rejected.
@@ -293,60 +201,25 @@ pub(crate) struct ResolverState {
     lookup: SlotLookup,
 }
 
-impl Clone for ResolverState {
-    fn clone(&self) -> Self {
-        let n = self.node_info.len();
-        let mut verified = VerifiedCache::new_uninit(n);
-        for (i, &info) in self.node_info.iter().enumerate() {
-            if (info & HASH_VALID_BIT) != 0 {
-                // SAFETY: `HASH_VALID_BIT` guarantees `self.verified.digests[i]` is initialized.
-                verified.write(i, unsafe { self.verified.read_assumed(i) });
-            }
-        }
-        verified.all_init = self.verified.all_init;
-        Self {
-            verified,
-            node_info: self.node_info.clone(),
-            inline_branches: self.inline_branches.clone(),
-            exts: self.exts.clone(),
-            unresolved_ext_children: self.unresolved_ext_children.clone(),
-            lookup: self.lookup.clone(),
-        }
-    }
-}
-
 impl ResolverState {
-    #[inline(always)]
-    pub(crate) fn verified_digest(&self, slot: usize) -> [u64; 4] {
-        assert!(
-            (self.node_info[slot] & HASH_VALID_BIT) != 0,
-            "verified digest requested before check"
-        );
-        // SAFETY: `HASH_VALID_BIT` was asserted above.
-        unsafe { self.verified.read_assumed(slot) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn preindexed_branch_child_verified(&self, parent_slot: usize, nib: usize) -> usize {
-        match &self.lookup {
-            SlotLookup::PreIndexed(idx) => idx.branch_child_verified(parent_slot, nib),
-            SlotLookup::Legacy { .. } => {
-                unreachable!("verified_mask bit is only set in pre-indexed mode")
-            }
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     fn digest_of(&mut self, witness: &[Bytes], slot: usize) -> [u64; 4] {
         let info = self.node_info[slot];
         if (info & HASH_VALID_BIT) != 0 {
-            // SAFETY: `HASH_VALID_BIT` guarantees `verified.digests[slot]` is initialized.
-            unsafe { self.verified.read_assumed(slot) }
+            self.verified[slot]
         } else {
-            let words = keccak256_words(&witness[slot]);
-            self.verified.write(slot, words);
+            let have = keccak256_words(&witness[slot]);
+            self.verified[slot] = have;
             self.node_info[slot] = info | HASH_VALID_BIT;
-            words
+            have
+        }
+    }
+
+    #[inline(always)]
+    fn preindexed_branch_child_verified(&self, slot: usize, nib: usize) -> usize {
+        match &self.lookup {
+            SlotLookup::PreIndexed { index, .. } => index.branch_child_verified(slot, nib),
+            SlotLookup::Legacy { .. } => unreachable!("verified child bit set on legacy lookup"),
         }
     }
 
@@ -359,16 +232,48 @@ impl ResolverState {
     #[inline]
     fn legacy_hint(&self, digest: [u64; 4]) -> u64 {
         match &self.lookup {
-            SlotLookup::Legacy { index } => index.hint(&digest, self.verified.as_all_init_slice()),
-            SlotLookup::PreIndexed(_) => unreachable!("legacy_hint called on pre-indexed lookup"),
+            SlotLookup::Legacy { index } => index.hint(&digest, &self.verified),
+            SlotLookup::PreIndexed { .. } => {
+                unreachable!("legacy_hint called on pre-indexed lookup")
+            }
+        }
+    }
+
+    #[cfg(any(
+        feature = "portable",
+        not(feature = "advice-tape"),
+        feature = "compute_advice",
+        not(target_arch = "riscv64")
+    ))]
+    #[inline]
+    fn resolve_hint(&mut self, witness: &[Bytes], want: [u64; 4]) -> u64 {
+        match &mut self.lookup {
+            SlotLookup::Legacy { index } => index.hint(&want, &self.verified),
+            SlotLookup::PreIndexed { digest_index, .. } => {
+                let pass1 = digest_index.get_or_insert_with(|| {
+                    let digests: Vec<[u64; 4]> = witness
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rlp)| {
+                            if (self.node_info[i] & HASH_VALID_BIT) != 0 {
+                                self.verified[i]
+                            } else {
+                                keccak256_words(rlp)
+                            }
+                        })
+                        .collect();
+                    let index = DigestIndex::new(&digests);
+                    Pass1Index { index, digests }
+                });
+                pass1.index.hint(&want, &pass1.digests)
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
     fn reject_if_unresolved_ext_child(&self, slot: usize) -> alloy_rlp::Result<()> {
-        // SAFETY: callers only invoke this after writing `verified[slot]`.
-        let have = unsafe { self.verified.read_assumed(slot) };
+        let have = self.verified[slot];
         if self
             .unresolved_ext_children
             .iter()
@@ -388,9 +293,7 @@ impl ResolverState {
             if (info >> KIND_SHIFT) == 0 {
                 continue;
             }
-            // SAFETY: a nonzero kind tag implies `HASH_VALID_BIT` is set.
-            let have = unsafe { self.verified.read_assumed(s) };
-            if words_eq(&have, &digest) {
+            if words_eq(&self.verified[s], &digest) {
                 if !is_branch_info(info) {
                     return Err(alloy_rlp::Error::Custom(
                         "extension node with invalid child",
@@ -418,8 +321,10 @@ impl ResolverState {
         digest: [u64; 4],
     ) -> alloy_rlp::Result<()> {
         let hint = match (&self.lookup, parent_ext) {
-            (SlotLookup::PreIndexed(idx), Some((slot, _))) => u64::from(idx.ext_child(slot)),
-            (SlotLookup::PreIndexed(_), None) => 0,
+            (SlotLookup::PreIndexed { index, .. }, Some((slot, _))) => {
+                u64::from(index.ext_child(slot))
+            }
+            (SlotLookup::PreIndexed { .. }, None) => 0,
             (SlotLookup::Legacy { .. }, _) => advice_u64!(self.legacy_hint(digest)),
         };
         if hint == 0 {
@@ -569,7 +474,7 @@ impl ResolverState {
             advice_assert_eq!(have[1], w1);
             advice_assert_eq!(have[2], w2);
             advice_assert_eq!(have[3], w3);
-            self.verified.write(slot, have);
+            self.verified[slot] = have;
             return self.parse_and_store_info(witness, slot);
         }
         self.authenticate_slot_warm(witness, slot, w0, w1, w2, w3)
@@ -587,8 +492,7 @@ impl ResolverState {
         w3: u64,
     ) -> alloy_rlp::Result<u64> {
         let info = self.node_info[slot];
-        // SAFETY: `info != 0` implies `HASH_VALID_BIT` is set.
-        let have = unsafe { self.verified.read_assumed(slot) };
+        let have = self.verified[slot];
         advice_assert_eq!(have[0], w0);
         advice_assert_eq!(have[1], w1);
         advice_assert_eq!(have[2], w2);
@@ -617,34 +521,34 @@ impl ResolverState {
     }
 
     #[inline]
-    pub(crate) fn resolve_branch_child(
+    fn resolve_branch_child(
         &mut self,
         witness: &[Bytes],
         parent_slot: usize,
         nib: usize,
         digest: [u64; 4],
-    ) -> alloy_rlp::Result<(usize, bool)> {
-        let (hint, is_preindexed) = match &self.lookup {
-            SlotLookup::PreIndexed(idx) => (u64::from(idx.branch_child(parent_slot, nib)), true),
-            SlotLookup::Legacy { .. } => (advice_u64!(self.legacy_hint(digest)), false),
+    ) -> alloy_rlp::Result<usize> {
+        let hint = match &self.lookup {
+            SlotLookup::PreIndexed { index, .. } => u64::from(index.branch_child(parent_slot, nib)),
+            SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
         };
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
         self.authenticate_slot(
             witness, child_slot, digest[0], digest[1], digest[2], digest[3],
         )?;
-        Ok((child_slot, is_preindexed))
+        Ok(child_slot)
     }
 
     #[inline]
-    pub(crate) fn resolve_ext_child(
+    fn resolve_ext_child(
         &mut self,
         witness: &[Bytes],
         parent_slot: usize,
         digest: [u64; 4],
     ) -> alloy_rlp::Result<usize> {
         let hint = match &self.lookup {
-            SlotLookup::PreIndexed(idx) => u64::from(idx.ext_child(parent_slot)),
+            SlotLookup::PreIndexed { index, .. } => u64::from(index.ext_child(parent_slot)),
             SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
         };
         assert!(hint != 0, "MPT: unresolved node access");
@@ -661,14 +565,14 @@ impl ResolverState {
     }
 
     #[inline]
-    pub(crate) fn resolve_storage_root(
+    fn resolve_storage_root(
         &mut self,
         witness: &[Bytes],
         hint_slot: u32,
         digest: [u64; 4],
     ) -> alloy_rlp::Result<usize> {
         let hint = match &self.lookup {
-            SlotLookup::PreIndexed(_) => u64::from(hint_slot),
+            SlotLookup::PreIndexed { .. } => u64::from(hint_slot),
             SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
         };
         assert!(hint != 0, "MPT: unresolved node access");
@@ -680,13 +584,13 @@ impl ResolverState {
     }
 
     #[inline]
-    pub(crate) fn resolve_by_digest(
+    fn resolve_by_digest(
         &mut self,
         witness: &[Bytes],
         digest: [u64; 4],
     ) -> alloy_rlp::Result<usize> {
         let hint = match &self.lookup {
-            SlotLookup::PreIndexed(_) => 0,
+            SlotLookup::PreIndexed { .. } => 0,
             SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
         };
         assert!(hint != 0, "MPT: unresolved node access");
@@ -698,13 +602,13 @@ impl ResolverState {
     }
 
     #[inline]
-    pub(crate) fn resolve_ext_by_digest(
+    fn resolve_ext_by_digest(
         &mut self,
         witness: &[Bytes],
         digest: [u64; 4],
     ) -> alloy_rlp::Result<usize> {
         let hint = match &self.lookup {
-            SlotLookup::PreIndexed(_) => 0,
+            SlotLookup::PreIndexed { .. } => 0,
             SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
         };
         assert!(hint != 0, "MPT: unresolved node access");
@@ -733,21 +637,39 @@ impl WitnessResolver {
     /// node is hashed on first authentication.
     pub fn new(witness_state: &[Bytes], trusted_digests: Option<&[[u8; 32]]>) -> Self {
         let n = witness_state.len();
-        let (mut verified, mut node_info) = match trusted_digests {
-            Some(digests) => {
-                assert_eq!(digests.len(), n, "trusted digest count");
-                (
-                    VerifiedCache::new_trusted(digests),
-                    alloc::vec![HASH_VALID_BIT; n],
-                )
+        let mut verified = alloc::vec![[0u64; 4]; n];
+        let mut node_info = alloc::vec![0u64; n];
+        if let Some(digests) = trusted_digests {
+            assert_eq!(digests.len(), n, "trusted digest count");
+            #[cfg(target_endian = "little")]
+            // SAFETY: both allocations contain `n` initialized 32-byte entries and cannot overlap.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    digests.as_ptr().cast::<u8>(),
+                    verified.as_mut_ptr().cast::<u8>(),
+                    n * 32,
+                );
             }
-            None => (VerifiedCache::new_uninit(n), alloc::vec![0u64; n]),
-        };
+            #[cfg(not(target_endian = "little"))]
+            for (dst, src) in verified.iter_mut().zip(digests) {
+                *dst = le_words_32(src);
+            }
+            node_info.fill(HASH_VALID_BIT);
+        }
 
         let trie_index =
             container::take_trie_index(witness_state).filter(|idx| idx.node_count() == n);
-        let lookup = if let Some(idx) = trie_index {
-            SlotLookup::PreIndexed(idx)
+        let lookup = if let Some(index) = trie_index {
+            SlotLookup::PreIndexed {
+                index,
+                #[cfg(any(
+                    feature = "portable",
+                    not(feature = "advice-tape"),
+                    feature = "compute_advice",
+                    not(target_arch = "riscv64")
+                ))]
+                digest_index: None,
+            }
         } else {
             #[cfg(any(
                 feature = "portable",
@@ -755,7 +677,19 @@ impl WitnessResolver {
                 feature = "compute_advice",
                 not(target_arch = "riscv64")
             ))]
-            let index = DigestIndex::new(verified.init_all(witness_state, &mut node_info));
+            let index = {
+                if trusted_digests.is_none() {
+                    for ((limbs, info), rlp) in verified
+                        .iter_mut()
+                        .zip(node_info.iter_mut())
+                        .zip(witness_state)
+                    {
+                        *limbs = keccak256_words(rlp);
+                        *info = HASH_VALID_BIT;
+                    }
+                }
+                DigestIndex::new(&verified)
+            };
             SlotLookup::Legacy {
                 #[cfg(any(
                     feature = "portable",
@@ -787,12 +721,21 @@ impl WitnessResolver {
         Self {
             witness: witness_state.to_vec(),
             state: ResolverState {
-                verified: VerifiedCache::new_uninit(n),
+                verified: alloc::vec![[0u64; 4]; n],
                 node_info: alloc::vec![0u64; n],
                 inline_branches: Vec::new(),
                 exts: Vec::new(),
                 unresolved_ext_children: Vec::new(),
-                lookup: SlotLookup::PreIndexed(index),
+                lookup: SlotLookup::PreIndexed {
+                    index,
+                    #[cfg(any(
+                        feature = "portable",
+                        not(feature = "advice-tape"),
+                        feature = "compute_advice",
+                        not(target_arch = "riscv64")
+                    ))]
+                    digest_index: None,
+                },
             },
         }
     }
@@ -805,7 +748,7 @@ impl WitnessResolver {
     #[inline(always)]
     pub(crate) fn leaf_storage_root_hint(&self, leaf_slot: usize) -> u32 {
         match &self.state.lookup {
-            SlotLookup::PreIndexed(idx) => idx.leaf_storage_root(leaf_slot),
+            SlotLookup::PreIndexed { index, .. } => index.leaf_storage_root(leaf_slot),
             SlotLookup::Legacy { .. } => 0,
         }
     }
@@ -818,14 +761,14 @@ impl WitnessResolver {
         if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
             if matches!(
                 self.state.lookup,
-                SlotLookup::PreIndexed(ref idx) if idx.account_root_slot != 0
+                SlotLookup::PreIndexed { ref index, .. } if index.account_root_slot != 0
             ) {
                 return Err(StatelessTrieError::WitnessRevealFailed { pre_state_root });
             }
             return Ok(AccountRoot::Empty);
         }
         let hint = match &self.state.lookup {
-            SlotLookup::PreIndexed(idx) => u64::from(idx.account_root_slot),
+            SlotLookup::PreIndexed { index, .. } => u64::from(index.account_root_slot),
             SlotLookup::Legacy { .. } => advice_u64!(self.state.legacy_hint(root_words)),
         };
         if hint == 0 {
@@ -921,8 +864,8 @@ impl WitnessResolver {
                     let off = plain_branch_child_off(info, nib);
                     let [w0, w1, w2, w3] = le_words_32(&self.witness[slot][off + 1..]);
                     let (child_slot, child_info) = match &self.state.lookup {
-                        SlotLookup::PreIndexed(idx) => {
-                            let hint = idx.branch_child(slot, nib);
+                        SlotLookup::PreIndexed { index, .. } => {
+                            let hint = index.branch_child(slot, nib);
                             assert!(hint != 0, "MPT: unresolved node access");
                             let c = (hint - 1) as usize;
                             let ci =
@@ -967,7 +910,7 @@ impl WitnessResolver {
                     } else if tag == TAG_UNVERIFIED_DIGEST {
                         let off = self.state.inline_branches[idx].offsets[nib] as usize;
                         let digest = le_words_32(&self.witness[slot][off + 1..]);
-                        let (child_slot, _) =
+                        let child_slot =
                             self.state
                                 .resolve_branch_child(&self.witness, slot, nib, digest)?;
                         self.state.inline_branches[idx].tags[nib] =
@@ -1022,27 +965,51 @@ impl WitnessResolver {
         }
     }
 
-    pub(crate) fn compute_post_root(
-        &mut self,
-        root_slot: Option<usize>,
-        updates: &[post_root::Update],
-        value_buf: &[u8],
-        scratch: &mut post_root::AlignedBuf,
-    ) -> alloy_rlp::Result<B256> {
-        post_root::compute_post_root(
-            &self.witness,
-            &mut self.state,
-            root_slot,
-            updates,
-            value_buf,
-            scratch,
-        )
+    #[cold]
+    #[inline(never)]
+    fn resolve_hit(&mut self, hint: u64, want: [u64; 4]) -> &Bytes {
+        let slot = (hint - 1) as usize;
+        let res =
+            self.state
+                .authenticate_slot(&self.witness, slot, want[0], want[1], want[2], want[3]);
+        assert!(res.is_ok(), "MPT: invalid witness node");
+        &self.witness[slot]
+    }
+}
+
+impl DigestResolver for WitnessResolver {
+    #[inline(always)]
+    fn resolve(&mut self, digest: &B256) -> Option<&Bytes> {
+        let want = le_words_32(digest.as_slice());
+        let hint = advice_u64!(self.state.resolve_hint(&self.witness, want));
+        if hint == 0 {
+            return None;
+        }
+        Some(self.resolve_hit(hint, want))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use crate::container::{
+        validate_trie_index, TrieIndex, META_KIND_BRANCH, META_KIND_EXT, META_KIND_LEAF,
+        META_KIND_SHIFT,
+    };
+    use crate::walk::{parse_entry_for_index, IndexedEntry};
+    use crate::zeth_trie::SparseState;
+    use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::vec;
+    use alloy_primitives::{Address, KECCAK256_EMPTY};
+    use alloy_rlp::{Encodable, Header, EMPTY_STRING_CODE};
+    use alloy_rpc_types_debug::ExecutionWitness;
+    use alloy_trie::{HashBuilder, Nibbles, TrieAccount};
+    use reth_primitives_traits::Account;
+    use reth_trie_common::HashedPostState;
+    use tries::StatelessTrie;
+    use zeth_mpt::CachedTrie;
 
     #[test]
     fn malformed_storage_witness_returns_an_error() {
@@ -1050,5 +1017,827 @@ mod tests {
         let root = le_words_const(keccak256(&node).0);
         let mut resolver = WitnessResolver::new(&[node], None);
         assert!(resolver.resolve_storage_root(0, root).is_err());
+    }
+
+    fn rlp_str(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        bytes.encode(&mut out);
+        out
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = items.concat();
+        let mut out = Vec::new();
+        Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn encode_hp(nibbles: &[u8], is_leaf: bool) -> Vec<u8> {
+        let flag = if is_leaf { 2u8 } else { 0u8 };
+        let mut out = Vec::with_capacity(nibbles.len() / 2 + 1);
+        if nibbles.len() % 2 == 1 {
+            out.push(((flag | 1) << 4) | (nibbles[0] & 0xf));
+            for chunk in nibbles[1..].chunks_exact(2) {
+                out.push((chunk[0] << 4) | (chunk[1] & 0xf));
+            }
+        } else {
+            out.push(flag << 4);
+            for chunk in nibbles.chunks_exact(2) {
+                out.push((chunk[0] << 4) | (chunk[1] & 0xf));
+            }
+        }
+        out
+    }
+
+    fn key_nibbles_vec(key: &B256, start: usize, end: usize) -> Vec<u8> {
+        (start..end).map(|d| walk::key_nibble(key, d)).collect()
+    }
+
+    fn build_trie(entries: &BTreeMap<B256, Vec<u8>>) -> (B256, Vec<Bytes>) {
+        if entries.is_empty() {
+            return (EMPTY_ROOT_HASH, Vec::new());
+        }
+        let mut trie = CachedTrie::default();
+        for (k, v) in entries {
+            trie.insert(k, Bytes::copy_from_slice(v));
+        }
+        (trie.hash(), trie.rlp_nodes())
+    }
+
+    fn alloy_root(entries: &BTreeMap<B256, Vec<u8>>) -> B256 {
+        let mut hb = HashBuilder::default();
+        for (k, v) in entries {
+            hb.add_leaf(Nibbles::unpack(k), v);
+        }
+        hb.root()
+    }
+
+    fn build_bfs_trie_index(root: B256, witness: &[Bytes]) -> (Vec<Bytes>, TrieIndex) {
+        if root == EMPTY_ROOT_HASH || witness.is_empty() {
+            return (
+                Vec::new(),
+                TrieIndex {
+                    account_root_slot: 0,
+                    node_meta: Vec::new(),
+                    edges: Vec::new(),
+                },
+            );
+        }
+        let by_digest: BTreeMap<B256, Bytes> =
+            witness.iter().map(|b| (keccak256(b), b.clone())).collect();
+        let Some(root_bytes) = by_digest.get(&root) else {
+            return (
+                Vec::new(),
+                TrieIndex {
+                    account_root_slot: 0,
+                    node_meta: Vec::new(),
+                    edges: Vec::new(),
+                },
+            );
+        };
+        let mut ordered = vec![root_bytes.clone()];
+        let mut slots = BTreeMap::from([(root, 0usize)]);
+        let mut queue = VecDeque::from([0usize]);
+        let mut parsed = Vec::new();
+        while let Some(slot) = queue.pop_front() {
+            let entry = parse_entry_for_index(&ordered[slot]).expect("parse_entry_for_index");
+            match &entry {
+                IndexedEntry::Branch { child_digests } => {
+                    for d in child_digests.iter().flatten() {
+                        if let Some(child_bytes) = by_digest.get(d) {
+                            if !slots.contains_key(d) {
+                                let ns = ordered.len();
+                                slots.insert(*d, ns);
+                                ordered.push(child_bytes.clone());
+                                queue.push_back(ns);
+                            }
+                        }
+                    }
+                }
+                IndexedEntry::Extension {
+                    child_digest: Some(d),
+                } => {
+                    if let Some(child_bytes) = by_digest.get(d) {
+                        if !slots.contains_key(d) {
+                            let ns = ordered.len();
+                            slots.insert(*d, ns);
+                            ordered.push(child_bytes.clone());
+                            queue.push_back(ns);
+                        }
+                    }
+                }
+                IndexedEntry::Extension { child_digest: None } | IndexedEntry::Leaf { .. } => {}
+            }
+            parsed.push(entry);
+        }
+        let mut node_meta = Vec::with_capacity(ordered.len());
+        let mut edges = Vec::new();
+        for entry in parsed {
+            match entry {
+                IndexedEntry::Branch { child_digests } => {
+                    let base = edges.len() as u64;
+                    let mut mask = 0u16;
+                    for (nib, child) in child_digests.iter().enumerate() {
+                        if let Some(d) = child {
+                            if let Some(&cs) = slots.get(d) {
+                                mask |= 1u16 << nib;
+                                edges.push(cs as u32 + 1);
+                            }
+                        }
+                    }
+                    node_meta.push(
+                        (META_KIND_BRANCH << META_KIND_SHIFT) | (base << 16) | u64::from(mask),
+                    );
+                }
+                IndexedEntry::Extension { child_digest } => {
+                    let hint = child_digest
+                        .and_then(|d| slots.get(&d).copied())
+                        .map_or(0u64, |s| s as u64 + 1);
+                    node_meta.push((META_KIND_EXT << META_KIND_SHIFT) | hint);
+                }
+                IndexedEntry::Leaf { .. } => {
+                    node_meta.push(META_KIND_LEAF << META_KIND_SHIFT);
+                }
+            }
+        }
+        let idx = TrieIndex {
+            account_root_slot: 1,
+            node_meta,
+            edges,
+        };
+        assert!(validate_trie_index(idx.account_root_slot, &idx.node_meta, &idx.edges).is_ok());
+        (ordered, idx)
+    }
+
+    fn run_old_reads(
+        root: B256,
+        witness: &[Bytes],
+        reads: &[B256],
+    ) -> Result<Vec<Option<Vec<u8>>>, ()> {
+        let mut resolver = WitnessResolver::new(witness, None);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let trie = CachedTrie::from_resolver_zc(root, &mut resolver).map_err(|_| ())?;
+            let mut out = Vec::with_capacity(reads.len());
+            for k in reads {
+                out.push(trie.get(k).map(|v| v.to_vec()));
+            }
+            Ok(out)
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(()),
+        }
+    }
+
+    fn run_new_reads(
+        root: B256,
+        witness: &[Bytes],
+        index: Option<TrieIndex>,
+        reads: &[B256],
+    ) -> Result<Vec<Option<Vec<u8>>>, ()> {
+        let mut resolver = match index {
+            Some(idx) => WitnessResolver::new_with_index(witness, idx),
+            None => WitnessResolver::new(witness, None),
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let root_slot = match resolver.authenticate_account_root(root).map_err(|_| ())? {
+                AccountRoot::Empty => None,
+                AccountRoot::Unresolved(_) => {
+                    if !reads.is_empty() {
+                        return Err(());
+                    }
+                    return Ok(Vec::new());
+                }
+                AccountRoot::Resolved(slot) => Some(slot),
+            };
+            let mut out = Vec::with_capacity(reads.len());
+            for k in reads {
+                let got = match root_slot {
+                    None => None,
+                    Some(slot) => resolver
+                        .walk_from_slot(slot, k)
+                        .map_err(|_| ())?
+                        .map(|(s, r)| resolver.entry(s)[r].to_vec()),
+                };
+                out.push(got);
+            }
+            Ok(out)
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(()),
+        }
+    }
+
+    #[test]
+    fn rejects_non_branch_extension_child() {
+        let key = B256::repeat_byte(0x11);
+        let leaf = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&key_nibbles_vec(&key, 2, 64), true)),
+            rlp_str(&[0xaa; 40]),
+        ]));
+        let leaf_hash = keccak256(&leaf);
+        let ext_to_leaf = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&[0x1, 0x1], false)),
+            rlp_str(leaf_hash.as_slice()),
+        ]));
+        let ext_root = keccak256(&ext_to_leaf);
+        let witness = vec![ext_to_leaf.clone(), leaf.clone()];
+        let (ordered, idx) = build_bfs_trie_index(ext_root, &witness);
+
+        let mut legacy = WitnessResolver::new(&witness, None);
+        assert!(legacy.authenticate_account_root(ext_root).is_err());
+        let mut indexed = WitnessResolver::new_with_index(&ordered, idx);
+        assert!(indexed.authenticate_account_root(ext_root).is_err());
+
+        let ext_to_ext = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&[0x1], false)),
+            rlp_str(ext_root.as_slice()),
+        ]));
+        let ext2_root = keccak256(&ext_to_ext);
+        let ext2_witness = vec![ext_to_ext, ext_to_leaf, leaf];
+        let (ext2_ordered, ext2_idx) = build_bfs_trie_index(ext2_root, &ext2_witness);
+        assert!(WitnessResolver::new(&ext2_witness, None)
+            .authenticate_account_root(ext2_root)
+            .is_err());
+        assert!(WitnessResolver::new_with_index(&ext2_ordered, ext2_idx)
+            .authenticate_account_root(ext2_root)
+            .is_err());
+
+        let tiny_leaf = rlp_list(&[rlp_str(&encode_hp(&[0x3], true)), rlp_str(&[0x01])]);
+        assert!(tiny_leaf.len() < 32);
+        let inline_ext_to_leaf =
+            Bytes::from(rlp_list(&[rlp_str(&encode_hp(&[0x1], false)), tiny_leaf]));
+        let inline_root = keccak256(&inline_ext_to_leaf);
+        assert!(WitnessResolver::new(&[inline_ext_to_leaf], None)
+            .authenticate_account_root(inline_root)
+            .is_err());
+
+        // Extension diverged on read while its non-branch child leaf is authenticated
+        // elsewhere (including when an attacker omits `ext_child = 0` in the index).
+        let k1 = keccak256(Address::repeat_byte(0x22));
+        let k2 = keccak256(Address::repeat_byte(0x33));
+        assert_eq!(k1.0[0], 0x2a);
+        assert_eq!(k2.0[0], 0x37);
+        let leaf_l = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&key_nibbles_vec(&k1, 2, 64), true)),
+            rlp_str(&[0xaa; 40]),
+        ]));
+        let mut k_other = k1;
+        k_other.0[0] = 0x20;
+        let leaf_other = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&key_nibbles_vec(&k_other, 2, 64), true)),
+            rlp_str(&[0xbb; 40]),
+        ]));
+        let leaf_l_hash = keccak256(&leaf_l);
+        let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+        sub_br[0] = rlp_str(keccak256(&leaf_other).as_slice());
+        sub_br[0xa] = rlp_str(leaf_l_hash.as_slice());
+        let sub_branch = Bytes::from(rlp_list(&sub_br));
+        let bad_ext = Bytes::from(rlp_list(&[
+            rlp_str(&encode_hp(&[0x8], false)),
+            rlp_str(leaf_l_hash.as_slice()),
+        ]));
+        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+        top[2] = rlp_str(keccak256(&sub_branch).as_slice());
+        top[3] = rlp_str(keccak256(&bad_ext).as_slice());
+        let root_branch = Bytes::from(rlp_list(&top));
+        let pre_root = keccak256(&root_branch);
+        let split_witness = vec![root_branch, sub_branch, bad_ext, leaf_other, leaf_l];
+        let make_idx = |ext_child_hint: u64| {
+            let idx = TrieIndex {
+                account_root_slot: 1,
+                node_meta: vec![
+                    (META_KIND_BRANCH << META_KIND_SHIFT) | u64::from((1u16 << 2) | (1u16 << 3)),
+                    (META_KIND_BRANCH << META_KIND_SHIFT)
+                        | (2u64 << 16)
+                        | u64::from((1u16 << 0) | (1u16 << 0xa)),
+                    (META_KIND_EXT << META_KIND_SHIFT) | ext_child_hint,
+                    META_KIND_LEAF << META_KIND_SHIFT,
+                    META_KIND_LEAF << META_KIND_SHIFT,
+                ],
+                edges: vec![2, 3, 4, 5],
+            };
+            assert!(validate_trie_index(idx.account_root_slot, &idx.node_meta, &idx.edges).is_ok());
+            idx
+        };
+
+        assert!(run_old_reads(pre_root, &split_witness, &[k1, k2]).is_err());
+        assert!(run_new_reads(pre_root, &split_witness, None, &[k1, k2]).is_err());
+        assert!(run_new_reads(pre_root, &split_witness, None, &[k2, k1]).is_err());
+        assert!(run_new_reads(pre_root, &split_witness, Some(make_idx(5)), &[k2]).is_err());
+        assert!(run_new_reads(pre_root, &split_witness, Some(make_idx(0)), &[k1, k2]).is_err());
+        assert!(run_new_reads(pre_root, &split_witness, Some(make_idx(0)), &[k2, k1]).is_err());
+
+        let zeth_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut r = WitnessResolver::new_with_index(&split_witness, make_idx(0));
+            let mut trie = CachedTrie::from_digest(pre_root);
+            trie.insert_with(k1, Bytes::from_static(&[0xcc; 40]), &mut r);
+            trie.insert_with(k2, Bytes::from_static(&[0xdd; 40]), &mut r);
+            trie.hash()
+        }));
+        assert!(zeth_res.is_err());
+    }
+
+    mod read_oracle {
+        use super::*;
+
+        struct Rng(u64);
+
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+
+            fn range(&mut self, bound: usize) -> usize {
+                (self.next_u64() as usize) % bound
+            }
+
+            fn b256(&mut self) -> B256 {
+                let mut out = [0u8; 32];
+                for chunk in out.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&self.next_u64().to_le_bytes());
+                }
+                B256::new(out)
+            }
+
+            fn bytes(&mut self, len: usize) -> Vec<u8> {
+                let mut out = Vec::with_capacity(len);
+                while out.len() < len {
+                    let w = self.next_u64().to_le_bytes();
+                    let take = (len - out.len()).min(8);
+                    out.extend_from_slice(&w[..take]);
+                }
+                out
+            }
+        }
+
+        fn key_with_prefix(rng: &mut Rng, prefix: &[u8]) -> B256 {
+            let mut k = rng.b256();
+            for (i, &nib) in prefix.iter().enumerate() {
+                let b = &mut k.0[i / 2];
+                if i % 2 == 0 {
+                    *b = (nib << 4) | (*b & 0x0f);
+                } else {
+                    *b = (*b & 0xf0) | (nib & 0x0f);
+                }
+            }
+            k
+        }
+
+        fn check_valid_general_reads(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let mut map = BTreeMap::new();
+                let count = 1 + rng.range(10);
+                let shared_len = if rng.range(3) == 0 {
+                    1 + rng.range(8)
+                } else {
+                    0
+                };
+                let mut prefix = Vec::with_capacity(shared_len);
+                for _ in 0..shared_len {
+                    prefix.push((rng.next_u64() & 0xf) as u8);
+                }
+                for _ in 0..count {
+                    let k = if !prefix.is_empty() && rng.range(3) != 0 {
+                        key_with_prefix(rng, &prefix)
+                    } else {
+                        rng.b256()
+                    };
+                    let vlen = 1 + rng.range(48);
+                    map.insert(k, rng.bytes(vlen));
+                }
+                let (pre_root, full_witness) = build_trie(&map);
+                assert_eq!(pre_root, alloy_root(&map));
+
+                let mut reads: Vec<B256> = map.keys().copied().collect();
+                reads.push(rng.b256());
+                if !prefix.is_empty() {
+                    reads.push(key_with_prefix(rng, &prefix));
+                }
+
+                let witness = if full_witness.len() > 2 && rng.range(2) == 0 {
+                    let keep_key = reads[0];
+                    let drop_key = *map.keys().last().unwrap();
+                    if drop_key != keep_key {
+                        reads.retain(|k| *k != drop_key);
+                        let drop_hash = full_witness
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find(|(_, b)| {
+                                let v = &map[&drop_key];
+                                !v.is_empty() && b.windows(v.len()).any(|w| w == v.as_slice())
+                            })
+                            .map(|(i, _)| i);
+                        if let Some(di) = drop_hash {
+                            let mut partial = full_witness.clone();
+                            partial.swap_remove(di);
+                            partial
+                        } else {
+                            full_witness.clone()
+                        }
+                    } else {
+                        full_witness.clone()
+                    }
+                } else {
+                    full_witness.clone()
+                };
+
+                let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+                let old = run_old_reads(pre_root, &witness, &reads);
+                let new_legacy = run_new_reads(pre_root, &witness, None, &reads);
+                let new_indexed = run_new_reads(pre_root, &ordered, Some(idx), &reads);
+                assert_eq!(new_legacy, old, "legacy read mismatch at case {case_i}");
+                assert_eq!(new_indexed, old, "indexed read mismatch at case {case_i}");
+
+                if case_i % 8 == 0 {
+                    let addrs: Vec<Address> = (0..3)
+                        .map(|_| Address::from_slice(&rng.bytes(20)))
+                        .collect();
+                    let mut acct_map = BTreeMap::new();
+                    let mut expected_accts = BTreeMap::new();
+                    for &addr in &addrs {
+                        let acct = TrieAccount {
+                            nonce: rng.next_u64() & 0xff,
+                            balance: U256::from(rng.next_u64()),
+                            storage_root: EMPTY_ROOT_HASH,
+                            code_hash: KECCAK256_EMPTY,
+                        };
+                        let mut enc = Vec::new();
+                        acct.encode(&mut enc);
+                        acct_map.insert(keccak256(addr), enc);
+                        expected_accts.insert(addr, acct);
+                    }
+                    let (acct_root, acct_witness) = build_trie(&acct_map);
+                    let w = ExecutionWitness {
+                        state: acct_witness,
+                        ..Default::default()
+                    };
+                    let (mut state, _) = SparseState::new(&w, acct_root).unwrap();
+                    for (&addr, expected) in &expected_accts {
+                        assert_eq!(state.account(addr).unwrap(), Some(*expected));
+                    }
+                    let mut post = HashedPostState::default();
+                    let mut post_map = acct_map.clone();
+                    let upd_addr = addrs[0];
+                    let upd_acct = TrieAccount {
+                        nonce: 99,
+                        balance: U256::from(777u64),
+                        storage_root: EMPTY_ROOT_HASH,
+                        code_hash: KECCAK256_EMPTY,
+                    };
+                    post.accounts.insert(
+                        keccak256(upd_addr),
+                        Some(Account {
+                            nonce: upd_acct.nonce,
+                            balance: upd_acct.balance,
+                            bytecode_hash: None,
+                        }),
+                    );
+                    let mut enc = Vec::new();
+                    upd_acct.encode(&mut enc);
+                    post_map.insert(keccak256(upd_addr), enc);
+                    if rng.range(2) == 0 {
+                        post.accounts.insert(keccak256(addrs[1]), None);
+                        post_map.remove(&keccak256(addrs[1]));
+                    }
+                    let got_root = state.calculate_state_root(post).unwrap();
+                    assert_eq!(got_root, alloy_root(&post_map));
+                }
+            }
+            cases
+        }
+
+        fn check_inline_reads(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let shared_len = 56 + rng.range(7);
+                let mut prefix = Vec::with_capacity(shared_len + 1);
+                for _ in 0..shared_len {
+                    prefix.push((rng.next_u64() & 0xf) as u8);
+                }
+                let mut map = BTreeMap::new();
+                let count = 2 + rng.range(5);
+                let first_nib = (rng.next_u64() & 0xf) as u8;
+                let second_nib = (first_nib + 1 + (rng.range(15) as u8)) & 0xf;
+                for i in 0..count {
+                    let k = if i == 0 {
+                        prefix.push(first_nib);
+                        let k = key_with_prefix(rng, &prefix);
+                        prefix.pop();
+                        k
+                    } else if i == 1 {
+                        prefix.push(second_nib);
+                        let k = key_with_prefix(rng, &prefix);
+                        prefix.pop();
+                        k
+                    } else {
+                        key_with_prefix(rng, &prefix)
+                    };
+                    let vlen = 1 + rng.range(8);
+                    map.insert(k, rng.bytes(vlen));
+                }
+                let (pre_root, witness) = build_trie(&map);
+                assert!(
+                    witness.iter().any(|b| match walk::parse_entry_slow(b) {
+                        Ok(ParsedEntry::Branch(br)) => {
+                            br.tags.iter().any(|&t| (t & TAG_INLINE_FLAG) != 0)
+                        }
+                        Ok(ParsedEntry::Extension(ext)) => (ext.child_tag & TAG_INLINE_FLAG) != 0,
+                        _ => false,
+                    }),
+                    "expected inline leaf under 32 bytes in case {case_i}"
+                );
+                let mut reads: Vec<B256> = map.keys().copied().collect();
+                reads.push(key_with_prefix(rng, &prefix));
+                reads.push(rng.b256());
+
+                let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+                let old = run_old_reads(pre_root, &witness, &reads).unwrap();
+                let new_legacy = run_new_reads(pre_root, &witness, None, &reads).unwrap();
+                let new_indexed = run_new_reads(pre_root, &ordered, Some(idx), &reads).unwrap();
+                assert_eq!(new_legacy, old, "inline legacy mismatch at case {case_i}");
+                assert_eq!(new_indexed, old, "inline indexed mismatch at case {case_i}");
+            }
+            cases
+        }
+
+        fn check_empty_witnesses(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let key = rng.b256();
+                match case_i % 3 {
+                    0 => {
+                        let empty_idx = TrieIndex {
+                            account_root_slot: 0,
+                            node_meta: Vec::new(),
+                            edges: Vec::new(),
+                        };
+                        assert_eq!(
+                            run_new_reads(EMPTY_ROOT_HASH, &[], None, &[key]),
+                            Ok(vec![None])
+                        );
+                        assert_eq!(
+                            run_new_reads(EMPTY_ROOT_HASH, &[], Some(empty_idx), &[key]),
+                            Ok(vec![None])
+                        );
+                    }
+                    1 => {
+                        let root = rng.b256();
+                        if root == EMPTY_ROOT_HASH {
+                            continue;
+                        }
+                        let w = ExecutionWitness::default();
+                        let (mut state, _) = SparseState::new(&w, root).unwrap();
+                        assert_eq!(
+                            state
+                                .calculate_state_root(HashedPostState::default())
+                                .unwrap(),
+                            root
+                        );
+                        assert!(state.account(Address::from_slice(&rng.bytes(20))).is_err());
+                    }
+                    _ => {
+                        let root = rng.b256();
+                        if root == EMPTY_ROOT_HASH {
+                            continue;
+                        }
+                        let w = ExecutionWitness::default();
+                        let (mut state, _) = SparseState::new(&w, root).unwrap();
+                        let mut post = HashedPostState::default();
+                        post.accounts.insert(
+                            key,
+                            Some(Account {
+                                nonce: 1,
+                                balance: U256::from(1u64),
+                                bytecode_hash: None,
+                            }),
+                        );
+                        assert!(state.calculate_state_root(post).is_err());
+                    }
+                }
+            }
+            cases
+        }
+
+        fn check_malformed_extensions(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let k1 = rng.b256();
+                let mut k2 = rng.b256();
+                let n1 = (k1.0[0] >> 4) as usize;
+                let n2 = (n1 + 1 + rng.range(15)) & 0xf;
+                let sub_n = rng.range(16);
+                let sub_other = (sub_n + 1 + rng.range(15)) & 0xf;
+                let mut k1_adj = k1;
+                k1_adj.0[0] = ((n1 as u8) << 4) | (sub_n as u8);
+                let mut k_other = k1_adj;
+                k_other.0[0] = ((n1 as u8) << 4) | (sub_other as u8);
+                let ext_nib = rng.range(16) as u8;
+                let div_nib = (ext_nib + 1 + (rng.range(15) as u8)) & 0xf;
+                k2.0[0] = ((n2 as u8) << 4) | div_nib;
+
+                match case_i % 3 {
+                    0 => {
+                        let leaf = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k1_adj, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let bad_ext = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[n1 as u8, sub_n as u8], false)),
+                            rlp_str(keccak256(&leaf).as_slice()),
+                        ]));
+                        let root = keccak256(&bad_ext);
+                        let witness = vec![bad_ext, leaf];
+                        let (ordered, idx) = build_bfs_trie_index(root, &witness);
+                        assert!(run_old_reads(root, &witness, &[k1_adj]).is_err());
+                        assert!(run_new_reads(root, &witness, None, &[k1_adj]).is_err());
+                        assert!(run_new_reads(root, &ordered, Some(idx), &[k1_adj]).is_err());
+                    }
+                    1 => {
+                        // Diverged extension pointing to a leaf authenticated elsewhere, with `ext_child = 0`.
+                        let leaf_l = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k1_adj, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_other = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_other, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_l_hash = keccak256(&leaf_l);
+                        let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        sub_br[sub_n] = rlp_str(leaf_l_hash.as_slice());
+                        sub_br[sub_other] = rlp_str(keccak256(&leaf_other).as_slice());
+                        let sub_branch = Bytes::from(rlp_list(&sub_br));
+                        let bad_ext = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[ext_nib], false)),
+                            rlp_str(leaf_l_hash.as_slice()),
+                        ]));
+                        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+                        top[n1] = rlp_str(keccak256(&sub_branch).as_slice());
+                        top[n2] = rlp_str(keccak256(&bad_ext).as_slice());
+                        let root_branch = Bytes::from(rlp_list(&top));
+                        let pre_root = keccak256(&root_branch);
+                        let witness = vec![root_branch, sub_branch, bad_ext, leaf_other, leaf_l];
+                        let (e0, e1) = if n1 < n2 { (2, 3) } else { (3, 2) };
+                        let (s0, s1) = if sub_other < sub_n { (4, 5) } else { (5, 4) };
+                        let idx = TrieIndex {
+                            account_root_slot: 1,
+                            node_meta: vec![
+                                (META_KIND_BRANCH << META_KIND_SHIFT)
+                                    | u64::from((1u16 << n1) | (1u16 << n2)),
+                                (META_KIND_BRANCH << META_KIND_SHIFT)
+                                    | (2u64 << 16)
+                                    | u64::from((1u16 << sub_n) | (1u16 << sub_other)),
+                                META_KIND_EXT << META_KIND_SHIFT,
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                            ],
+                            edges: vec![e0, e1, s0, s1],
+                        };
+                        assert!(run_old_reads(pre_root, &witness, &[k1_adj, k2]).is_err());
+                        assert!(run_new_reads(pre_root, &witness, None, &[k1_adj, k2]).is_err());
+                        assert!(run_new_reads(
+                            pre_root,
+                            &witness,
+                            Some(idx.clone()),
+                            &[k1_adj, k2]
+                        )
+                        .is_err());
+                        assert!(
+                            run_new_reads(pre_root, &witness, Some(idx), &[k2, k1_adj]).is_err()
+                        );
+                    }
+                    _ => {
+                        let tiny_leaf =
+                            rlp_list(&[rlp_str(&encode_hp(&[ext_nib], true)), rlp_str(&[1u8])]);
+                        let bad_ext = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[n1 as u8], false)),
+                            tiny_leaf,
+                        ]));
+                        let root = keccak256(&bad_ext);
+                        assert!(run_old_reads(root, &[bad_ext.clone()], &[k1_adj]).is_err());
+                        assert!(run_new_reads(root, &[bad_ext], None, &[k1_adj]).is_err());
+                    }
+                }
+            }
+            cases
+        }
+
+        fn check_malformed_rlp(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let d1 = rng.b256();
+                let d2 = rng.b256();
+                let bad_node = Bytes::from(match case_i % 9 {
+                    0 => rlp_str(&rng.bytes(32)),
+                    1 => rlp_list(&[rlp_str(&[0x20]), rlp_str(&[0x01]), rlp_str(&[0x02])]),
+                    2 => {
+                        let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        br[0] = rlp_str(d1.as_slice());
+                        br[1] = rlp_str(d2.as_slice());
+                        br[16] = rlp_str(&[0x42]);
+                        rlp_list(&br)
+                    }
+                    3 => {
+                        let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        br[0] = rlp_str(d1.as_slice());
+                        rlp_list(&br)
+                    }
+                    4 => {
+                        let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        br[0] = rlp_str(&[0xaa; 31]);
+                        br[1] = rlp_str(d2.as_slice());
+                        rlp_list(&br)
+                    }
+                    5 => rlp_list(&[rlp_str(&[0x40, 0x11]), rlp_str(&[0x01])]),
+                    6 => rlp_list(&[rlp_str(&[0x30; 33]), rlp_str(&[0x01])]),
+                    7 => rlp_list(&[rlp_list(&[rlp_str(&[0x20])]), rlp_str(&[0x01])]),
+                    _ => rlp_list(&[
+                        rlp_str(&encode_hp(&[0x1, 0x2], true)),
+                        rlp_list(&[rlp_str(&[0x01])]),
+                    ]),
+                });
+                let root = keccak256(&bad_node);
+                let key = rng.b256();
+                assert!(run_old_reads(root, &[bad_node.clone()], &[key]).is_err());
+                assert!(run_new_reads(root, &[bad_node], None, &[key]).is_err());
+            }
+            cases
+        }
+
+        fn check_warm_slot_aliasing(rng: &mut Rng, cases: usize) -> usize {
+            for case_i in 0..cases {
+                let n1 = rng.range(16) as u8;
+                let n2 = (n1 + 1 + (rng.range(15) as u8)) & 0xf;
+                let k1 = key_with_prefix(rng, &[n1]);
+                let k2 = key_with_prefix(rng, &[n2]);
+                let mut map = BTreeMap::new();
+                map.insert(k1, rng.bytes(40));
+                map.insert(k2, rng.bytes(40));
+                let (pre_root, witness) = build_trie(&map);
+                let (ordered, valid_idx) = build_bfs_trie_index(pre_root, &witness);
+                assert_eq!(ordered.len(), 3);
+                let root_mask = (valid_idx.node_meta[0] & 0xffff) as u16;
+                let alias_state = vec![ordered[0].clone(), ordered[1].clone()];
+                let alias_idx = TrieIndex {
+                    account_root_slot: 1,
+                    node_meta: vec![
+                        (META_KIND_BRANCH << META_KIND_SHIFT) | u64::from(root_mask),
+                        META_KIND_LEAF << META_KIND_SHIFT,
+                    ],
+                    edges: vec![2, 2],
+                };
+                assert!(validate_trie_index(
+                    alias_idx.account_root_slot,
+                    &alias_idx.node_meta,
+                    &alias_idx.edges,
+                )
+                .is_ok());
+
+                if case_i % 5 < 3 {
+                    let reads = if n1 < n2 { [k1, k2] } else { [k2, k1] };
+                    assert!(
+                        run_new_reads(pre_root, &alias_state, Some(alias_idx), &reads).is_err()
+                    );
+                } else {
+                    let mut resolver = WitnessResolver::new_with_index(&alias_state, alias_idx);
+                    let root_slot = match resolver.authenticate_account_root(pre_root).unwrap() {
+                        AccountRoot::Resolved(slot) => slot,
+                        _ => unreachable!(),
+                    };
+                    let warm_key = if n1 < n2 { k1 } else { k2 };
+                    assert!(resolver.walk_from_slot(root_slot, &warm_key).is_ok());
+                    let wrong_digest = le_words_32(rng.b256().as_slice());
+                    let storage_alias =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            resolver.resolve_storage_root(2, wrong_digest)
+                        }));
+                    assert!(matches!(storage_alias, Err(_) | Ok(Err(_))));
+                }
+            }
+            cases
+        }
+
+        // keep: (x) 10,000-case fixed-seed read and lookup differential oracle against zeth-mpt required by the round-1/2b audits.
+        #[test]
+        fn differential_oracle_reads_match_zeth_mpt_10k_cases() {
+            let mut rng = Rng(0x5eed_cafe_1234_5678);
+            let mut total = 0usize;
+            total += check_valid_general_reads(&mut rng, 4_000);
+            total += check_inline_reads(&mut rng, 1_500);
+            total += check_empty_witnesses(&mut rng, 1_000);
+            total += check_malformed_extensions(&mut rng, 1_000);
+            total += check_malformed_rlp(&mut rng, 1_500);
+            total += check_warm_slot_aliasing(&mut rng, 1_000);
+            assert_eq!(total, 10_000);
+        }
     }
 }
