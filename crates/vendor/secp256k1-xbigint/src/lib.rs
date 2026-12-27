@@ -2,20 +2,26 @@
 //! secp256k1 ECDSA public-key recovery and verification for RISC-V guests.
 //!
 //! The double-scalar product uses a GLV split and four width-5 wNAF expansions
-//! over affine points. `Backend` exposes the modular operations: the Xbigint
-//! `MULMOD` and `INVMOD` instructions ([`Native`] on RISC-V with the `xbigint`
-//! feature), or the host reference arithmetic ([`Software`]).
+//! over affine points; batch verification uses a randomized linear combination
+//! and a signed-window Pippenger MSM. `Backend` exposes the modular operations:
+//! the Xbigint `MULMOD` and `INVMOD` instructions ([`Native`] on RISC-V with
+//! the `xbigint` feature), or the host reference arithmetic ([`Software`]).
 //! The instruction encoding is not a stable ABI; guests call this library.
 
+extern crate alloc;
+
 mod arithmetic;
+mod batch;
 mod curve;
 mod sec1;
 mod verify;
 #[cfg(all(target_arch = "riscv64", feature = "xbigint"))]
 mod xbigint;
 
-use arithmetic::{add4, lt, mul_wide, reduce, sub_mod, N_COMPLEMENT, P_COMPLEMENT};
+use arithmetic::{add4, lt_n, lt_p, mul_wide, reduce, sub_mod, N_COMPLEMENT, P_COMPLEMENT};
 pub use arithmetic::{N, ONE, P, U256, ZERO};
+pub use batch::{verify_batch, BatchItem};
+use core::mem::MaybeUninit;
 use curve::{Affine, Ctx};
 pub use sec1::{recover_sec1, verify_sec1};
 pub use verify::verify;
@@ -34,7 +40,7 @@ pub type Native = Software;
 /// The Xbigint source words for the secp256k1 moduli (prime slots 0 and 1).
 /// `MULMOD` takes operand pointers in `a0` and `a1` and the result pointer in
 /// `a2`; `INVMOD` takes the operand pointer in `a0` and the result pointer in
-/// `a1`. Every pointer is 32-byte aligned.
+/// `a1`. Every pointer is 8-byte aligned.
 pub mod words {
     /// `MULMOD` modulo [`P`](crate::P).
     pub const MULMOD_P: u32 = 0xc400_000b;
@@ -68,6 +74,24 @@ pub trait Backend {
     /// `a·b mod m`.
     fn mul(&mut self, modulus: Modulus, a: &U256, b: &U256) -> U256;
 
+    /// Writes `a·b mod m` directly into `out`.
+    #[inline(always)]
+    fn mul_into<'a>(
+        &mut self,
+        modulus: Modulus,
+        a: &U256,
+        b: &U256,
+        out: &'a mut MaybeUninit<U256>,
+    ) -> &'a mut U256 {
+        out.write(self.mul(modulus, a, b))
+    }
+
+    /// Overwrites `out` with `a·b mod m`.
+    #[inline(always)]
+    fn mul_into_slot(&mut self, modulus: Modulus, a: &U256, b: &U256, out: &mut U256) {
+        *out = self.mul(modulus, a, b);
+    }
+
     /// `b⁻¹ mod m` for `b ≢ 0 mod m`, as `b^(m−2)`. Callers never pass zero:
     /// the Xbigint `INVMOD` stops the trace on a zero divisor.
     #[inline(never)]
@@ -76,6 +100,17 @@ pub trait Backend {
             Modulus::Base => base_inverse(self, b),
             Modulus::Order => power(self, Modulus::Order, b, &N_MINUS_2),
         }
+    }
+
+    /// Writes `b⁻¹ mod m` directly into `out`.
+    #[inline(always)]
+    fn inv_into<'a>(
+        &mut self,
+        modulus: Modulus,
+        b: &U256,
+        out: &'a mut MaybeUninit<U256>,
+    ) -> &'a mut U256 {
+        out.write(self.inv(modulus, b))
     }
 
     /// Measurement hook for every software operation and phase change.
@@ -130,44 +165,86 @@ impl Backend for Software {
     }
 }
 
-/// `a^(2^count)·b mod P`.
-pub(crate) fn square_times<B: Backend + ?Sized>(
+/// `a^(2^count)·b mod P` for `count ≥ 1`, written into `out`.
+#[inline(never)]
+pub(crate) fn square_times_into<'a, B: Backend + ?Sized>(
     backend: &mut B,
     a: &U256,
     count: usize,
     b: &U256,
-) -> U256 {
-    let mut a = *a;
-    for _ in 0..count {
-        a = backend.mul(Modulus::Base, &a, &a);
+    out: &'a mut MaybeUninit<U256>,
+) -> &'a mut U256 {
+    debug_assert!(count >= 1);
+    let mut buf0 = MaybeUninit::<U256>::uninit();
+    let mut buf1 = MaybeUninit::<U256>::uninit();
+    let s0 = backend.mul_into(Modulus::Base, a, a, &mut buf0);
+    if count == 1 {
+        return backend.mul_into(Modulus::Base, s0, b, out);
     }
-    backend.mul(Modulus::Base, &a, b)
+    let s1 = backend.mul_into(Modulus::Base, s0, s0, &mut buf1);
+    let mut rem = count - 2;
+    while rem >= 4 {
+        backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+        backend.mul_into_slot(Modulus::Base, s0, s0, s1);
+        backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+        backend.mul_into_slot(Modulus::Base, s0, s0, s1);
+        rem -= 4;
+    }
+    let final_sq: &U256 = match rem {
+        0 => s1,
+        1 => {
+            backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+            s0
+        }
+        2 => {
+            backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+            backend.mul_into_slot(Modulus::Base, s0, s0, s1);
+            s1
+        }
+        _ => {
+            backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+            backend.mul_into_slot(Modulus::Base, s0, s0, s1);
+            backend.mul_into_slot(Modulus::Base, s1, s1, s0);
+            s0
+        }
+    };
+    backend.mul_into(Modulus::Base, final_sq, b, out)
 }
 
 /// libsecp256k1's addition chain to `a^(2^2−1)`, `a^(2^22−1)` and
 /// `a^(2^223−1)`, the blocks of ones in `P − 2` and `(P + 1)/4`.
+#[inline(always)]
 pub(crate) fn chain<B: Backend + ?Sized>(backend: &mut B, a: &U256) -> [U256; 3] {
-    let x2 = square_times(backend, a, 1, a);
-    let x3 = square_times(backend, &x2, 1, a);
-    let x6 = square_times(backend, &x3, 3, &x3);
-    let x9 = square_times(backend, &x6, 3, &x3);
-    let x11 = square_times(backend, &x9, 2, &x2);
-    let x22 = square_times(backend, &x11, 11, &x11);
-    let x44 = square_times(backend, &x22, 22, &x22);
-    let x88 = square_times(backend, &x44, 44, &x44);
-    let x176 = square_times(backend, &x88, 88, &x88);
-    let x220 = square_times(backend, &x176, 44, &x44);
-    let x223 = square_times(backend, &x220, 3, &x3);
-    [x2, x22, x223]
+    let mut x2 = MaybeUninit::<U256>::uninit();
+    let mut x3 = MaybeUninit::<U256>::uninit();
+    let mut x22 = MaybeUninit::<U256>::uninit();
+    let mut x44 = MaybeUninit::<U256>::uninit();
+    let mut x223 = MaybeUninit::<U256>::uninit();
+    let mut t0 = MaybeUninit::<U256>::uninit();
+    let mut t1 = MaybeUninit::<U256>::uninit();
+    let x2 = square_times_into(backend, a, 1, a, &mut x2);
+    let x3 = square_times_into(backend, x2, 1, a, &mut x3);
+    let x6 = square_times_into(backend, x3, 3, x3, &mut t0);
+    let x9 = square_times_into(backend, x6, 3, x3, &mut t1);
+    let x11 = square_times_into(backend, x9, 2, x2, &mut t0);
+    let x22 = square_times_into(backend, x11, 11, x11, &mut x22);
+    let x44 = square_times_into(backend, x22, 22, x22, &mut x44);
+    let x88 = square_times_into(backend, x44, 44, x44, &mut t0);
+    let x176 = square_times_into(backend, x88, 88, x88, &mut t1);
+    let x220 = square_times_into(backend, x176, 44, x44, &mut t0);
+    let x223 = square_times_into(backend, x220, 3, x3, &mut x223);
+    [*x2, *x22, *x223]
 }
 
 /// `a^(P−2) mod P`, which is `a⁻¹` for `a ≢ 0`.
 fn base_inverse<B: Backend + ?Sized>(backend: &mut B, a: &U256) -> U256 {
     let [x2, x22, x223] = chain(backend, a);
-    let t = square_times(backend, &x223, 23, &x22);
-    let t = square_times(backend, &t, 5, a);
-    let t = square_times(backend, &t, 3, &x2);
-    square_times(backend, &t, 2, a)
+    let mut t0 = MaybeUninit::<U256>::uninit();
+    let mut t1 = MaybeUninit::<U256>::uninit();
+    let t = square_times_into(backend, &x223, 23, &x22, &mut t0);
+    let t = square_times_into(backend, t, 5, a, &mut t1);
+    let t = square_times_into(backend, t, 3, &x2, &mut t0);
+    *square_times_into(backend, t, 2, a, &mut t1)
 }
 
 /// `a^e mod m` with a fixed 4-bit window.
@@ -216,7 +293,7 @@ pub struct Signature {
 /// scalar inverse has `r ∈ [1, N)`, and the curve code never inverts zero.
 pub fn recover<B: Backend>(backend: &mut B, signature: &Signature) -> Option<[U256; 2]> {
     let Signature { z, r, s, v } = *signature;
-    if v > 3 || r == ZERO || !lt(&r, &N) || s == ZERO || !lt(&s, &N) {
+    if v > 3 || r.is_zero() || !lt_n(&r) || s.is_zero() || !lt_n(&s) {
         return None;
     }
     let mut f = Ctx { backend };
@@ -224,7 +301,7 @@ pub fn recover<B: Backend>(backend: &mut B, signature: &Signature) -> Option<[U2
     f.phase(Phase::Lift);
     let x = if v >= 2 {
         let (x, carry) = add4(&r, &N);
-        if carry || !lt(&x, &P) {
+        if carry || !lt_p(&x) {
             return None;
         }
         x
@@ -235,7 +312,7 @@ pub fn recover<B: Backend>(backend: &mut B, signature: &Signature) -> Option<[U2
     f.phase(Phase::Sqrt);
     let mut y = f.fsqrt(&alpha)?;
     if y[0] & 1 != v & 1 {
-        y = f.fneg(&y);
+        y = f.fneg_nonzero(&y);
     }
     let point_r = Affine { x, y };
 

@@ -28,7 +28,7 @@ export AR_riscv64imac_unknown_none_elf="${AR_riscv64imac_unknown_none_elf:-llvm-
 export CFLAGS_riscv64imac_unknown_none_elf="${CFLAGS_riscv64imac_unknown_none_elf:+$CFLAGS_riscv64imac_unknown_none_elf }--target=riscv64-unknown-none-elf -march=rv64im -mabi=lp64 -mcmodel=medany -ffile-prefix-map=$repo_root=/jeth -ffile-prefix-map=$cargo_home=/cargo"
 # Remap absolute source paths so the ELF is identical from any checkout.
 remap="--remap-path-prefix=$repo_root=/jeth --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust"
-guest_flags="$remap -C panic=abort -C target-feature=+m,-a,-c,-zca,-zaamo,-zalrsc,-f,-d,-zicsr,+unaligned-scalar-mem -C relocation-model=static -C code-model=medium -C link-arg=-T${guest_sources}/link.ld -C link-arg=--no-relax -C link-arg=--nmagic --cfg sha2_backend=\"soft\""
+guest_flags="$remap -C panic=abort -C target-feature=+m,-a,-c,-zca,-zaamo,-zalrsc,-f,-d,-zicsr,+unaligned-scalar-mem,+relax -C relocation-model=static -C code-model=medium -C link-arg=-T${guest_sources}/link.ld -C link-arg=--nmagic --cfg sha2_backend=\"soft\""
 cd -- "$guest_sources"
 RUSTC_BOOTSTRAP=1 RUSTFLAGS="$guest_flags" cargo +1.99.1 build \
     --manifest-path Cargo.toml --locked --release "${guest_features[@]}" \

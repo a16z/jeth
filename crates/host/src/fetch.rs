@@ -75,14 +75,21 @@ pub fn run(
         signers,
         witness,
     };
+    let kzg_witnesses = jeth_core::advice::kzg_witnesses::compute_for_block(
+        &input.block,
+        &input.signers,
+        &input.witness,
+    )
+    .context("computing KZG pairing witnesses")?;
     let (library_id, coverage) =
         crate::library::filter_witness(&mut input.witness, library_manifest)?;
-    let input_bytes = jeth_core::container::ContainerWriter::write(
+    let input_bytes = jeth_core::container::ContainerWriter::write_with_kzg_witnesses(
         &raw,
         &input.signers,
         &input.witness,
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
+        &kzg_witnesses,
     )
     .map_err(anyhow::Error::msg)?;
 
