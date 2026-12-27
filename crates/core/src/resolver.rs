@@ -634,6 +634,22 @@ impl WitnessResolver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_index(witness_state: &[Bytes], index: container::TrieIndex) -> Self {
+        let n = witness_state.len();
+        assert_eq!(index.node_count(), n);
+        Self {
+            witness: witness_state.to_vec(),
+            state: ResolverState {
+                verified: VerifiedCache::new_uninit(n),
+                node_info: alloc::vec![0u64; n],
+                inline_branches: Vec::new(),
+                exts: Vec::new(),
+                lookup: SlotLookup::PreIndexed(index),
+            },
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn entry(&self, slot: usize) -> &[u8] {
         &self.witness[slot]

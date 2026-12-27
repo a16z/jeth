@@ -39,7 +39,7 @@ const LIBRARY_ID_OFFSET: usize = 28;
 const RESERVED_OFFSET: usize = 36;
 
 const TRIE_SECTION_HEADER_SIZE: usize = 16;
-const META_KIND_SHIFT: u32 = 62;
+pub(crate) const META_KIND_SHIFT: u32 = 62;
 pub(crate) const META_KIND_LEAF: u64 = 0;
 pub(crate) const META_KIND_EXT: u64 = 1;
 pub(crate) const META_KIND_BRANCH: u64 = 2;

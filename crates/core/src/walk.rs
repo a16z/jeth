@@ -84,7 +84,7 @@ pub(crate) enum InlineNode<'a> {
     },
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 pub(crate) enum IndexedEntry {
     Branch {
         child_digests: alloc::boxed::Box<[Option<B256>; 16]>,
@@ -572,7 +572,7 @@ pub(crate) fn parse_entry_slow(bytes: &[u8]) -> Result<ParsedEntry> {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 pub(crate) fn parse_entry_for_index(bytes: &[u8]) -> Result<IndexedEntry> {
     if let Some((payload_off, present_mask)) = parse_plain_branch_fast(bytes) {
         let mut child_digests = alloc::boxed::Box::new([None; 16]);
