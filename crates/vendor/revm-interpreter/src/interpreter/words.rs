@@ -293,7 +293,7 @@ fn bswap64_masks() -> (u64, u64) {
             "slli {m8}, {m16}, 8",
             "xor  {m8}, {m8}, {m16}",
             m16 = in(reg) m16,
-            m8 = lateout(reg) m8,
+            m8 = out(reg) m8,
             options(pure, nomem, nostack),
         );
     }
@@ -491,6 +491,22 @@ mod tests {
             assert_eq!(bswap64(v), v.swap_bytes());
             v = v.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
         }
+    }
+
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    #[test]
+    fn bswap64_masks_m8_does_not_alias_m16() {
+        #[inline(never)]
+        fn only_m8() -> u64 {
+            bswap64_masks().1
+        }
+        assert_eq!(core::hint::black_box(only_m8()), 0x00ff_00ff_00ff_00ff);
+        let (m16, m8) = bswap64_masks();
+        assert_eq!(core::hint::black_box(m16), 0x0000_ffff_0000_ffff);
+        assert_eq!(core::hint::black_box(m8), 0x00ff_00ff_00ff_00ff);
     }
 
     /// `read_be_immediate::<N>` against `U256::try_from_be_slice` for every
