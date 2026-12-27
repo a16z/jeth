@@ -286,6 +286,10 @@ pub(crate) struct ResolverState {
     pub(crate) node_info: Vec<u64>,
     pub(crate) inline_branches: Vec<ParsedBranch>,
     pub(crate) exts: Vec<ParsedExt>,
+    /// Hashed child digests of authenticated extensions whose child slot was
+    /// unresolved when the extension was parsed. Any witness node subsequently
+    /// parsed as a non-branch with a matching digest is rejected.
+    unresolved_ext_children: Vec<[u64; 4]>,
     lookup: SlotLookup,
 }
 
@@ -305,6 +309,7 @@ impl Clone for ResolverState {
             node_info: self.node_info.clone(),
             inline_branches: self.inline_branches.clone(),
             exts: self.exts.clone(),
+            unresolved_ext_children: self.unresolved_ext_children.clone(),
             lookup: self.lookup.clone(),
         }
     }
@@ -359,6 +364,99 @@ impl ResolverState {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn reject_if_unresolved_ext_child(&self, slot: usize) -> alloy_rlp::Result<()> {
+        // SAFETY: callers only invoke this after writing `verified[slot]`.
+        let have = unsafe { self.verified.read_assumed(slot) };
+        if self
+            .unresolved_ext_children
+            .iter()
+            .any(|d| words_eq(d, &have))
+        {
+            return Err(alloy_rlp::Error::Custom(
+                "extension node with invalid child",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_unresolved_ext_child(&mut self, digest: [u64; 4]) -> alloy_rlp::Result<()> {
+        for (s, &info) in self.node_info.iter().enumerate() {
+            if (info >> KIND_SHIFT) == 0 {
+                continue;
+            }
+            // SAFETY: a nonzero kind tag implies `HASH_VALID_BIT` is set.
+            let have = unsafe { self.verified.read_assumed(s) };
+            if words_eq(&have, &digest) {
+                if !is_branch_info(info) {
+                    return Err(alloy_rlp::Error::Custom(
+                        "extension node with invalid child",
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        if !self
+            .unresolved_ext_children
+            .iter()
+            .any(|d| words_eq(d, &digest))
+        {
+            self.unresolved_ext_children.push(digest);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_ext_child_digest(
+        &mut self,
+        witness: &[Bytes],
+        parent_ext: Option<(usize, usize)>,
+        digest: [u64; 4],
+    ) -> alloy_rlp::Result<()> {
+        let hint = match (&self.lookup, parent_ext) {
+            (SlotLookup::PreIndexed(idx), Some((slot, _))) => u64::from(idx.ext_child(slot)),
+            (SlotLookup::PreIndexed(_), None) => 0,
+            (SlotLookup::Legacy { .. }, _) => advice_u64!(self.legacy_hint(digest)),
+        };
+        if hint == 0 {
+            return self.record_unresolved_ext_child(digest);
+        }
+        let child_slot = (hint - 1) as usize;
+        let inserted = !self
+            .unresolved_ext_children
+            .iter()
+            .any(|d| words_eq(d, &digest));
+        if inserted {
+            self.unresolved_ext_children.push(digest);
+        }
+        let auth = self.authenticate_slot(
+            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
+        );
+        if inserted {
+            if let Some(pos) = self
+                .unresolved_ext_children
+                .iter()
+                .position(|d| words_eq(d, &digest))
+            {
+                self.unresolved_ext_children.swap_remove(pos);
+            }
+        }
+        let child_info = auth?;
+        if !is_branch_info(child_info) {
+            return Err(alloy_rlp::Error::Custom(
+                "extension node with invalid child",
+            ));
+        }
+        if let Some((_, e_idx)) = parent_ext {
+            self.exts[e_idx].child_tag = TAG_SLOT_BASE + child_slot as u32;
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn parse_and_store_info(&mut self, witness: &[Bytes], slot: usize) -> alloy_rlp::Result<u64> {
         let entry = &witness[slot];
@@ -368,6 +466,9 @@ impl ResolverState {
             return Ok(new_info);
         }
         if let Some((path_off, path_len, val_off)) = walk::parse_leaf_fast(entry) {
+            if !self.unresolved_ext_children.is_empty() {
+                self.reject_if_unresolved_ext_child(slot)?;
+            }
             let new_info = encode_leaf_info(path_off, path_len, val_off);
             self.node_info[slot] = new_info;
             return Ok(new_info);
@@ -378,28 +479,72 @@ impl ResolverState {
     #[cold]
     #[inline(never)]
     fn parse_slow_and_store(&mut self, witness: &[Bytes], slot: usize) -> alloy_rlp::Result<u64> {
-        let info = match walk::parse_entry_slow(&witness[slot])? {
+        match walk::parse_entry_slow(&witness[slot])? {
             ParsedEntry::Leaf(leaf) => {
                 if leaf.path_off >= 64 || leaf.path_len > 33 {
                     return Err(alloy_rlp::Error::UnexpectedLength);
                 }
-                encode_leaf_info(leaf.path_off as u8, leaf.path_len as u8, leaf.val_off)
+                if !self.unresolved_ext_children.is_empty() {
+                    self.reject_if_unresolved_ext_child(slot)?;
+                }
+                let info = encode_leaf_info(leaf.path_off as u8, leaf.path_len as u8, leaf.val_off);
+                self.node_info[slot] = info;
+                Ok(info)
             }
             ParsedEntry::Extension(ext) => {
+                if !self.unresolved_ext_children.is_empty() {
+                    self.reject_if_unresolved_ext_child(slot)?;
+                }
                 let idx = u32::try_from(self.exts.len())
                     .map_err(|_| alloy_rlp::Error::Custom("too many extension nodes"))?;
+                let child_tag = ext.child_tag;
+                let child_off = ext.child_off as usize;
                 self.exts.push(ext);
-                (KIND_SLOW << KIND_SHIFT) | HASH_VALID_BIT | u64::from(idx)
+                let info = (KIND_SLOW << KIND_SHIFT) | HASH_VALID_BIT | u64::from(idx);
+                self.node_info[slot] = info;
+                let res = if child_tag == TAG_UNVERIFIED_DIGEST {
+                    let digest = le_words_32(&witness[slot][child_off + 1..]);
+                    self.validate_ext_child_digest(witness, Some((slot, idx as usize)), digest)
+                } else {
+                    let len = (child_tag & !TAG_INLINE_FLAG) as usize;
+                    walk::visit_inline_ext_digests(
+                        &witness[slot][child_off..child_off + len],
+                        &mut |digest| self.validate_ext_child_digest(witness, None, digest),
+                    )
+                };
+                if let Err(err) = res {
+                    self.node_info[slot] = HASH_VALID_BIT;
+                    return Err(err);
+                }
+                Ok(info)
             }
             ParsedEntry::Branch(branch) => {
                 let idx = u32::try_from(self.inline_branches.len())
                     .map_err(|_| alloy_rlp::Error::Custom("too many inline branch nodes"))?;
+                let tags = branch.tags;
+                let offsets = branch.offsets;
                 self.inline_branches.push(branch);
-                (KIND_SLOW << KIND_SHIFT) | SLOW_INLINE_BRANCH_BIT | HASH_VALID_BIT | u64::from(idx)
+                let info = (KIND_SLOW << KIND_SHIFT)
+                    | SLOW_INLINE_BRANCH_BIT
+                    | HASH_VALID_BIT
+                    | u64::from(idx);
+                self.node_info[slot] = info;
+                for (&tag, &off) in tags.iter().zip(offsets.iter()) {
+                    if (tag & TAG_INLINE_FLAG) != 0 {
+                        let off = off as usize;
+                        let len = (tag & !TAG_INLINE_FLAG) as usize;
+                        if let Err(err) = walk::visit_inline_ext_digests(
+                            &witness[slot][off..off + len],
+                            &mut |digest| self.validate_ext_child_digest(witness, None, digest),
+                        ) {
+                            self.node_info[slot] = HASH_VALID_BIT;
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(info)
             }
-        };
-        self.node_info[slot] = info;
-        Ok(info)
+        }
     }
 
     /// Authenticate `witness[slot]` against `(w0, w1, w2, w3)`, parse it if
@@ -629,6 +774,7 @@ impl WitnessResolver {
                 node_info,
                 inline_branches: Vec::new(),
                 exts: Vec::new(),
+                unresolved_ext_children: Vec::new(),
                 lookup,
             },
         }
@@ -645,6 +791,7 @@ impl WitnessResolver {
                 node_info: alloc::vec![0u64; n],
                 inline_branches: Vec::new(),
                 exts: Vec::new(),
+                unresolved_ext_children: Vec::new(),
                 lookup: SlotLookup::PreIndexed(index),
             },
         }

@@ -807,6 +807,49 @@ pub(crate) fn parse_inline_node(span: &[u8]) -> Result<InlineNode<'_>> {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn visit_inline_ext_digests(
+    span: &[u8],
+    f: &mut impl FnMut([u64; 4]) -> Result<()>,
+) -> Result<()> {
+    let mut r = span;
+    let h = decode_header(&mut r)?;
+    let mut p = &r[..h.payload_length];
+    let mut first: [(&[u8], bool, usize, usize); 2] = [(&[], false, 0, 0); 2];
+    let mut items = 0usize;
+    while !p.is_empty() {
+        let (list, hlen, plen) = item_header(p)?;
+        let (item, rest) = p.split_at(hlen + plen);
+        p = rest;
+        if items < 2 {
+            first[items] = (item, list, hlen, plen);
+        } else if items < 16 && list {
+            visit_inline_ext_digests(item, f)?;
+        }
+        items += 1;
+    }
+    if items == 17 {
+        for (item, list, _, _) in first {
+            if list {
+                visit_inline_ext_digests(item, f)?;
+            }
+        }
+        return Ok(());
+    }
+    debug_assert_eq!(items, 2);
+    let (path_item, _, path_hlen, path_plen) = first[0];
+    if path_item[path_hlen..path_hlen + path_plen][0] >> 4 >= 2 {
+        return Ok(());
+    }
+    let (val_item, val_list, _, _) = first[1];
+    if val_list {
+        visit_inline_ext_digests(val_item, f)
+    } else {
+        f(le_words_32(&val_item[1..]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

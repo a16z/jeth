@@ -47,9 +47,99 @@ const VERIFIED_SLOT_BIT: u64 = 1u64 << 63;
     clippy::type_complexity,
     reason = "The pair is the state-node and bytecode digest slices."
 )]
-static mut TRUSTED_DIGESTS: Option<(&'static [[u8; 32]], &'static [[u8; 32]])> = None;
+type TrustedDigests = (&'static [[u8; 32]], &'static [[u8; 32]]);
 
-/// Install trusted digests for the next `SparseState::new` (single-hart guest).
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+mod trusted_digests {
+    use super::TrustedDigests;
+
+    static mut TRUSTED_DIGESTS: Option<TrustedDigests> = None;
+
+    pub(super) fn set(digests: TrustedDigests) {
+        // SAFETY: bare-metal riscv64 guests (`target_os = "none"`) are
+        // single-hart with no interrupts or threads.
+        unsafe {
+            *core::ptr::addr_of_mut!(TRUSTED_DIGESTS) = Some(digests);
+        }
+    }
+
+    pub(super) fn take() -> Option<TrustedDigests> {
+        // SAFETY: bare-metal riscv64 guests (`target_os = "none"`) are
+        // single-hart with no interrupts or threads.
+        unsafe { core::ptr::replace(core::ptr::addr_of_mut!(TRUSTED_DIGESTS), None) }
+    }
+}
+
+#[cfg(all(
+    not(all(target_arch = "riscv64", target_os = "none")),
+    any(feature = "std", test)
+))]
+mod trusted_digests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+
+    use super::TrustedDigests;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static TRUSTED_DIGESTS: Cell<Option<TrustedDigests>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn set(digests: TrustedDigests) {
+        TRUSTED_DIGESTS.with(|slot| slot.set(Some(digests)));
+    }
+
+    pub(super) fn take() -> Option<TrustedDigests> {
+        TRUSTED_DIGESTS.with(Cell::take)
+    }
+}
+
+#[cfg(all(
+    not(all(target_arch = "riscv64", target_os = "none")),
+    not(any(feature = "std", test))
+))]
+mod trusted_digests {
+    use super::TrustedDigests;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct TrustedSlot {
+        locked: AtomicBool,
+        value: UnsafeCell<Option<TrustedDigests>>,
+    }
+
+    // SAFETY: all accesses to `value` happen while holding the `locked` spinlock.
+    unsafe impl Sync for TrustedSlot {}
+
+    static TRUSTED_DIGESTS: TrustedSlot = TrustedSlot {
+        locked: AtomicBool::new(false),
+        value: UnsafeCell::new(None),
+    };
+
+    fn with_slot<R>(f: impl FnOnce(&mut Option<TrustedDigests>) -> R) -> R {
+        while TRUSTED_DIGESTS
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: `locked` is held exclusively by the current thread.
+        let result = f(unsafe { &mut *TRUSTED_DIGESTS.value.get() });
+        TRUSTED_DIGESTS.locked.store(false, Ordering::Release);
+        result
+    }
+
+    pub(super) fn set(digests: TrustedDigests) {
+        with_slot(|slot| *slot = Some(digests));
+    }
+
+    pub(super) fn take() -> Option<TrustedDigests> {
+        with_slot(Option::take)
+    }
+}
+
+/// Install trusted digests for the next `SparseState::new`.
 ///
 /// # Soundness
 /// The supplied digests are NOT verified in-guest. A wrong digest either makes
@@ -59,17 +149,11 @@ static mut TRUSTED_DIGESTS: Option<(&'static [[u8; 32]], &'static [[u8; 32]])> =
 /// linkage still anchors the trie shape: only nodes whose claimed digest is
 /// referenced from the root are reachable.
 pub fn set_trusted_digests(state: &'static [[u8; 32]], codes: &'static [[u8; 32]]) {
-    // SAFETY: assumes single-hart guest use; this public API does not enforce that restriction.
-    unsafe { TRUSTED_DIGESTS = Some((state, codes)) }
+    trusted_digests::set((state, codes));
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "The pair is the state-node and bytecode digest slices."
-)]
-fn take_trusted_digests() -> Option<(&'static [[u8; 32]], &'static [[u8; 32]])> {
-    // SAFETY: assumes single-hart guest use; the public setter does not enforce that restriction.
-    unsafe { core::ptr::replace(core::ptr::addr_of_mut!(TRUSTED_DIGESTS), None) }
+fn take_trusted_digests() -> Option<TrustedDigests> {
+    trusted_digests::take()
 }
 
 #[derive(Debug, Clone, Copy)]

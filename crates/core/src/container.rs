@@ -1464,8 +1464,8 @@ mod tests {
             (keccak256(addr_c), rlp_bytes(&acct_c)),
         ]);
         let (pre_state_root, mut state_nodes) = trie_root_and_nodes(&acct_map);
-        state_nodes.extend(nodes_a);
-        state_nodes.extend(nodes_b);
+        state_nodes.extend(nodes_a.iter().cloned());
+        state_nodes.extend(nodes_b.iter().cloned());
 
         let (block_rlp, parent_rlp) = test_block_and_parent(pre_state_root);
         let witness = crate::ExecutionWitness {
@@ -1511,23 +1511,14 @@ mod tests {
             post
         };
 
-        let run_guest = |input: &'static [u8]| -> Result<(), ()> {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let view = ContainerReader::read(input).map_err(|_| ())?;
-                let (_, _, w) = crate::from_container(view).map_err(|_| ())?;
-                let (mut trie, _) = SparseState::new(&w, pre_state_root).map_err(|_| ())?;
-                let _ = trie.account(addr_a).map_err(|_| ())?;
-                let _ = trie.account(addr_b).map_err(|_| ())?;
-                let _ = trie.account(addr_c).map_err(|_| ())?;
-                let _ = trie.storage(addr_a, slot_1).map_err(|_| ())?;
-                let _ = trie.storage(addr_a, slot_2).map_err(|_| ())?;
-                let _ = trie.storage(addr_a, slot_3).map_err(|_| ())?;
-                let _ = trie.storage(addr_b, slot_1).map_err(|_| ())?;
-                let _ = trie.storage(addr_b, slot_2).map_err(|_| ())?;
-                let _ = trie.calculate_state_root(make_post()).map_err(|_| ())?;
-                Ok(())
-            }))
-            .unwrap_or(Err(()))
+        let open_trie = |input: &'static [u8]| -> SparseState {
+            let view = ContainerReader::read(input).unwrap();
+            let (_, _, w) = crate::from_container(view).unwrap();
+            SparseState::new(&w, pre_state_root).unwrap().0
+        };
+        let assert_fails = |f: &dyn Fn() -> Result<(), ()>| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            assert!(matches!(outcome, Err(_) | Ok(Err(()))));
         };
 
         let encoded = ContainerWriter::write(&block_rlp, &[], &witness, 0, 0).unwrap();
@@ -1578,7 +1569,8 @@ mod tests {
             &swapped_branch_edges.edges,
         )
         .is_ok());
-        assert!(run_guest(pack(&ordered_state, Some(&swapped_branch_edges))).is_err());
+        let trie = open_trie(pack(&ordered_state, Some(&swapped_branch_edges)));
+        assert_fails(&|| trie.account(addr_b).map(|_| ()).map_err(|_| ()));
 
         let mut swapped_leaf_storage_hints = valid_index.clone();
         let stor_leaves: Vec<usize> = swapped_leaf_storage_hints
@@ -1593,7 +1585,9 @@ mod tests {
         swapped_leaf_storage_hints
             .node_meta
             .swap(stor_leaves[0], stor_leaves[1]);
-        assert!(run_guest(pack(&ordered_state, Some(&swapped_leaf_storage_hints))).is_err());
+        let trie = open_trie(pack(&ordered_state, Some(&swapped_leaf_storage_hints)));
+        assert_eq!(trie.account(addr_a).unwrap(), Some(acct_a));
+        assert_fails(&|| trie.storage(addr_a, slot_1).map(|_| ()).map_err(|_| ()));
 
         let mut oob_edge_index = valid_index.clone();
         oob_edge_index.edges[0] = ordered_state.len() as u32 + 1;
@@ -1604,13 +1598,31 @@ mod tests {
 
         let mut swapped_non_root_nodes = ordered_state.clone();
         swapped_non_root_nodes.swap(1, 2);
-        assert!(run_guest(pack(&swapped_non_root_nodes, Some(&valid_index))).is_err());
+        let trie = open_trie(pack(&swapped_non_root_nodes, Some(&valid_index)));
+        assert_fails(&|| trie.account(addr_b).map(|_| ()).map_err(|_| ()));
 
         let mut swapped_root_node = ordered_state.clone();
         swapped_root_node.swap(0, 1);
-        assert!(run_guest(pack(&swapped_root_node, Some(&valid_index))).is_err());
+        let view = ContainerReader::read(pack(&swapped_root_node, Some(&valid_index))).unwrap();
+        let (_, _, w) = crate::from_container(view).unwrap();
+        assert!(SparseState::new(&w, pre_state_root).is_err());
 
         let drop_slot = ordered_state.len() - 1;
+        let dropped_entry = &ordered_state[drop_slot];
+        let (missing_addr, missing_acct, missing_slot) = [
+            (addr_a, acct_a, slot_1, &nodes_a, val_big_1),
+            (addr_a, acct_a, slot_2, &nodes_a, val_big_2),
+            (addr_a, acct_a, slot_3, &nodes_a, val_big_3),
+            (addr_b, acct_b, slot_1, &nodes_b, val_big_2),
+            (addr_b, acct_b, slot_2, &nodes_b, val_big_3),
+        ]
+        .into_iter()
+        .find_map(|(addr, acct, slot, nodes, val)| {
+            let val_rlp = rlp_bytes(&val);
+            (nodes.contains(dropped_entry) && dropped_entry.ends_with(&val_rlp))
+                .then_some((addr, acct, slot))
+        })
+        .expect("dropped slot matches a known storage leaf");
         let mut missing_leaf_state = ordered_state.clone();
         missing_leaf_state.remove(drop_slot);
         let drop_1 = (drop_slot + 1) as u32;
@@ -1662,7 +1674,13 @@ mod tests {
             &missing_leaf_index.edges,
         )
         .is_ok());
-        assert!(run_guest(pack(&missing_leaf_state, Some(&missing_leaf_index))).is_err());
+        let trie = open_trie(pack(&missing_leaf_state, Some(&missing_leaf_index)));
+        assert_eq!(trie.account(missing_addr).unwrap(), Some(missing_acct));
+        assert_fails(&|| {
+            trie.storage(missing_addr, missing_slot)
+                .map(|_| ())
+                .map_err(|_| ())
+        });
 
         let mut extra_node_state = ordered_state.clone();
         extra_node_state.push(ordered_state[1].clone());
@@ -1703,7 +1721,8 @@ mod tests {
             &empty_storage_hint_index.edges,
         )
         .is_ok());
-        assert!(run_guest(pack(&extra_node_state, Some(&empty_storage_hint_index))).is_err());
+        let trie = open_trie(pack(&extra_node_state, Some(&empty_storage_hint_index)));
+        assert!(trie.account(addr_c).is_err());
 
         let mut disconnected_cycle_state = ordered_state.clone();
         let n = disconnected_cycle_state.len() as u64;

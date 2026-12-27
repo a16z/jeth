@@ -599,21 +599,60 @@ mod tests {
         .unwrap();
     }
 
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload_len: usize = items.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(payload_len + 4);
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload_len,
+        }
+        .encode(&mut out);
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn account_leaf_with_code_hash(code_hash: B256) -> Bytes {
+        let empty_root = keccak256([alloy_rlp::EMPTY_STRING_CODE]);
+        let account_rlp = rlp_list(&[
+            vec![alloy_rlp::EMPTY_STRING_CODE],
+            vec![alloy_rlp::EMPTY_STRING_CODE],
+            alloy_rlp::encode(empty_root.as_slice()),
+            alloy_rlp::encode(code_hash.as_slice()),
+        ]);
+        let mut hp_path = [0u8; 33];
+        hp_path[0] = 0x20;
+        Bytes::from(rlp_list(&[
+            alloy_rlp::encode(hp_path.as_slice()),
+            alloy_rlp::encode(account_rlp.as_slice()),
+        ]))
+    }
+
     fn write_container_dir(
         dir: &Path,
         number: u64,
-        state: Vec<Bytes>,
+        account_code_hash: B256,
         codes: Vec<Bytes>,
         library_id_lo: u64,
     ) {
         std::fs::create_dir_all(dir).unwrap();
+        let leaf = account_leaf_with_code_hash(account_code_hash);
+        let mut parent = Block::default().header;
+        parent.number = number.saturating_sub(1);
+        parent.state_root = keccak256(&leaf);
+        let mut parent_rlp = Vec::new();
+        parent.encode(&mut parent_rlp);
+
         let mut block = Block::default();
         block.header.number = number;
+        block.header.parent_hash = keccak256(&parent_rlp);
         let mut block_rlp = Vec::new();
         block.encode(&mut block_rlp);
         let witness = ExecutionWitness {
-            state,
+            state: vec![leaf],
             codes,
+            headers: vec![Bytes::from(parent_rlp)],
             ..Default::default()
         };
         let encoded =
@@ -644,15 +683,7 @@ mod tests {
         let base_lib = LoadedLibrary::load(&base_out.to_string_lossy()).unwrap();
         let base_id_lo = u64::from_le_bytes(base_lib.id.as_chunks::<8>().0[0]);
         let hot_hash = keccak256(&code_hot);
-        let mut rlp_state_node = vec![0xa0];
-        rlp_state_node.extend_from_slice(hot_hash.as_slice());
-        write_container_dir(
-            &b2,
-            200,
-            vec![Bytes::from(rlp_state_node)],
-            vec![code_new.clone()],
-            base_id_lo,
-        );
+        write_container_dir(&b2, 200, hot_hash, vec![code_new.clone()], base_id_lo);
 
         assert!(build(
             &[b2.to_string_lossy().into_owned()],

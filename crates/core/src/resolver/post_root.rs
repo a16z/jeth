@@ -2193,10 +2193,6 @@ mod tests {
         ]));
 
         let val_buf = [0xccu8; 40];
-        let updates = [Update {
-            key: k,
-            value: Some((0, 40)),
-        }];
 
         for (bad_ext, target_node, extra) in [
             (ext_to_leaf.clone(), leaf_node.clone(), None),
@@ -2214,16 +2210,7 @@ mod tests {
             }
 
             let mut resolver = WitnessResolver::new(&witness, None);
-            let AccountRoot::Resolved(root_slot) =
-                resolver.authenticate_account_root(pre_root).unwrap()
-            else {
-                panic!("expected resolved root");
-            };
-            assert!(resolver.walk_from_slot(root_slot, &k).is_err());
-            let mut scratch = AlignedBuf::new();
-            assert!(resolver
-                .compute_post_root(Some(root_slot), &updates, &val_buf, &mut scratch)
-                .is_err());
+            assert!(resolver.authenticate_account_root(pre_root).is_err());
 
             let mut root_items = vec![vec![EMPTY_STRING_CODE]; 17];
             root_items[0] = rlp_str(keccak256(&target_node).as_slice());
@@ -3601,7 +3588,559 @@ mod tests {
             cases
         }
 
-        // keep: (x) 10,000-case fixed-seed differential oracle against zeth-mpt and alloy-trie required by the round-1 audit.
+        fn check_structural_updates_with_malformed_neighbors(rng: &mut Rng, cases: usize) -> usize {
+            for case_idx in 0..cases {
+                match case_idx % 6 {
+                    0 => {
+                        let nib_valid = rng.range(16) as u8;
+                        let nib_ext = (nib_valid + 1 + (rng.range(15) as u8)) & 0xf;
+                        let sub_nib = rng.range(16) as u8;
+                        let sub_other = (sub_nib + 1 + (rng.range(15) as u8)) & 0xf;
+                        let ext_nib = rng.range(16) as u8;
+                        let div_nib = (ext_nib + 1 + (rng.range(15) as u8)) & 0xf;
+
+                        let mut k_valid = rng.b256();
+                        k_valid.0[0] = (nib_valid << 4) | sub_nib;
+                        let mut k_other = rng.b256();
+                        k_other.0[0] = (nib_valid << 4) | sub_other;
+                        let mut k_div = rng.b256();
+                        k_div.0[0] = (nib_ext << 4) | div_nib;
+
+                        let leaf_l = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_valid, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_other = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_other, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_l_hash = keccak256(&leaf_l);
+                        let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        sub_br[sub_nib as usize] = rlp_str(leaf_l_hash.as_slice());
+                        sub_br[sub_other as usize] = rlp_str(keccak256(&leaf_other).as_slice());
+                        let sub_branch = Bytes::from(rlp_list(&sub_br));
+                        let bad_ext = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[ext_nib], false)),
+                            rlp_str(leaf_l_hash.as_slice()),
+                        ]));
+                        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+                        top[nib_valid as usize] = rlp_str(keccak256(&sub_branch).as_slice());
+                        top[nib_ext as usize] = rlp_str(keccak256(&bad_ext).as_slice());
+                        let root_branch = Bytes::from(rlp_list(&top));
+                        let pre_root = keccak256(&root_branch);
+
+                        let witness = vec![root_branch, sub_branch, bad_ext, leaf_l, leaf_other];
+                        let (root_e0, root_e1) = if nib_valid < nib_ext {
+                            (2u32, 3u32)
+                        } else {
+                            (3u32, 2u32)
+                        };
+                        let (sub_e0, sub_e1) = if sub_nib < sub_other {
+                            (4u32, 5u32)
+                        } else {
+                            (5u32, 4u32)
+                        };
+                        let root_mask = (1u16 << nib_valid) | (1u16 << nib_ext);
+                        let sub_mask = (1u16 << sub_nib) | (1u16 << sub_other);
+                        let make_idx = |ext_child_hint: u64| {
+                            let idx = TrieIndex {
+                                account_root_slot: 1,
+                                node_meta: vec![
+                                    (META_KIND_BRANCH << META_KIND_SHIFT) | u64::from(root_mask),
+                                    (META_KIND_BRANCH << META_KIND_SHIFT)
+                                        | (2u64 << 16)
+                                        | u64::from(sub_mask),
+                                    (META_KIND_EXT << META_KIND_SHIFT) | ext_child_hint,
+                                    META_KIND_LEAF << META_KIND_SHIFT,
+                                    META_KIND_LEAF << META_KIND_SHIFT,
+                                ],
+                                edges: vec![root_e0, root_e1, sub_e0, sub_e1],
+                            };
+                            assert!(validate_trie_index(
+                                idx.account_root_slot,
+                                &idx.node_meta,
+                                &idx.edges,
+                            )
+                            .is_ok());
+                            idx
+                        };
+
+                        let mut muts = BTreeMap::new();
+                        muts.insert(k_valid, Some(rng.bytes(40)));
+                        muts.insert(k_div, Some(rng.bytes(40)));
+                        let reads_ab = [k_valid, k_div];
+                        let reads_ba = [k_div, k_valid];
+
+                        assert!(
+                            run_old_zeth_mpt(pre_root, &witness, &reads_ab, &muts, true).is_err()
+                        );
+                        assert!(
+                            run_new_resolver(pre_root, &witness, None, &reads_ab, &muts).is_err()
+                        );
+                        assert!(
+                            run_new_resolver(pre_root, &witness, None, &reads_ba, &muts).is_err()
+                        );
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(make_idx(4)),
+                            &[k_div],
+                            &muts,
+                        )
+                        .is_err());
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(make_idx(0)),
+                            &reads_ab,
+                            &muts,
+                        )
+                        .is_err());
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(make_idx(0)),
+                            &reads_ba,
+                            &muts,
+                        )
+                        .is_err());
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(make_idx(0)),
+                            &[],
+                            &muts,
+                        )
+                        .is_err());
+                    }
+                    1 => {
+                        let nib_valid = rng.range(16) as u8;
+                        let nib_ext = (nib_valid + 1 + (rng.range(15) as u8)) & 0xf;
+                        let ext_nib = rng.range(16) as u8;
+                        let div_nib = (ext_nib + 1 + (rng.range(15) as u8)) & 0xf;
+                        let mut k_valid = rng.b256();
+                        k_valid.0[0] = (nib_valid << 4) | (k_valid.0[0] & 0x0f);
+                        let mut k_div = rng.b256();
+                        k_div.0[0] = (nib_ext << 4) | div_nib;
+
+                        let valid_leaf = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_valid, 1, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let unresolved_digest = rng.b256();
+                        let ext_node = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[ext_nib], false)),
+                            rlp_str(unresolved_digest.as_slice()),
+                        ]));
+                        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+                        top[nib_valid as usize] = rlp_str(keccak256(&valid_leaf).as_slice());
+                        top[nib_ext as usize] = rlp_str(keccak256(&ext_node).as_slice());
+                        let root_branch = Bytes::from(rlp_list(&top));
+                        let pre_root = keccak256(&root_branch);
+                        let witness = vec![root_branch, valid_leaf, ext_node];
+                        let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+
+                        let mut muts = BTreeMap::new();
+                        muts.insert(k_div, Some(rng.bytes(40)));
+                        let reads = [k_valid, k_div];
+                        let old_res = run_old_zeth_mpt(pre_root, &witness, &reads, &muts, true)
+                            .expect("genuinely unresolved ext sibling must pass old zeth-mpt");
+                        let new_legacy = run_new_resolver(pre_root, &witness, None, &reads, &muts)
+                            .expect("genuinely unresolved ext sibling must pass legacy");
+                        let new_idx =
+                            run_new_resolver(pre_root, &ordered, Some(idx), &reads, &muts)
+                                .expect("genuinely unresolved ext sibling must pass preindexed");
+                        assert_eq!(new_legacy, old_res);
+                        assert_eq!(new_idx, old_res);
+                    }
+                    2 => {
+                        let nib_leaf = rng.range(16) as u8;
+                        let nib_inline_ext = (nib_leaf + 1 + (rng.range(15) as u8)) & 0xf;
+                        let mut k_a = rng.b256();
+                        k_a.0[0] = (nib_leaf << 4) | (k_a.0[0] & 0x0f);
+                        let mut k_b = k_a;
+                        k_b.0[1] ^= 0xff;
+                        let leaf_a = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_a, 1, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_a_hash = keccak256(&leaf_a);
+                        let inline_ext = rlp_list(&[
+                            rlp_str(&encode_hp(&[0x5], false)),
+                            rlp_str(leaf_a_hash.as_slice()),
+                        ]);
+                        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+                        top[nib_leaf as usize] = rlp_str(leaf_a_hash.as_slice());
+                        top[nib_inline_ext as usize] = inline_ext;
+                        let root_branch = Bytes::from(rlp_list(&top));
+                        let pre_root = keccak256(&root_branch);
+                        let witness = vec![root_branch, leaf_a];
+                        let idx = TrieIndex {
+                            account_root_slot: 1,
+                            node_meta: vec![
+                                (META_KIND_BRANCH << META_KIND_SHIFT) | (1u64 << nib_leaf),
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                            ],
+                            edges: vec![2],
+                        };
+                        assert!(validate_trie_index(
+                            idx.account_root_slot,
+                            &idx.node_meta,
+                            &idx.edges,
+                        )
+                        .is_ok());
+
+                        let mut muts = BTreeMap::new();
+                        muts.insert(k_b, Some(rng.bytes(40)));
+                        assert!(run_old_zeth_mpt(pre_root, &witness, &[k_a], &muts, true).is_err());
+                        assert!(run_new_resolver(pre_root, &witness, None, &[k_a], &muts).is_err());
+                        assert!(
+                            run_new_resolver(pre_root, &witness, Some(idx), &[k_a], &muts).is_err()
+                        );
+                    }
+                    3 => {
+                        let nib_del = rng.range(16) as u8;
+                        let nib_sib = (nib_del + 1 + (rng.range(15) as u8)) & 0xf;
+                        let wrap_ext = (case_idx / 6) % 2 == 1;
+                        let ext_len = if wrap_ext { 1 + rng.range(3) } else { 0 };
+                        let mut k_del = rng.b256();
+                        let mut del_nibs = key_nibbles_vec(&k_del, 0, 64);
+                        del_nibs[ext_len] = nib_del;
+                        k_del = key_from_nibbles(&del_nibs);
+
+                        let leaf_del = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&del_nibs[ext_len + 1..], true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let sib_len = if wrap_ext {
+                            64 - ext_len + rng.range(ext_len)
+                        } else {
+                            64
+                        };
+                        let mut sib_nibs = Vec::with_capacity(sib_len);
+                        for _ in 0..sib_len {
+                            sib_nibs.push((rng.next_u64() & 0xf) as u8);
+                        }
+                        let leaf_sib = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&sib_nibs, true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        br[nib_del as usize] = rlp_str(keccak256(&leaf_del).as_slice());
+                        br[nib_sib as usize] = rlp_str(keccak256(&leaf_sib).as_slice());
+                        let branch = Bytes::from(rlp_list(&br));
+                        let (pre_root, witness) = if wrap_ext {
+                            let ext_node = Bytes::from(rlp_list(&[
+                                rlp_str(&encode_hp(&del_nibs[..ext_len], false)),
+                                rlp_str(keccak256(&branch).as_slice()),
+                            ]));
+                            (
+                                keccak256(&ext_node),
+                                vec![ext_node, branch, leaf_del, leaf_sib],
+                            )
+                        } else {
+                            (keccak256(&branch), vec![branch, leaf_del, leaf_sib])
+                        };
+                        let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+                        let mut del = BTreeMap::new();
+                        del.insert(k_del, None);
+
+                        assert!(run_old_zeth_mpt(pre_root, &witness, &[], &del, true).is_err());
+                        assert!(run_new_resolver(pre_root, &witness, None, &[], &del).is_err());
+                        assert!(run_new_resolver(pre_root, &ordered, Some(idx), &[], &del).is_err());
+                    }
+                    4 => {
+                        let nib_valid = rng.range(16) as u8;
+                        let nib_mid = (nib_valid + 1 + (rng.range(15) as u8)) & 0xf;
+                        let sub_nib = rng.range(16) as u8;
+                        let sub_other = (sub_nib + 1 + (rng.range(15) as u8)) & 0xf;
+                        let mid_del = rng.range(16) as u8;
+                        let mid_ext = (mid_del + 1 + (rng.range(15) as u8)) & 0xf;
+
+                        let mut k_valid = rng.b256();
+                        k_valid.0[0] = (nib_valid << 4) | sub_nib;
+                        let mut k_other = rng.b256();
+                        k_other.0[0] = (nib_valid << 4) | sub_other;
+                        let mut k_del = rng.b256();
+                        k_del.0[0] = (nib_mid << 4) | mid_del;
+
+                        let leaf_l = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_valid, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_other = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_other, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_del = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&key_nibbles_vec(&k_del, 2, 64), true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let leaf_l_hash = keccak256(&leaf_l);
+                        let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        sub_br[sub_nib as usize] = rlp_str(leaf_l_hash.as_slice());
+                        sub_br[sub_other as usize] = rlp_str(keccak256(&leaf_other).as_slice());
+                        let sub_branch = Bytes::from(rlp_list(&sub_br));
+                        let bad_ext = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&[0x8], false)),
+                            rlp_str(leaf_l_hash.as_slice()),
+                        ]));
+                        let mut mid_br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        mid_br[mid_del as usize] = rlp_str(keccak256(&leaf_del).as_slice());
+                        mid_br[mid_ext as usize] = rlp_str(keccak256(&bad_ext).as_slice());
+                        let mid_branch = Bytes::from(rlp_list(&mid_br));
+                        let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+                        top[nib_valid as usize] = rlp_str(keccak256(&sub_branch).as_slice());
+                        top[nib_mid as usize] = rlp_str(keccak256(&mid_branch).as_slice());
+                        let root_branch = Bytes::from(rlp_list(&top));
+                        let pre_root = keccak256(&root_branch);
+
+                        let witness = vec![
+                            root_branch,
+                            sub_branch,
+                            mid_branch,
+                            leaf_l,
+                            leaf_other,
+                            leaf_del,
+                            bad_ext,
+                        ];
+                        let (r0, r1) = if nib_valid < nib_mid {
+                            (2u32, 3u32)
+                        } else {
+                            (3u32, 2u32)
+                        };
+                        let (s0, s1) = if sub_nib < sub_other {
+                            (4u32, 5u32)
+                        } else {
+                            (5u32, 4u32)
+                        };
+                        let (m0, m1) = if mid_del < mid_ext {
+                            (6u32, 7u32)
+                        } else {
+                            (7u32, 6u32)
+                        };
+                        let omitted_idx = TrieIndex {
+                            account_root_slot: 1,
+                            node_meta: vec![
+                                (META_KIND_BRANCH << META_KIND_SHIFT)
+                                    | u64::from((1u16 << nib_valid) | (1u16 << nib_mid)),
+                                (META_KIND_BRANCH << META_KIND_SHIFT)
+                                    | (2u64 << 16)
+                                    | u64::from((1u16 << sub_nib) | (1u16 << sub_other)),
+                                (META_KIND_BRANCH << META_KIND_SHIFT)
+                                    | (4u64 << 16)
+                                    | u64::from((1u16 << mid_del) | (1u16 << mid_ext)),
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                                META_KIND_LEAF << META_KIND_SHIFT,
+                                META_KIND_EXT << META_KIND_SHIFT,
+                            ],
+                            edges: vec![r0, r1, s0, s1, m0, m1],
+                        };
+                        assert!(validate_trie_index(
+                            omitted_idx.account_root_slot,
+                            &omitted_idx.node_meta,
+                            &omitted_idx.edges,
+                        )
+                        .is_ok());
+
+                        let mut muts = BTreeMap::new();
+                        muts.insert(k_del, None);
+                        assert!(
+                            run_old_zeth_mpt(pre_root, &witness, &[k_valid], &muts, true).is_err()
+                        );
+                        assert!(
+                            run_new_resolver(pre_root, &witness, None, &[k_valid], &muts).is_err()
+                        );
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(omitted_idx.clone()),
+                            &[k_valid],
+                            &muts,
+                        )
+                        .is_err());
+                        let mut muts_both = muts;
+                        muts_both.insert(k_valid, Some(rng.bytes(40)));
+                        assert!(run_new_resolver(
+                            pre_root,
+                            &witness,
+                            Some(omitted_idx),
+                            &[],
+                            &muts_both,
+                        )
+                        .is_err());
+                    }
+                    _ => {
+                        let nib_del = rng.range(16) as u8;
+                        let nib_sib = (nib_del + 1 + (rng.range(15) as u8)) & 0xf;
+                        let ext_a_len = 1 + rng.range(4);
+                        let ext_b_len = 64 - ext_a_len + rng.range(ext_a_len);
+                        let mut del_nibs = key_nibbles_vec(&rng.b256(), 0, 64);
+                        del_nibs[ext_a_len] = nib_del;
+                        let k_del = key_from_nibbles(&del_nibs);
+
+                        let leaf_del = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&del_nibs[ext_a_len + 1..], true)),
+                            rlp_str(&rng.bytes(40)),
+                        ]));
+                        let mut ext_b_nibs = Vec::with_capacity(ext_b_len);
+                        for _ in 0..ext_b_len {
+                            ext_b_nibs.push((rng.next_u64() & 0xf) as u8);
+                        }
+                        let unresolved_branch = rng.b256();
+                        let ext_b = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&ext_b_nibs, false)),
+                            rlp_str(unresolved_branch.as_slice()),
+                        ]));
+                        let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                        br[nib_del as usize] = rlp_str(keccak256(&leaf_del).as_slice());
+                        br[nib_sib as usize] = rlp_str(keccak256(&ext_b).as_slice());
+                        let branch = Bytes::from(rlp_list(&br));
+                        let ext_a = Bytes::from(rlp_list(&[
+                            rlp_str(&encode_hp(&del_nibs[..ext_a_len], false)),
+                            rlp_str(keccak256(&branch).as_slice()),
+                        ]));
+                        let pre_root = keccak256(&ext_a);
+                        let witness = vec![ext_a, branch, leaf_del, ext_b];
+                        let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+                        let mut del = BTreeMap::new();
+                        del.insert(k_del, None);
+
+                        assert!(run_old_zeth_mpt(pre_root, &witness, &[], &del, true).is_err());
+                        assert!(run_new_resolver(pre_root, &witness, None, &[], &del).is_err());
+                        assert!(run_new_resolver(pre_root, &ordered, Some(idx), &[], &del).is_err());
+                    }
+                }
+            }
+            cases
+        }
+
+        #[test]
+        fn rejects_extension_split_and_collapse_with_non_branch_child() {
+            let k1 = keccak256(Address::repeat_byte(0x22));
+            let k2 = keccak256(Address::repeat_byte(0x33));
+            assert_eq!(k1.0[0], 0x2a);
+            assert_eq!(k2.0[0], 0x37);
+
+            let leaf_l = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&key_nibbles_vec(&k1, 2, 64), true)),
+                rlp_str(&[0xaa; 40]),
+            ]));
+            let mut k_other = k1;
+            k_other.0[0] = 0x20;
+            let leaf_other = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&key_nibbles_vec(&k_other, 2, 64), true)),
+                rlp_str(&[0xbb; 40]),
+            ]));
+            let leaf_l_hash = keccak256(&leaf_l);
+            let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+            sub_br[0] = rlp_str(keccak256(&leaf_other).as_slice());
+            sub_br[0xa] = rlp_str(leaf_l_hash.as_slice());
+            let sub_branch = Bytes::from(rlp_list(&sub_br));
+            let bad_ext = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&[0x8], false)),
+                rlp_str(leaf_l_hash.as_slice()),
+            ]));
+            let mut top = vec![vec![EMPTY_STRING_CODE]; 17];
+            top[2] = rlp_str(keccak256(&sub_branch).as_slice());
+            top[3] = rlp_str(keccak256(&bad_ext).as_slice());
+            let root_branch = Bytes::from(rlp_list(&top));
+            let pre_root = keccak256(&root_branch);
+            let witness = vec![root_branch, sub_branch, bad_ext, leaf_other, leaf_l];
+
+            let make_idx = |ext_child_hint: u64| {
+                let idx = TrieIndex {
+                    account_root_slot: 1,
+                    node_meta: vec![
+                        (META_KIND_BRANCH << META_KIND_SHIFT)
+                            | u64::from((1u16 << 2) | (1u16 << 3)),
+                        (META_KIND_BRANCH << META_KIND_SHIFT)
+                            | (2u64 << 16)
+                            | u64::from((1u16 << 0) | (1u16 << 0xa)),
+                        (META_KIND_EXT << META_KIND_SHIFT) | ext_child_hint,
+                        META_KIND_LEAF << META_KIND_SHIFT,
+                        META_KIND_LEAF << META_KIND_SHIFT,
+                    ],
+                    edges: vec![2, 3, 4, 5],
+                };
+                assert!(
+                    validate_trie_index(idx.account_root_slot, &idx.node_meta, &idx.edges).is_ok()
+                );
+                idx
+            };
+
+            let mut muts = BTreeMap::new();
+            muts.insert(k1, Some(vec![0xcc; 40]));
+            muts.insert(k2, Some(vec![0xdd; 40]));
+
+            assert!(run_old_zeth_mpt(pre_root, &witness, &[k1, k2], &muts, true).is_err());
+            assert!(run_new_resolver(pre_root, &witness, None, &[k1, k2], &muts).is_err());
+            assert!(run_new_resolver(pre_root, &witness, None, &[k2, k1], &muts).is_err());
+            assert!(run_new_resolver(pre_root, &witness, Some(make_idx(5)), &[k2], &muts).is_err());
+            assert!(
+                run_new_resolver(pre_root, &witness, Some(make_idx(0)), &[k1, k2], &muts).is_err()
+            );
+            assert!(
+                run_new_resolver(pre_root, &witness, Some(make_idx(0)), &[k2, k1], &muts).is_err()
+            );
+            assert!(run_new_resolver(pre_root, &witness, Some(make_idx(0)), &[], &muts).is_err());
+        }
+
+        #[test]
+        fn two_child_deletion_rejects_overlong_untouched_sibling_collapse() {
+            let k_del = pref_key(&[0x00], 1);
+            let leaf_del = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&key_nibbles_vec(&k_del, 1, 64), true)),
+                rlp_str(&[0xaa; 40]),
+            ]));
+            let leaf_64 = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&[0x5u8; 64], true)),
+                rlp_str(&[0xbb; 40]),
+            ]));
+            let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+            br[0] = rlp_str(keccak256(&leaf_del).as_slice());
+            br[1] = rlp_str(keccak256(&leaf_64).as_slice());
+            let branch = Bytes::from(rlp_list(&br));
+            let pre_root = keccak256(&branch);
+            let witness = vec![branch, leaf_del, leaf_64];
+            let (ordered, idx) = build_bfs_trie_index(pre_root, &witness);
+            let mut del = BTreeMap::new();
+            del.insert(k_del, None);
+            assert!(run_old_zeth_mpt(pre_root, &witness, &[], &del, true).is_err());
+            assert!(run_new_resolver(pre_root, &witness, None, &[], &del).is_err());
+            assert!(run_new_resolver(pre_root, &ordered, Some(idx), &[], &del).is_err());
+
+            let k_del_ext = pref_key(&[0x50], 2);
+            let leaf_del_ext = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&key_nibbles_vec(&k_del_ext, 2, 64), true)),
+                rlp_str(&[0xaa; 40]),
+            ]));
+            let leaf_63 = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&[0x6u8; 63], true)),
+                rlp_str(&[0xbb; 40]),
+            ]));
+            let mut sub_br = vec![vec![EMPTY_STRING_CODE]; 17];
+            sub_br[0] = rlp_str(keccak256(&leaf_del_ext).as_slice());
+            sub_br[1] = rlp_str(keccak256(&leaf_63).as_slice());
+            let sub_branch = Bytes::from(rlp_list(&sub_br));
+            let root_ext = Bytes::from(rlp_list(&[
+                rlp_str(&encode_hp(&[0x5], false)),
+                rlp_str(keccak256(&sub_branch).as_slice()),
+            ]));
+            let ext_root = keccak256(&root_ext);
+            let ext_witness = vec![root_ext, sub_branch, leaf_del_ext, leaf_63];
+            let (ext_ordered, ext_idx) = build_bfs_trie_index(ext_root, &ext_witness);
+            let mut del_ext = BTreeMap::new();
+            del_ext.insert(k_del_ext, None);
+            assert!(run_old_zeth_mpt(ext_root, &ext_witness, &[], &del_ext, true).is_err());
+            assert!(run_new_resolver(ext_root, &ext_witness, None, &[], &del_ext).is_err());
+            assert!(
+                run_new_resolver(ext_root, &ext_ordered, Some(ext_idx), &[], &del_ext).is_err()
+            );
+        }
+
+        // keep: (x) 11,500-case fixed-seed differential oracle against zeth-mpt and alloy-trie required by the round-1/2 audits.
         #[test]
         fn differential_oracle_matches_zeth_mpt_and_alloy_10k_cases() {
             let mut rng = Rng(0x5eed_cafe_1234_5678);
@@ -3611,8 +4150,9 @@ mod tests {
                 + check_malformed_extensions(&mut rng, 1_000)
                 + check_malformed_leaves_and_rlp(&mut rng, 1_000)
                 + check_two_child_collapse_corrupt_sibling(&mut rng, 750)
-                + check_warm_slot_aliasing(&mut rng, 750);
-            assert_eq!(total_cases, 10_000);
+                + check_warm_slot_aliasing(&mut rng, 750)
+                + check_structural_updates_with_malformed_neighbors(&mut rng, 1_500);
+            assert_eq!(total_cases, 11_500);
         }
     }
 }
