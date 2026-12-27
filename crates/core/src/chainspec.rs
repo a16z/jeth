@@ -99,6 +99,39 @@ impl ChainSpec {
         )
     }
 
+    /// Statelessly validate a block against `self`'s fork schedule on host targets.
+    /// Enforces EIP-2 low-s whenever Homestead is active in `self` and finishes
+    /// `recovery_batch::verify()` whenever `jeth-core` enables `secp-inline`.
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+    pub fn validate_block(
+        self,
+        block: reth_ethereum_primitives::Block,
+        signers: Vec<crate::UncompressedPublicKey>,
+        witness: crate::ExecutionWitness,
+    ) -> Result<crate::ValidationResult, crate::StatelessValidationError> {
+        if self.is_homestead_active_at_block(block.header.number) {
+            for tx in &block.body.transactions {
+                if tx.signature().s() > alloy_consensus::crypto::SECP256K1N_HALF {
+                    return Err(crate::StatelessValidationError::HomesteadSignatureNotNormalized);
+                }
+            }
+        }
+        let recovered = crate::recover_block(block, signers)?;
+        let chain_spec = alloc::sync::Arc::new(self);
+        let evm_config = crate::EthEvmConfig::new(chain_spec.clone());
+        let output = crate::validation::validate_recovered_pertx(
+            recovered, witness, chain_spec, evm_config,
+        )?;
+
+        #[cfg(feature = "secp-inline")]
+        crate::recovery_batch::verify();
+
+        Ok(crate::ValidationResult {
+            block_hash: output.block_hash.0,
+            gas_used: output.gas_used,
+        })
+    }
+
     fn with_forks(
         forks: BTreeMap<EthereumHardfork, ForkCondition>,
         blob_params: BlobScheduleBlobParams,

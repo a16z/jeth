@@ -178,24 +178,31 @@ fn osaka_rejects_high_s_transaction_at_low_height() {
     high_s_block.header.transactions_root =
         calculate_transaction_root(&high_s_block.body.transactions);
 
-    let recovered =
-        jeth_core::recover_block(high_s_block.clone(), decoded.signers.clone()).unwrap();
-    let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
-    let evm_config = EthEvmConfig::new(chain_spec.clone());
-    jeth_core::validation::validate_recovered_pertx(
-        recovered,
-        decoded.witness.clone(),
-        chain_spec,
-        evm_config,
-    )
-    .unwrap();
-    #[cfg(feature = "secp-inline")]
-    jeth_core::recovery_batch::verify();
+    let b = high_s_block.clone();
+    let s = decoded.signers.clone();
+    let w = decoded.witness.clone();
+    assert!(std::thread::spawn(move || {
+        let recovered = jeth_core::recover_block(b, s).unwrap();
+        let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
+        let evm_config = EthEvmConfig::new(chain_spec.clone());
+        jeth_core::validation::validate_recovered_pertx(recovered, w, chain_spec, evm_config)
+            .unwrap();
+        #[cfg(feature = "secp-inline")]
+        jeth_core::recovery_batch::verify();
+        true
+    })
+    .join()
+    .unwrap());
 
     let err = validate_osaka(high_s_block, decoded.signers, decoded.witness)
-        .err()
-        .expect("validate_osaka must reject high-s tx at height 2");
-    assert!(err.to_string().contains("non-normalized (high-s)"), "{err}");
+        .expect_err("validate_osaka must reject high-s tx at height 2");
+    assert!(
+        matches!(
+            err.downcast_ref::<jeth_core::StatelessValidationError>(),
+            Some(jeth_core::StatelessValidationError::HomesteadSignatureNotNormalized)
+        ),
+        "{err:#}"
+    );
 }
 
 #[test]
@@ -225,37 +232,52 @@ fn osaka_rejects_mismatched_signer_on_otherwise_consistent_block() {
     block.body.transactions[0] = resign_tx(&orig_tx, wrong_sig);
     block.header.transactions_root = calculate_transaction_root(&block.body.transactions);
 
+    // Isolate each check in a thread so an unverified or failed batch cannot leak.
+    let b = block.clone();
+    let s = decoded.signers.clone();
+    let w = decoded.witness.clone();
+    let deferred_execution_ok = std::thread::spawn(move || {
+        let Ok(recovered) = jeth_core::recover_block(b, s) else {
+            return false;
+        };
+        let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
+        let evm_config = EthEvmConfig::new(chain_spec.clone());
+        jeth_core::validation::validate_recovered_pertx(recovered, w, chain_spec, evm_config)
+            .is_ok()
+    })
+    .join()
+    .unwrap();
     #[cfg(feature = "secp-inline")]
-    {
-        // Isolate each check in a thread so an unverified or failed batch cannot leak.
-        let b = block.clone();
-        let s = decoded.signers.clone();
-        let w = decoded.witness.clone();
-        assert!(std::thread::spawn(move || {
-            let recovered = jeth_core::recover_block(b, s).unwrap();
-            let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
-            let evm_config = EthEvmConfig::new(chain_spec.clone());
-            jeth_core::validation::validate_recovered_pertx(recovered, w, chain_spec, evm_config)
-                .is_ok()
-        })
-        .join()
-        .unwrap());
+    assert!(
+        deferred_execution_ok,
+        "secp-inline must defer recovery past validate_recovered_pertx"
+    );
 
-        let result = std::thread::spawn(move || {
-            let _ = validate_osaka(block, decoded.signers, decoded.witness);
-        })
-        .join();
+    let outcome =
+        std::thread::spawn(move || validate_osaka(block, decoded.signers, decoded.witness)).join();
+
+    if deferred_execution_ok {
+        let panic = outcome
+            .expect_err("validate_osaka must fail recovery_batch::verify on mismatched signer");
+        let msg = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
         assert!(
-            result.is_err(),
-            "validate_osaka must fail recovery_batch::verify on mismatched signer"
+            msg.contains("invalid recovery batch"),
+            "unexpected panic message: {msg}"
         );
-    }
-
-    #[cfg(not(feature = "secp-inline"))]
-    {
-        let err = validate_osaka(block, decoded.signers, decoded.witness)
-            .err()
-            .expect("validate_osaka must reject mismatched signer");
-        assert!(err.to_string().contains("signer recovery failed"), "{err}");
+    } else {
+        let err = outcome
+            .expect("non-deferred validate_osaka should return Err, not panic")
+            .expect_err("validate_osaka must reject mismatched signer");
+        assert!(
+            matches!(
+                err.downcast_ref::<jeth_core::StatelessValidationError>(),
+                Some(jeth_core::StatelessValidationError::SignerRecovery)
+            ),
+            "{err:#}"
+        );
     }
 }

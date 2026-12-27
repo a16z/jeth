@@ -49,30 +49,16 @@ pub fn run(
     write_block_dir(Path::new(out_dir), provenance, &converted, library_manifest)
 }
 
-/// Native `jeth_core::recover_block` uses the mainnet Homestead height even for
-/// low-height Osaka fixtures, so this enforces EIP-2 low-s explicitly and
-/// flushes `recovery_batch::verify()` under `secp-inline`.
+/// Validates a block natively under Osaka-from-genesis rules via `jeth-core`,
+/// which enforces EIP-2 low-s and finishes any deferred `secp-inline` batch.
 pub(crate) fn validate_osaka(
     block: Block,
     signers: Vec<UncompressedPublicKey>,
     witness: ExecutionWitness,
-) -> Result<jeth_core::validation::ValidatedBlock> {
-    for (index, tx) in block.body.transactions.iter().enumerate() {
-        ensure!(
-            tx.signature().s() <= alloy_consensus::crypto::SECP256K1N_HALF,
-            "tx #{index} has non-normalized (high-s) signature"
-        );
-    }
-    let recovered = jeth_core::recover_block(block, signers)
-        .map_err(|error| anyhow!("signer recovery failed: {error}"))?;
-    let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
-    let evm_config = EthEvmConfig::new(chain_spec.clone());
-    let validated =
-        jeth_core::validation::validate_recovered_pertx(recovered, witness, chain_spec, evm_config)
-            .map_err(|error| anyhow!("stateless validation FAILED: {error}"))?;
-    #[cfg(feature = "secp-inline")]
-    jeth_core::recovery_batch::verify();
-    Ok(validated)
+) -> Result<jeth_core::ValidationResult> {
+    ChainSpec::osaka_from_genesis()
+        .validate_block(block, signers, witness)
+        .map_err(|error| anyhow::Error::from(error).context("stateless validation FAILED"))
 }
 
 struct ConvertedBlock {
@@ -342,14 +328,14 @@ fn convert_fixture(
     let signers = crate::fetch::recover_signers(&target_block.body.transactions)?;
     let validated = validate_osaka(target_block.clone(), signers.clone(), witness.clone())
         .with_context(|| format!("native Osaka validation failed for {case_name}"))?;
+    let block_hash = B256::from(validated.block_hash);
 
     let is_last = target_index + 1 == fixture.blocks.len();
     if is_last {
         if let Some(expected_hash) = fixture.lastblockhash {
             ensure!(
-                validated.block_hash == expected_hash,
-                "lastblockhash mismatch: got {}, expected {expected_hash}",
-                validated.block_hash
+                block_hash == expected_hash,
+                "lastblockhash mismatch: got {block_hash}, expected {expected_hash}",
             );
         }
         if let Some(expected_post_root) = fixture.post_state_hash {
@@ -375,7 +361,7 @@ fn convert_fixture(
         block_rlp: target_rlp,
         signers,
         witness,
-        block_hash: validated.block_hash,
+        block_hash,
         gas_used: validated.gas_used,
     })
 }

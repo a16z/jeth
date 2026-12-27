@@ -474,7 +474,7 @@ fn run_native_with_fork(input_path: &str, fork: NativeFork) -> Result<()> {
             #[cfg(feature = "secp-inline")]
             jeth_core::install_jolt_crypto();
             let result = eest::validate_osaka(input.block, input.signers, input.witness)?;
-            (result.block_hash.0, result.gas_used)
+            (result.block_hash, result.gas_used)
         }
     };
     let elapsed = start.elapsed();
