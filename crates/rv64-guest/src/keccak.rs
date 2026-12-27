@@ -30,14 +30,14 @@ macro_rules! lanes {
 
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
-unsafe fn permute(state: *mut u8) {
+unsafe fn permute(state: *mut u64) {
     // SAFETY: `state` is 25 writable, 8-aligned lanes.
     unsafe { core::arch::asm!(".word 0xc200000b", in("a0") state, options(nostack)) };
 }
 
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
-unsafe fn absorb(state: *mut u8, block: *const u8) {
+unsafe fn absorb(state: *mut u64, block: *const u8) {
     // SAFETY: `state` is 25 writable lanes and `block` 17 readable lanes,
     // both 8-aligned.
     unsafe {
@@ -46,92 +46,177 @@ unsafe fn absorb(state: *mut u8, block: *const u8) {
 }
 
 #[cfg(not(target_arch = "riscv64"))]
-unsafe fn permute(state: *mut u8) {
+unsafe fn permute(state: *mut u64) {
     // SAFETY: `state` is 25 writable, 8-aligned lanes.
     let lanes = unsafe { &mut *state.cast::<[u64; LANES]>() };
     keccak::Keccak::new().with_f1600(|f| f(lanes));
 }
 
 #[cfg(not(target_arch = "riscv64"))]
-unsafe fn absorb(state: *mut u8, block: *const u8) {
+unsafe fn absorb(state: *mut u64, block: *const u8) {
     // SAFETY: as on riscv64; the ranges do not overlap.
     unsafe {
-        let (state, block) = (state.cast::<u64>(), block.cast::<u64>());
+        let block = block.cast::<u64>();
         for i in 0..RATE_LANES {
             *state.add(i) ^= *block.add(i);
         }
-        permute(state.cast());
+        permute(state);
     }
 }
 
 #[inline(always)]
-unsafe fn copy_block(dst: *mut u8, src: *const u8) {
+unsafe fn write_lane<const LANE: usize>(buf: *mut u64, v: u64) {
+    // SAFETY: `buf` points to an 8-aligned stack buffer with `LANE` in bounds.
+    // Volatile prevents LLVM from collapsing unrolled stores into a `memset` or
+    // `memcpy` call while still addressing stack slots directly via `sp`.
+    unsafe { buf.add(LANE).write_volatile(v) };
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+unsafe fn absorb_blocks(state: *mut u64, mut p: *const u8, mut rem: usize) -> (*const u8, usize) {
+    // SAFETY: `state` is 25 writable 8-aligned lanes and `p` is 8-aligned and
+    // readable for `rem >= RATE` bytes; `KECCAKF_XOR` leaves `a0` and `a1`
+    // unchanged.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            ".word 0xc200100b",
+            "addi {rem}, {rem}, -136",
+            "addi a1, a1, 136",
+            "bgeu {rem}, {rate}, 2b",
+            rem = inout(reg) rem,
+            rate = in(reg) RATE,
+            in("a0") state,
+            inout("a1") p,
+            options(nostack),
+        );
+    }
+    (p, rem)
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+#[inline(always)]
+unsafe fn absorb_blocks(state: *mut u64, mut p: *const u8, mut rem: usize) -> (*const u8, usize) {
+    // SAFETY: as on riscv64.
+    unsafe {
+        while rem >= RATE {
+            absorb(state, p);
+            (p, rem) = (p.add(RATE), rem - RATE);
+        }
+    }
+    (p, rem)
+}
+
+#[inline(always)]
+unsafe fn load_neg8(p: *const u8) -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v;
+        // SAFETY: the caller passes a pointer readable at `p - 8..p`.
+        unsafe {
+            core::arch::asm!(
+                "ld {v}, -8({p})",
+                p = in(reg) p,
+                v = out(reg) v,
+                options(nostack, pure, readonly, preserves_flags)
+            );
+        }
+        v
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    // SAFETY: as on riscv64.
+    unsafe {
+        load::<0>(p.sub(8))
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_block(dst: *mut u64, src: *const u8) {
     // SAFETY: `dst` holds 17 lanes and `src` is readable for 136 bytes.
     unsafe {
         lanes!(I in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16] {
-            store::<{ 8 * I }>(dst, load::<{ 8 * I }>(src));
+            write_lane::<I>(dst, load::<{ 8 * I }>(src));
         });
     }
+}
+
+/// The padded final block for `$words` full lanes and precomputed `$tail`:
+/// each lane is stored once.
+macro_rules! final_block_words {
+    ($dst:expr, $src:expr, $tail:expr, $words:literal) => {{
+        const WORDS: usize = $words;
+        let (dst, src, tail): (*mut u64, *const u8, u64) = ($dst, $src, $tail);
+        lanes!(I in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16] {
+            if I < WORDS {
+                write_lane::<I>(dst, load::<{ 8 * I }>(src));
+            } else if I == WORDS {
+                let lane = if I == RATE_LANES - 1 {
+                    tail | LAST_PAD
+                } else {
+                    tail
+                };
+                write_lane::<I>(dst, lane);
+            } else if I < RATE_LANES - 1 {
+                write_lane::<I>(dst, 0);
+            } else {
+                write_lane::<I>(dst, LAST_PAD);
+            }
+        });
+    }};
 }
 
 /// The padded final block for a length known only at run time: the `rem <
 /// 136` message bytes at `src`, then Keccak's pad10*1.
 #[inline(always)]
-unsafe fn final_block(dst: *mut u8, src: *const u8, rem: usize) {
-    let words = rem / 8;
-    let bytes = rem % 8;
+unsafe fn final_block(dst: *mut u64, src: *const u8, rem: usize) {
+    debug_assert!(rem < RATE);
     // SAFETY: `dst` holds 17 lanes and `src` is readable for `rem` bytes;
-    // the tail loads end at `src + rem`.
+    // every load stays within `src[..rem]`. Because `rem < RATE` (136),
+    // `rem >> 3` is in `0..=16`.
     unsafe {
-        lanes!(I in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] {
-            store::<{ 8 * I }>(dst, 0);
-        });
-        store::<{ 8 * (RATE_LANES - 1) }>(dst, LAST_PAD);
-        let (mut d, mut s) = (dst, src);
-        for _ in 0..words {
-            store::<0>(d, load::<0>(s));
-            (d, s) = (d.add(8), s.add(8));
-        }
-        let tail = match (bytes, words) {
-            (0, _) => 0,
-            (_, 1..) => load::<0>(src.add(rem - 8)) >> (64 - 8 * bytes),
-            (1, 0) => load1::<0>(s),
-            (2 | 3, 0) => load2::<0>(s) | load2::<0>(s.add(bytes - 2)) << (8 * (bytes - 2)),
-            (_, 0) => load4::<0>(s) | load4::<0>(s.add(bytes - 4)) << (8 * (bytes - 4)),
-        };
-        let last = if words == RATE_LANES - 1 { LAST_PAD } else { 0 };
-        store::<0>(d, tail | 1 << (8 * bytes) | last);
-    }
-}
-
-/// The padded final block for a constant length of 8 to 135 bytes: each
-/// lane is stored once.
-macro_rules! final_block_of {
-    ($dst:expr, $src:expr, $len:literal) => {{
-        const LEN: usize = $len;
-        const WORDS: usize = LEN / 8;
-        const BYTES: usize = LEN % 8;
-        const { assert!(8 <= LEN && LEN < RATE) };
-        let (dst, src): (*mut u8, *const u8) = ($dst, $src);
-        lanes!(I in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16] {
-            let lane = if I < WORDS {
-                load::<{ 8 * I }>(src)
-            } else if I == WORDS {
-                let tail = if BYTES == 0 {
-                    0
-                } else {
-                    load::<{ LEN - 8 }>(src).wrapping_shr((64 - 8 * BYTES) as u32)
-                };
-                let last = if I == RATE_LANES - 1 { LAST_PAD } else { 0 };
-                tail | 1 << (8 * BYTES) | last
-            } else if I < RATE_LANES - 1 {
-                0
+        let words = rem >> 3;
+        if words == 0 {
+            let tail = if rem == 0 {
+                1
             } else {
-                LAST_PAD
+                let low = match rem {
+                    1 => load1::<0>(src),
+                    2 | 3 => load2::<0>(src) | (load2::<0>(src.add(rem - 2)) << (8 * (rem - 2))),
+                    _ => load4::<0>(src) | (load4::<0>(src.add(rem - 4)) << (8 * (rem - 4))),
+                };
+                low | (1u64 << (8 * rem))
             };
-            store::<{ 8 * I }>(dst, lane);
-        });
-    }};
+            final_block_words!(dst, src, tail, 0);
+            return;
+        }
+        let bytes = rem & 7;
+        let tail = if bytes == 0 {
+            1
+        } else {
+            let shift = 8 * bytes;
+            load_neg8(src.add(rem)).wrapping_shr(shift.wrapping_neg() as u32) | (1u64 << shift)
+        };
+        match words {
+            1 => final_block_words!(dst, src, tail, 1),
+            2 => final_block_words!(dst, src, tail, 2),
+            3 => final_block_words!(dst, src, tail, 3),
+            4 => final_block_words!(dst, src, tail, 4),
+            5 => final_block_words!(dst, src, tail, 5),
+            6 => final_block_words!(dst, src, tail, 6),
+            7 => final_block_words!(dst, src, tail, 7),
+            8 => final_block_words!(dst, src, tail, 8),
+            9 => final_block_words!(dst, src, tail, 9),
+            10 => final_block_words!(dst, src, tail, 10),
+            11 => final_block_words!(dst, src, tail, 11),
+            12 => final_block_words!(dst, src, tail, 12),
+            13 => final_block_words!(dst, src, tail, 13),
+            14 => final_block_words!(dst, src, tail, 14),
+            15 => final_block_words!(dst, src, tail, 15),
+            16 => final_block_words!(dst, src, tail, 16),
+            _ => core::hint::unreachable_unchecked(),
+        }
+    }
 }
 
 /// Keccak-256 of the `len` bytes at `src`, written to the 32 bytes at `out`.
@@ -141,20 +226,21 @@ macro_rules! final_block_of {
 pub(crate) unsafe fn keccak256(src: *const u8, len: usize, out: *mut u8) {
     let mut state = MaybeUninit::<[u64; LANES]>::uninit();
     let mut block = MaybeUninit::<[u64; RATE_LANES]>::uninit();
-    let state = state.as_mut_ptr().cast::<u8>();
-    let block = block.as_mut_ptr().cast::<u8>();
+    let state = state.as_mut_ptr().cast::<u64>();
+    let block = block.as_mut_ptr().cast::<u64>();
     // SAFETY: `state` and `block` are local and 8-aligned, and `src` is
     // readable for `len` bytes; every block below reads inside it.
     unsafe {
         lanes!(I in [17 18 19 20 21 22 23 24] {
-            store::<{ 8 * I }>(state, 0);
+            write_lane::<I>(state, 0);
         });
         if len < RATE {
-            match len {
-                20 => final_block_of!(state, src, 20),
-                32 => final_block_of!(state, src, 32),
-                64 => final_block_of!(state, src, 64),
-                _ => final_block(state, src, len),
+            if len == 64 {
+                final_block_words!(state, src, 1, 8);
+            } else if len == 32 {
+                final_block_words!(state, src, 1, 4);
+            } else {
+                final_block(state, src, len);
             }
             permute(state);
         } else {
@@ -162,27 +248,24 @@ pub(crate) unsafe fn keccak256(src: *const u8, len: usize, out: *mut u8) {
             let mut rem = len;
             if (p as usize).is_multiple_of(8) {
                 lanes!(I in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16] {
-                    store::<{ 8 * I }>(state, 0);
+                    write_lane::<I>(state, 0);
                 });
-                while rem >= RATE {
-                    absorb(state, p);
-                    (p, rem) = (p.add(RATE), rem - RATE);
-                }
+                (p, rem) = absorb_blocks(state, p, rem);
             } else {
                 copy_block(state, p);
                 permute(state);
                 (p, rem) = (p.add(RATE), rem - RATE);
                 while rem >= RATE {
                     copy_block(block, p);
-                    absorb(state, block);
+                    absorb(state, block.cast());
                     (p, rem) = (p.add(RATE), rem - RATE);
                 }
             }
             final_block(block, p, rem);
-            absorb(state, block);
+            absorb(state, block.cast());
         }
         lanes!(I in [0 1 2 3] {
-            store::<{ 8 * I }>(out, load::<{ 8 * I }>(state));
+            store::<{ 8 * I }>(out, state.add(I).read_volatile());
         });
     }
 }
