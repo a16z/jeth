@@ -1,11 +1,12 @@
-use super::verify;
+use super::{check_pairing, fixed_points, read_g1, verify};
 use crate::crypto::GuestCrypto;
 use alloy_primitives::hex;
-use ark_bls12_381::{Fr, G1Affine, G1Projective};
-use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
-use ark_ff::{BigInteger, PrimeField};
+use ark_bls12_381::{Bls12_381, Fq, Fr, G1Affine, G1Projective, G2Affine};
+use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup};
+use ark_ff::{BigInt, BigInteger, Field, One, PrimeField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use revm_precompile::Crypto;
+use jeth_core::advice::{kzg_witnesses, KzgWitness};
+use revm_precompile::{bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES, Crypto, PrecompileHalt};
 
 /// REVM's default Arkworks backend.
 #[derive(Debug)]
@@ -119,4 +120,120 @@ fn invalid_inputs_match_arkworks() {
             same(&Z, &Y, &COMMITMENT, &p);
         }
     }
+}
+
+#[test]
+fn prepared_g2_table_matches_ethereum_setup() {
+    let tau = G2Affine::deserialize_compressed(&TRUSTED_SETUP_TAU_G2_BYTES[..]).unwrap();
+    for (actual, point) in fixed_points()
+        .into_iter()
+        .zip([-G2Affine::generator(), tau])
+    {
+        let expected = <Bls12_381 as Pairing>::G2Prepared::from(point);
+        assert_eq!(actual.ell_coeffs, expected.ell_coeffs);
+        assert_eq!(actual.infinity, expected.infinity);
+    }
+}
+
+#[test]
+fn fast_subgroup_check_rejects_cofactor_points() {
+    let mut checked = 0;
+    for i in 1..200u64 {
+        let x = Fq::from(i);
+        let Some(y) = (x.square() * x + Fq::from(4u64)).sqrt() else {
+            continue;
+        };
+        let point = G1Affine::new_unchecked(x, y);
+        let encoded = compress(point);
+        let expected = G1Affine::deserialize_compressed(&encoded[..]).ok();
+        assert_eq!(read_g1(&encoded), expected);
+        if expected.is_none() {
+            checked += 1;
+            if checked >= 16 {
+                break;
+            }
+        }
+    }
+    assert_eq!(checked, 16);
+}
+
+fn valid_opening_witness() -> KzgWitness {
+    let c = G1Affine::deserialize_compressed(&COMMITMENT[..]).unwrap();
+    let p = G1Affine::deserialize_compressed(&PROOF[..]).unwrap();
+    let z = Fr::from_be_bytes_mod_order(&Z);
+    let y = Fr::from_be_bytes_mod_order(&Y);
+    let lhs = (c.into_group() + p * z - G1Projective::generator() * y).into_affine();
+    let f = Bls12_381::multi_miller_loop([lhs, p], fixed_points()).0;
+    let witness = kzg_witnesses::witness_for_miller_output(&f);
+    assert_eq!(witness.available, 1);
+    witness
+}
+
+#[test]
+fn valid_residue_witness_is_accepted_and_absent_falls_back() {
+    let witness = valid_opening_witness();
+    let wrong_y = scalar_bytes(Fr::from_be_bytes_mod_order(&Y) + Fr::from(1u8));
+    kzg_witnesses::load(vec![witness, KzgWitness::absent(), KzgWitness::absent()]);
+
+    assert_eq!(verify(&Z, &Y, &COMMITMENT, &PROOF), Ok(()));
+    assert_eq!(verify(&Z, &Y, &COMMITMENT, &PROOF), Ok(()));
+    assert_eq!(
+        verify(&Z, &wrong_y, &COMMITMENT, &PROOF),
+        Err(PrecompileHalt::BlobVerifyKzgProofFailed)
+    );
+    assert_eq!(kzg_witnesses::next(), None);
+}
+
+#[test]
+#[should_panic(expected = "invalid pairing residue witness")]
+fn corrupted_witness_limb_aborts() {
+    let mut witness = valid_opening_witness();
+    witness.limbs[0][0] ^= 1;
+    kzg_witnesses::load(vec![witness]);
+    let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+}
+
+#[test]
+#[should_panic(expected = "canonical pairing witness coefficient")]
+fn non_canonical_witness_limb_aborts() {
+    let mut witness = valid_opening_witness();
+    let mut word = BigInt(witness.limbs[0]);
+    word.add_with_carry(&Fq::MODULUS);
+    witness.limbs[0] = word.0;
+    kzg_witnesses::load(vec![witness]);
+    let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+}
+
+#[test]
+#[should_panic(expected = "invalid pairing residue witness")]
+fn witness_for_wrong_opening_aborts() {
+    let witness = valid_opening_witness();
+    let wrong_y = scalar_bytes(Fr::from_be_bytes_mod_order(&Y) + Fr::from(1u8));
+    kzg_witnesses::load(vec![witness]);
+    let _ = verify(&Z, &wrong_y, &COMMITMENT, &PROOF);
+}
+
+#[test]
+#[should_panic(expected = "invalid pairing residue witness")]
+fn zero_witness_aborts() {
+    kzg_witnesses::load(vec![KzgWitness::root([[0; 6]; 12])]);
+    let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+}
+
+#[test]
+#[should_panic(expected = "invalid pairing residue witness")]
+fn non_subgroup_witness_aborts() {
+    // `w = 2` is nonzero and canonical, but `2^(p^4 - p^2 + 1) != 1`.
+    let mut limbs = [[0u64; 6]; 12];
+    limbs[0][0] = 2;
+    let _ = check_pairing(&ark_bls12_381::Fq12::one(), Some(KzgWitness::root(limbs)));
+}
+
+#[test]
+#[should_panic(expected = "pairing witness flag")]
+fn witness_flag_above_one_aborts() {
+    let mut witness = valid_opening_witness();
+    witness.available = 2;
+    kzg_witnesses::load(vec![witness]);
+    let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
 }
