@@ -3795,13 +3795,15 @@ mod tests {
             ));
         }
 
-        fn run_leaf_256_boundary_mutation(rng: &mut Rng, stats: &mut FuzzStats, case_idx: usize) {
+        fn run_leaf_256_boundary_mutation(rng: &mut Rng, stats: &mut FuzzStats, seq: usize) {
             let n1 = rng.range(16) as u8;
-            let n2 = (n1 + 1 + (rng.range(14) as u8)) & 0xf;
-            let n3 = (n2 + 1 + (rng.range(14) as u8)) & 0xf;
-            if n3 == n1 {
-                return;
+            let d2 = 1 + rng.range(15) as u8;
+            let mut d3 = 1 + rng.range(14) as u8;
+            if d3 >= d2 {
+                d3 += 1;
             }
+            let n2 = (n1 + d2) & 0xf;
+            let n3 = (n1 + d3) & 0xf;
             let mut k1 = rng.b256();
             k1.0[0] = (n1 << 4) | (k1.0[0] & 0x0f);
             let mut k2 = rng.b256();
@@ -3809,11 +3811,11 @@ mod tests {
             let mut k3 = rng.b256();
             k3.0[0] = (n3 << 4) | (k3.0[0] & 0x0f);
 
-            let oversized = case_idx % 2 == 1;
+            let oversized = seq % 2 == 1;
             let boundary_len = if oversized { 256 + rng.range(16) } else { 255 };
             let fam = &mut stats.leaf_256_boundary;
 
-            match (case_idx / 2) % 3 {
+            match (seq / 2) % 3 {
                 0 => {
                     let leaf_k1 = Bytes::from(rlp_list(&[
                         rlp_str(&encode_hp(&key_nibbles_vec(&k1, 0, 64), true)),
@@ -4121,11 +4123,12 @@ mod tests {
                     );
                 }
 
+                let seq = case_idx / 4;
                 match case_idx % 4 {
-                    0 => run_r3_ext_to_leaf_mutation(&mut rng, &mut stats, case_idx),
-                    1 => run_r3_inline_ext_in_branch_arm_mutation(&mut rng, &mut stats, case_idx),
-                    2 => run_canonical_malformed_neighbour_mutation(&mut rng, &mut stats, case_idx),
-                    _ => run_leaf_256_boundary_mutation(&mut rng, &mut stats, case_idx),
+                    0 => run_r3_ext_to_leaf_mutation(&mut rng, &mut stats, seq),
+                    1 => run_r3_inline_ext_in_branch_arm_mutation(&mut rng, &mut stats, seq),
+                    2 => run_canonical_malformed_neighbour_mutation(&mut rng, &mut stats, seq),
+                    _ => run_leaf_256_boundary_mutation(&mut rng, &mut stats, seq),
                 }
             }
 
