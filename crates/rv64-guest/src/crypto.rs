@@ -1,6 +1,6 @@
 //! The guest's REVM and Alloy crypto provider. Every build checks KZG point
 //! evaluation in [`kzg`]. With the `xbigint` feature, secp256k1, P-256 and
-//! BN254 G1 run on the Xbigint instructions; otherwise secp256k1 runs on
+//! BN254 run on the Xbigint instructions; otherwise secp256k1 runs on
 //! libsecp256k1 and the rest on REVM's defaults.
 
 #[cfg(target_arch = "riscv64")]
@@ -81,6 +81,11 @@ impl Crypto for GuestCrypto {
     #[cfg(feature = "xbigint")]
     fn bn254_g1_mul(&self, point: &[u8], scalar: &[u8]) -> Result<[u8; 64], PrecompileHalt> {
         bn254::g1::mul(point, scalar)
+    }
+
+    #[cfg(feature = "xbigint")]
+    fn bn254_pairing_check(&self, pairs: &[(&[u8], &[u8])]) -> Result<bool, PrecompileHalt> {
+        bn254::pairing::check(pairs)
     }
 
     fn verify_kzg_proof(

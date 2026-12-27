@@ -8,44 +8,19 @@
 //! Parsing follows REVM's Arkworks backend exactly: each coordinate must be
 //! below `q` (`Bn254FieldPointNotAMember`), `(0, 0)` is the point at infinity,
 //! and any other point must satisfy `y² = x³ + 3` (`Bn254AffineGFailedToCreate`).
-//! G1 has prime order `r`, so every curve point is in the subgroup. The first
-//! point is checked in full before the second, and the scalar is taken mod `r`.
+//! G1 has prime order `r`, so every curve point is in the subgroup and `y ≠ 0`
+//! for every finite point. The first point is checked in full before the
+//! second, and the scalar is taken mod `r`.
 
+use super::fq::{
+    add_q_out, invmod_out, lt, mulmod, mulmod_out, read_fq, read_words, sub4, sub_q_out,
+    sub_q_rev_assign, write_words, BETA, Q_MINUS_1, R, THREE_HALVES, TWO, U256, ZERO,
+};
+use core::mem::MaybeUninit;
 use revm_precompile::PrecompileHalt;
-use secp256k1_xbigint::U256;
 
-const ZERO: U256 = U256([0; 4]);
-/// The base field prime `q`.
-const Q: U256 = U256([
-    0x3c20_8c16_d87c_fd47,
-    0x9781_6a91_6871_ca8d,
-    0xb850_45b6_8181_585d,
-    0x3064_4e72_e131_a029,
-]);
-/// The group order `r`.
-const R: U256 = U256([
-    0x43e1_f593_f000_0001,
-    0x2833_e848_79b9_7091,
-    0xb850_45b6_8181_585d,
-    0x3064_4e72_e131_a029,
-]);
 /// The curve constant `b` of `y² = x³ + b`.
-const B: U256 = U256([3, 0, 0, 0]);
-/// `3/2 mod q`, so that a doubling's slope `3x²/(2y)` costs products only.
-const THREE_HALVES: U256 = U256([
-    0x9e10_460b_6c3e_7ea5,
-    0xcbc0_b548_b438_e546,
-    0xdc28_22db_40c0_ac2e,
-    0x1832_2739_7098_d014,
-]);
-/// A cube root of unity mod `q` with `λ·(x, y) = (β·x, y)` on G1, where
-/// `λ = 0x30644e72e131a029048b6e193fd84104cc37a73fec2bc5e9b8ca0b2d36636f23`.
-const BETA: U256 = U256([
-    0xe4bd_44e5_607c_fd48,
-    0xc28f_069f_bb96_6e3d,
-    0x5e6d_d9e7_e0ac_ccb0,
-    0x3064_4e72_e131_a029,
-]);
+static B: U256 = U256([3, 0, 0, 0]);
 
 // A reduced basis `(a1, b1)`, `(a2, b2)` of the lattice `{(u, v) : u + v·λ ≡ 0
 // mod r}`, with `a1·b2 − a2·b1 = r`, `b1 = −a2` and `|a1|, |b2| < 2^127`.
@@ -75,11 +50,11 @@ const TABLE: usize = 1 << (W - 2);
 /// Digits of a GLV half below `2^126`, with room for the final carry.
 const DIGITS: usize = 128;
 
-/// A finite point with canonical coordinates. `None` stands for infinity.
+/// A finite point with canonical coordinates (`y ≠ 0`). `None` stands for infinity.
 #[derive(Clone, Copy)]
-struct Affine {
-    x: U256,
-    y: U256,
+pub(super) struct Affine {
+    pub(super) x: U256,
+    pub(super) y: U256,
 }
 
 /// EIP-196 `ecAdd` on two 64-byte encodings.
@@ -105,39 +80,53 @@ pub(crate) fn mul(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], PrecompileHal
 
 /// `k·point` for `k < r`.
 fn scalar_mul(point: &Affine, k: &U256) -> Option<Affine> {
+    if k.is_zero() {
+        return None;
+    }
     let [k1, k2] = split(k);
-    // `(2i + 1)·point` is never the point at infinity: `r` is a prime above 15.
-    let table = odd_multiples(point)?;
+    let table = odd_multiples(point);
     let lambda_x: [U256; TABLE] = core::array::from_fn(|i| mulmod(&BETA, &table[i].x));
-    let digits = [wnaf(k1), wnaf(k2)];
-    // The accumulator is updated in place: moving an `Option<Affine>` compiles
-    // to a `memcpy` call.
+    let mut d1 = [0i8; DIGITS];
+    let mut d2 = [0i8; DIGITS];
+    wnaf(k1, &mut d1);
+    wnaf(k2, &mut d2);
+    // Update the accumulator in place so LLVM avoids `Option<Affine>` `memcpy`s.
     let mut q = Affine { x: ZERO, y: ZERO };
     let mut finite = false;
+    let mut neg_y = MaybeUninit::uninit();
     for i in (0..DIGITS).rev() {
         if finite {
-            finite = double(&mut q);
+            double(&mut q);
         }
-        for (j, expansion) in digits.iter().enumerate() {
-            let d = expansion[i];
-            if d == 0 {
-                continue;
-            }
-            let index = (d.unsigned_abs() >> 1) as usize;
-            let x = if j == 0 {
-                &table[index].x
+        let digit1 = d1[i];
+        if digit1 != 0 {
+            let index = (digit1.unsigned_abs() >> 1) as usize;
+            let x = &table[index].x;
+            let y = if digit1 < 0 {
+                mulmod_out(&table[index].y, &Q_MINUS_1, &mut neg_y)
             } else {
-                &lambda_x[index]
-            };
-            let y = if d < 0 {
-                sub_q(&ZERO, &table[index].y)
-            } else {
-                table[index].y
+                &table[index].y
             };
             if finite {
-                finite = add_assign(&mut q, x, &y);
+                finite = add_assign(&mut q, x, y);
             } else {
-                q = Affine { x: *x, y };
+                q = Affine { x: *x, y: *y };
+                finite = true;
+            }
+        }
+        let digit2 = d2[i];
+        if digit2 != 0 {
+            let index = (digit2.unsigned_abs() >> 1) as usize;
+            let x = &lambda_x[index];
+            let y = if digit2 < 0 {
+                mulmod_out(&table[index].y, &Q_MINUS_1, &mut neg_y)
+            } else {
+                &table[index].y
+            };
+            if finite {
+                finite = add_assign(&mut q, x, y);
+            } else {
+                q = Affine { x: *x, y: *y };
                 finite = true;
             }
         }
@@ -145,67 +134,72 @@ fn scalar_mul(point: &Affine, k: &U256) -> Option<Affine> {
     finite.then_some(q)
 }
 
-/// `(2i + 1)·point` for `i < TABLE`, or `None` if a multiple is infinite.
-fn odd_multiples(point: &Affine) -> Option<[Affine; TABLE]> {
+/// `(2i + 1)·point` for `i < TABLE`. Prime order `r > 15` ensures every
+/// multiple is finite and distinct from `±2·point`.
+fn odd_multiples(point: &Affine) -> [Affine; TABLE] {
     let mut twice = *point;
-    if !double(&mut twice) {
-        return None;
-    }
+    double(&mut twice);
     let mut table = [*point; TABLE];
     for i in 1..TABLE {
         table[i] = table[i - 1];
-        if !add_assign(&mut table[i], &twice.x, &twice.y) {
-            return None;
-        }
+        add_assign(&mut table[i], &twice.x, &twice.y);
     }
-    Some(table)
+    table
 }
 
-/// Replaces `p` by `2·p`, with slope `(3/2)·x²/y`. Returns `false` for the
-/// point at infinity at `y = 0`, which keeps zero away from the inverse.
-fn double(p: &mut Affine) -> bool {
-    if p.y == ZERO {
-        return false;
-    }
-    let xx = mulmod(&p.x, &p.x);
-    let numerator = mulmod(&xx, &THREE_HALVES);
-    let y_inv = invmod(&p.y);
-    let slope = mulmod(&numerator, &y_inv);
-    let x_other = p.x;
-    chord_end(&slope, p, &x_other);
-    true
+/// Replaces `p` by `2·p`, with slope `(3/2)·x²/y`. Because `r` is odd, no
+/// finite G1 point has `y = 0`.
+#[inline(always)]
+fn double(p: &mut Affine) {
+    let mut s0 = MaybeUninit::uninit();
+    let mut s1 = MaybeUninit::uninit();
+    let mut slope_slot = MaybeUninit::uninit();
+    let mut slope2_slot = MaybeUninit::uninit();
+    let xx = mulmod_out(&p.x, &p.x, &mut s0);
+    let numerator = mulmod_out(xx, &THREE_HALVES, &mut s1);
+    let y_inv = invmod_out(&p.y, &mut s0);
+    let slope = mulmod_out(numerator, y_inv, &mut slope_slot);
+    let slope2 = mulmod_out(slope, slope, &mut slope2_slot);
+    let two_x = mulmod_out(&p.x, &TWO, &mut s1);
+    let x = sub_q_out(slope2, two_x, &mut s0);
+    let dx = sub_q_out(&p.x, x, &mut s1);
+    let t = mulmod_out(slope, dx, &mut slope2_slot);
+    sub_q_rev_assign(t, &mut p.y);
+    p.x = *x;
 }
 
 /// Replaces `p` by `p + (x, y)`. Equal abscissae give the doubling or the
-/// point at infinity (`false`), so the inverse never sees zero.
+/// point at infinity (`false`), so `invmod` never sees zero.
+#[inline(always)]
 fn add_assign(p: &mut Affine, x: &U256, y: &U256) -> bool {
-    let dx = sub_q(x, &p.x);
-    let dy = sub_q(y, &p.y);
-    if dx == ZERO {
-        return dy == ZERO && double(p);
+    let mut dx_slot = MaybeUninit::uninit();
+    let mut dy_slot = MaybeUninit::uninit();
+    let dx = sub_q_out(x, &p.x, &mut dx_slot);
+    let dy = sub_q_out(y, &p.y, &mut dy_slot);
+    if dx.is_zero() {
+        if dy.is_zero() {
+            double(p);
+            return true;
+        }
+        return false;
     }
-    let dx_inv = invmod(&dx);
-    let slope = mulmod(&dy, &dx_inv);
-    chord_end(&slope, p, x);
+    let mut s0 = MaybeUninit::uninit();
+    let mut s1 = MaybeUninit::uninit();
+    let dx_inv = invmod_out(dx, &mut s0);
+    let slope = mulmod_out(dy, dx_inv, &mut s1);
+    let slope2 = mulmod_out(slope, slope, &mut s0);
+    let x_tmp = sub_q_out(slope2, &p.x, &mut dx_slot);
+    let x3 = sub_q_out(x_tmp, x, &mut dy_slot);
+    let diff = sub_q_out(&p.x, x3, &mut dx_slot);
+    let t = mulmod_out(slope, diff, &mut s0);
+    sub_q_rev_assign(t, &mut p.y);
+    p.x = *x3;
     true
 }
 
-/// Replaces `p` by the third intersection, negated, of the line through `p`
-/// with slope `λ`, where `x_other` is the abscissa of the second point on the
-/// line: `x₃ = λ² − x_p − x_other`, `y₃ = λ·(x_p − x₃) − y_p`.
-fn chord_end(slope: &U256, p: &mut Affine, x_other: &U256) {
-    let slope2 = mulmod(slope, slope);
-    let x = sub_q(&sub_q(&slope2, &p.x), x_other);
-    let t = mulmod(slope, &sub_q(&p.x, &x));
-    p.y = sub_q(&t, &p.y);
-    p.x = x;
-}
-
 /// The GLV halves `(k1, k2)` with `k1 + k2·λ ≡ k mod r`, by Babai rounding
-/// against the basis above. The rounding error is at most `1/2 + 2^-129` per
-/// basis vector, so `|k1| ≤ (1/2 + 2^-129)·(a1 + a2)` and `|k2| ≤ (1/2 +
-/// 2^-129)·(−b1 + b2)`, both below `0.87·2^126`. The halves are therefore
-/// exact as `i128` even though the products below wrap mod `2^128`.
+/// against the basis above. Both halves are below `0.87·2^126` in magnitude,
+/// so the low 128 bits recover the exact signed values.
 fn split(k: &U256) -> [i128; 2] {
     let c1 = mul_shift_382(k, &G1);
     let c2 = mul_shift_382(k, &G2);
@@ -235,8 +229,8 @@ fn mul_shift_382(k: &U256, g: &U256) -> u128 {
     ((high << 2) | u128::from(product[5] >> 62)) + u128::from((product[5] >> 61) & 1)
 }
 
-/// The width-`W` NAF of a signed half, least significant digit first.
-fn wnaf(half: i128) -> [i8; DIGITS] {
+/// Writes the width-`W` NAF of a signed half into `digits` (LSB first).
+fn wnaf(half: i128, digits: &mut [i8; DIGITS]) {
     let k = half.unsigned_abs();
     let bits = |position: usize, count: usize| -> i32 {
         if position >= 128 {
@@ -245,7 +239,6 @@ fn wnaf(half: i128) -> [i8; DIGITS] {
             ((k >> position) & ((1 << count) - 1)) as i32
         }
     };
-    let mut digits = [0; DIGITS];
     let mut carry = 0;
     let mut bit = 0;
     while bit < DIGITS {
@@ -260,153 +253,35 @@ fn wnaf(half: i128) -> [i8; DIGITS] {
         digits[bit] = (if half < 0 { -word } else { word }) as i8;
         bit += now;
     }
-    digits
 }
 
-/// Parses a 64-byte encoding with REVM's checks, in REVM's order.
-fn read_point(bytes: &[u8]) -> Result<Option<Affine>, PrecompileHalt> {
-    let x = read_words(&bytes[..32]);
-    let y = read_words(&bytes[32..64]);
-    if !lt(&x, &Q) || !lt(&y, &Q) {
-        return Err(PrecompileHalt::Bn254FieldPointNotAMember);
-    }
-    if x == ZERO && y == ZERO {
+/// Parses a 64-byte G1 encoding with REVM's checks, in REVM's order.
+pub(super) fn read_point(bytes: &[u8]) -> Result<Option<Affine>, PrecompileHalt> {
+    let x = read_fq(&bytes[..32])?;
+    let y = read_fq(&bytes[32..64])?;
+    if x.is_zero() && y.is_zero() {
         return Ok(None);
     }
-    let xx = mulmod(&x, &x);
-    let rhs = add_q(&mulmod(&xx, &x), &B);
-    if mulmod(&y, &y) != rhs {
+    let mut s0 = MaybeUninit::uninit();
+    let mut s1 = MaybeUninit::uninit();
+    let mut rhs = MaybeUninit::uninit();
+    let xx = mulmod_out(&x, &x, &mut s0);
+    let x3 = mulmod_out(xx, &x, &mut s1);
+    let rhs = add_q_out(x3, &B, &mut rhs);
+    let yy = mulmod_out(&y, &y, &mut s0);
+    if yy != rhs {
         return Err(PrecompileHalt::Bn254AffineGFailedToCreate);
     }
     Ok(Some(Affine { x, y }))
 }
 
-fn read_words(bytes: &[u8]) -> U256 {
-    U256(core::array::from_fn(|i| {
-        let start = 24 - 8 * i;
-        u64::from_be_bytes(bytes[start..start + 8].try_into().unwrap())
-    }))
-}
-
 fn encode(point: Option<Affine>) -> [u8; 64] {
     let mut out = [0; 64];
     if let Some(p) = point {
-        for i in 0..4 {
-            out[24 - 8 * i..32 - 8 * i].copy_from_slice(&p.x.0[i].to_be_bytes());
-            out[56 - 8 * i..64 - 8 * i].copy_from_slice(&p.y.0[i].to_be_bytes());
-        }
+        write_words(&p.x, &mut out[..32]);
+        write_words(&p.y, &mut out[32..]);
     }
     out
-}
-
-/// `a < b`, limb by limb from the top.
-fn lt(a: &U256, b: &U256) -> bool {
-    for i in (0..4).rev() {
-        if a.0[i] != b.0[i] {
-            return a.0[i] < b.0[i];
-        }
-    }
-    false
-}
-
-fn add4(a: &U256, b: &U256) -> U256 {
-    let mut sum = ZERO;
-    let mut carry = false;
-    for i in 0..4 {
-        let (s, c1) = a.0[i].overflowing_add(b.0[i]);
-        let (s, c2) = s.overflowing_add(u64::from(carry));
-        sum.0[i] = s;
-        carry = c1 | c2;
-    }
-    sum
-}
-
-fn sub4(a: &U256, b: &U256) -> (U256, bool) {
-    let mut difference = ZERO;
-    let mut borrow = false;
-    for i in 0..4 {
-        let (d, b1) = a.0[i].overflowing_sub(b.0[i]);
-        let (d, b2) = d.overflowing_sub(u64::from(borrow));
-        difference.0[i] = d;
-        borrow = b1 | b2;
-    }
-    (difference, borrow)
-}
-
-/// `a − b mod q` for `a, b < q`.
-#[inline(always)]
-fn sub_q(a: &U256, b: &U256) -> U256 {
-    let (difference, borrow) = sub4(a, b);
-    if borrow {
-        add4(&difference, &Q)
-    } else {
-        difference
-    }
-}
-
-/// `a + b mod q` for `a, b < q`; the sum fits since `2q < 2^256`.
-fn add_q(a: &U256, b: &U256) -> U256 {
-    let sum = add4(a, b);
-    if lt(&sum, &Q) {
-        sum
-    } else {
-        sub4(&sum, &Q).0
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-#[inline(always)]
-fn mulmod(a: &U256, b: &U256) -> U256 {
-    let mut result = core::mem::MaybeUninit::<U256>::uninit();
-    // SAFETY: slot 4 MULMOD reads the two aligned inputs and writes every
-    // limb of the aligned result.
-    unsafe {
-        core::arch::asm!(
-            ".word 0xc600000b",
-            in("a0") a,
-            in("a1") b,
-            in("a2") result.as_mut_ptr(),
-            options(nostack),
-        );
-        result.assume_init()
-    }
-}
-
-/// Callers never pass zero: slot 4 INVMOD stops the trace on a zero divisor.
-#[cfg(target_arch = "riscv64")]
-#[inline(always)]
-fn invmod(b: &U256) -> U256 {
-    let mut result = core::mem::MaybeUninit::<U256>::uninit();
-    // SAFETY: slot 4 INVMOD reads the nonzero aligned input and writes every
-    // limb of the aligned result.
-    unsafe {
-        core::arch::asm!(
-            ".word 0xc600100b",
-            in("a0") b,
-            in("a1") result.as_mut_ptr(),
-            options(nostack),
-        );
-        result.assume_init()
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-fn mulmod(a: &U256, b: &U256) -> U256 {
-    use alloy_primitives::U256 as Wide;
-    let q = Wide::from_limbs(Q.0);
-    U256(
-        *Wide::from_limbs(a.0)
-            .mul_mod(Wide::from_limbs(b.0), q)
-            .as_limbs(),
-    )
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-fn invmod(b: &U256) -> U256 {
-    use alloy_primitives::U256 as Wide;
-    let q = Wide::from_limbs(Q.0);
-    let inverse = Wide::from_limbs(b.0).inv_mod(q).expect("nonzero divisor");
-    U256(*inverse.as_limbs())
 }
 
 #[cfg(test)]
