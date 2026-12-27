@@ -19,7 +19,7 @@ pub fn balance<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, BALANCE);
     popn_top!([], top, interpreter);
     let address = top.into_address();
@@ -41,7 +41,7 @@ pub fn selfbalance<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, SELFBALANCE);
     check!(interpreter, ISTANBUL);
 
@@ -59,7 +59,7 @@ pub fn extcodesize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, EXTCODESIZE);
     popn_top!([], top, interpreter);
     let address = top.into_address();
@@ -84,7 +84,7 @@ pub fn extcodehash<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, EXTCODEHASH);
     check!(interpreter, CONSTANTINOPLE);
     popn_top!([], top, interpreter);
@@ -116,7 +116,7 @@ pub fn extcodecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, EXTCODECOPY);
     popn!([address, memory_offset, code_offset, len_u256], interpreter);
     let address = address.into_address();
@@ -162,7 +162,7 @@ pub fn blockhash<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, BLOCKHASH);
     popn_top!([], number, interpreter);
 
@@ -200,7 +200,7 @@ pub fn sload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, SLOAD);
     popn_top!([], index, interpreter);
     let spec_id = interpreter.runtime_flag.spec_id();
@@ -237,7 +237,7 @@ pub fn sstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     require_non_staticcall!(interpreter);
     popn!([index, value], interpreter);
 
@@ -301,7 +301,7 @@ pub fn tstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, TSTORE);
     check!(interpreter, CANCUN);
     require_non_staticcall!(interpreter);
@@ -317,7 +317,7 @@ pub fn tload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, TLOAD);
     check!(interpreter, CANCUN);
     popn_top!([], index, interpreter);
@@ -333,7 +333,7 @@ pub fn log<const N: usize, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, impl InterpreterTypes>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     // LOG0..=LOG4 share one static gas.
     static_gas!(interpreter, LOG0);
     require_non_staticcall!(interpreter);
@@ -370,7 +370,7 @@ pub fn selfdestruct<WIRE: InterpreterTypes, H: Host + ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, SELFDESTRUCT);
     require_non_staticcall!(interpreter);
     popn!([target], interpreter);

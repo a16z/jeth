@@ -18,7 +18,7 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, KECCAK256);
     popn_top!([offset], top, interpreter);
     let len = as_usize_or_fail!(interpreter, top);
@@ -41,7 +41,7 @@ pub fn address<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, ADDRESS);
     push!(interpreter, interpreter.input.target_address().into_word().into());
     ip
@@ -55,7 +55,7 @@ pub fn caller<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, CALLER);
     push!(interpreter, interpreter.input.caller_address().into_word().into());
     ip
@@ -68,7 +68,7 @@ pub fn codesize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, CODESIZE);
     push!(interpreter, U256::from(interpreter.bytecode.bytecode_len()));
     ip
@@ -81,7 +81,7 @@ pub fn codecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, CODECOPY);
     popn!([memory_offset, code_offset, len], interpreter);
     let len = as_usize_or_fail!(interpreter, len);
@@ -109,9 +109,9 @@ pub fn codecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
 #[inline(always)]
 pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
+    mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.interpreter();
     static_gas!(interpreter, CALLDATALOAD);
     if !interpreter.stack.has_items(1) {
         return interpreter.halt_underflow();
@@ -127,7 +127,7 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             } else if len - offset >= 32 {
                 crate::interpreter::words::read_u256_be(bytes.as_ref(), offset)
             } else {
-                return calldataload_partial(ip, interpreter, offset);
+                return calldataload_partial(ip, context, offset);
             }
         }
         CallInput::SharedBuffer(range) => {
@@ -137,7 +137,7 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             } else if len - offset >= 32 {
                 interpreter.memory.get_u256_global(range.start + offset)
             } else {
-                return calldataload_partial(ip, interpreter, offset);
+                return calldataload_partial(ip, context, offset);
             }
         }
     };
@@ -149,15 +149,16 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
 
 #[cold]
 #[inline(never)]
-fn calldataload_partial<WIRE: InterpreterTypes>(
+fn calldataload_partial<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
-    interpreter: &mut crate::Interpreter<WIRE>,
+    context: InstructionContext<'_, H, WIRE>,
     offset: usize,
 ) -> Ip {
+    let interpreter = context.into_interpreter();
     let mut word = B256::ZERO;
     let input = interpreter.input.input();
     let input_len = input.len();
-    let input = &*input.as_bytes_memory(&interpreter.memory);
+    let input = &*input.as_bytes_memory(interpreter.memory);
     let count = 32.min(input_len - offset);
     // SAFETY: `offset < input_len` was checked by the caller and `count <= 32`.
     unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
@@ -175,7 +176,7 @@ pub fn calldatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, CALLDATASIZE);
     push!(interpreter, U256::from(interpreter.input.input().len()));
     ip
@@ -188,7 +189,7 @@ pub fn callvalue<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, CALLVALUE);
     push!(interpreter, interpreter.input.call_value());
     ip
@@ -201,7 +202,7 @@ pub fn calldatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, CALLDATACOPY);
     popn!([memory_offset, data_offset, len], interpreter);
     let len = as_usize_or_fail!(interpreter, len);
@@ -234,7 +235,7 @@ pub fn returndatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, RETURNDATASIZE);
     check!(interpreter, BYZANTIUM);
     push!(interpreter, U256::from(interpreter.return_data.buffer().len()));
@@ -246,7 +247,7 @@ pub fn returndatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     static_gas!(interpreter, RETURNDATACOPY);
     check!(interpreter, BYZANTIUM);
     popn!([memory_offset, offset, len], interpreter);
@@ -287,7 +288,7 @@ pub fn gas<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, GAS);
     let remaining = interpreter.gas.remaining();
     push!(interpreter, U256::from(remaining));

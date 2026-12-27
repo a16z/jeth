@@ -1,7 +1,6 @@
 use crate::{
-    interpreter::Interpreter,
     interpreter_types::{InterpreterTypes, MemoryTr, RuntimeFlag, StackTr},
-    InstructionContext,
+    InstructionContext, InterpreterMut,
 };
 use context_interface::{cfg::GasParams, host::LoadError, Host};
 use core::{cmp::min, ops::Range};
@@ -14,7 +13,7 @@ use state::Bytecode;
 /// Gets memory input and output ranges for call instructions.
 #[inline]
 pub fn get_memory_input_and_out_ranges(
-    interpreter: &mut Interpreter<impl InterpreterTypes>,
+    interpreter: &mut InterpreterMut<'_, impl InterpreterTypes>,
     gas_params: &GasParams,
 ) -> Option<(Range<usize>, Range<usize>)> {
     popn!([in_offset, in_len, out_offset, out_len], interpreter, None);
@@ -34,7 +33,7 @@ pub fn get_memory_input_and_out_ranges(
 /// If `len` is 0 dont touch memory and return `usize::MAX` as offset and 0 as length.
 #[inline]
 pub fn resize_memory(
-    interpreter: &mut Interpreter<impl InterpreterTypes>,
+    interpreter: &mut InterpreterMut<'_, impl InterpreterTypes>,
     gas_params: &GasParams,
     offset: U256,
     len: U256,
@@ -61,14 +60,14 @@ pub fn load_acc_and_calc_gas<H: Host + ?Sized>(
 ) -> Option<(u64, Bytecode, B256)> {
     // Transfer value cost
     if transfers_value {
-        let (interpreter, host) = context.split_mut();
+        let (mut interpreter, host) = context.split_mut();
         gas!(interpreter, host.gas_params().transfer_value_cost(), None);
     }
 
     // load account delegated and deduct dynamic gas.
     let (gas, state_gas_cost, bytecode, code_hash) =
         load_account_delegated_handle_error(context, to, transfers_value, create_empty_account)?;
-    let (interpreter, host) = context.split_mut();
+    let (mut interpreter, host) = context.split_mut();
 
     // deduct dynamic gas.
     gas!(interpreter, gas, None);
@@ -106,7 +105,7 @@ pub fn load_account_delegated_handle_error<H: Host + ?Sized>(
     transfers_value: bool,
     create_empty_account: bool,
 ) -> Option<(u64, u64, Bytecode, B256)> {
-    let (interpreter, host) = context.split_mut();
+    let (mut interpreter, host) = context.split_mut();
     // move this to static gas.
     let remaining_gas = interpreter.gas.remaining();
     match load_account_delegated(

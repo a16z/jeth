@@ -277,7 +277,7 @@ fn observe<const OP: u8>(
     let default = instruction_table::<Observed, DummyHost>()[OP as usize];
     let next = default.execute(ip, context.reborrow());
     let interpreter = context.into_interpreter();
-    interpreter.extend = (
+    *interpreter.extend = (
         interpreter.stack.len(),
         interpreter.gas.remaining(),
         interpreter.bytecode.pc_of(next),

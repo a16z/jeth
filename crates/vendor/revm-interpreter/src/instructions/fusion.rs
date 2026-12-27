@@ -71,7 +71,7 @@ fn finish_cond_jump<
     const TAKEN_COST: u64,
     W: InterpreterTypes,
 >(
-    interpreter: &mut crate::Interpreter<W>,
+    interpreter: &mut crate::InterpreterMut<'_, W>,
     push2_imm_ip: Ip,
     fallthrough_ip: Ip,
     taken: bool,
@@ -120,8 +120,8 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
             bitwise::iszero(ip, context)
         }
     }
-    let interpreter = context.interpreter();
-    if interpreter.fuse_push_jumps == 0
+    let mut interpreter = context.interpreter();
+    if *interpreter.fuse_push_jumps == 0
         || !interpreter.stack.can_elide_test_result()
         // SAFETY: ISZERO and EQ are not STOP, so the byte at `ip` is in the buffer. `ip.add(3)` is
         // read only when that byte is PUSH2, whose two immediates and following byte are too.
@@ -150,7 +150,13 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(interpreter, push2_imm_ip, fallthrough_ip, taken, pops)
+    >(
+        &mut interpreter,
+        push2_imm_ip,
+        fallthrough_ip,
+        taken,
+        pops,
+    )
     {
         next
     } else {
@@ -173,8 +179,8 @@ pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Size
             bitwise::lt(ip, context)
         }
     }
-    let interpreter = context.interpreter();
-    if interpreter.fuse_push_jumps == 0
+    let mut interpreter = context.interpreter();
+    if *interpreter.fuse_push_jumps == 0
         || !interpreter.stack.can_elide_test_result()
         // SAFETY: LT and GT are not STOP; if `*ip == PUSH2`, `ip.add(3)` is in bounds.
         || unsafe { *ip != PUSH2 || *ip.add(3) != JUMPI }
@@ -200,7 +206,7 @@ pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Size
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(interpreter, push2_imm_ip, fallthrough_ip, taken, 2)
+    >(&mut interpreter, push2_imm_ip, fallthrough_ip, taken, 2)
     {
         next
     } else {
@@ -213,7 +219,7 @@ pub(crate) fn push2<W: InterpreterTypes, H: Host + ?Sized>(
     mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
     let interpreter = context.interpreter();
-    if interpreter.fuse_push_jumps == 0 {
+    if *interpreter.fuse_push_jumps == 0 {
         return stack::push::<2, _, _>(ip, context);
     }
     // SAFETY: `ip` points at the two immediates of PUSH2, and one more byte follows them.
@@ -275,8 +281,8 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
-    let interpreter = context.interpreter();
-    if interpreter.fuse_push_jumps == 0 {
+    let mut interpreter = context.interpreter();
+    if *interpreter.fuse_push_jumps == 0 {
         return stack::push::<4, _, _>(ip, context);
     }
     // SAFETY: `ip..ip+4` are the four immediates of PUSH4 and `ip+4` is the following byte.
@@ -314,7 +320,7 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST },
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(interpreter, push2_imm_ip, fallthrough_ip, taken, 1)
+    >(&mut interpreter, push2_imm_ip, fallthrough_ip, taken, 1)
     {
         next
     } else {

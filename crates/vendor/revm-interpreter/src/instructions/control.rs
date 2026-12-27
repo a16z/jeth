@@ -1,7 +1,6 @@
 use crate::{
-    interpreter::Interpreter,
     interpreter_types::{InterpreterTypes, Jumps, MemoryTr, RuntimeFlag, StackTr},
-    InstructionResult, InterpreterAction,
+    InstructionResult, InterpreterAction, InterpreterMut,
 };
 use context_interface::{cfg::GasParams, Host};
 use primitives::{Bytes, U256};
@@ -15,10 +14,10 @@ pub fn jump<ITy: InterpreterTypes, H: ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, ITy>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, JUMP);
     popn!([target], interpreter);
-    jump_inner(interpreter, target)
+    jump_inner(&mut interpreter, target)
 }
 
 /// Implements the JUMPI instruction.
@@ -28,11 +27,11 @@ pub fn jumpi<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, JUMPI);
     popn!([target, cond], interpreter);
     if !cond.is_zero() {
-        return jump_inner(interpreter, target);
+        return jump_inner(&mut interpreter, target);
     }
     ip
 }
@@ -41,7 +40,10 @@ pub fn jumpi<WIRE: InterpreterTypes, H: ?Sized>(
 ///
 /// Validates the jump target and returns the [`Ip`] of the destination.
 #[inline(always)]
-fn jump_inner<WIRE: InterpreterTypes>(interpreter: &mut Interpreter<WIRE>, target: U256) -> Ip {
+fn jump_inner<WIRE: InterpreterTypes>(
+    interpreter: &mut InterpreterMut<'_, WIRE>,
+    target: U256,
+) -> Ip {
     let target = as_usize_saturated!(target);
     if !interpreter.bytecode.is_valid_legacy_jump(target) {
         return interpreter.halt(InstructionResult::InvalidJump);
@@ -57,7 +59,7 @@ pub fn jumpdest<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, JUMPDEST);
     ip
 }
@@ -69,7 +71,7 @@ pub fn pc<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, PC);
     // - 1 because `ip` already points past the opcode.
     push!(interpreter, U256::from(interpreter.bytecode.pc_of(ip) - 1));
@@ -82,7 +84,7 @@ pub fn pc<WIRE: InterpreterTypes, H: ?Sized>(
 /// Handles memory data retrieval and sets the return action.
 fn return_inner(
     ip: Ip,
-    interpreter: &mut Interpreter<impl InterpreterTypes>,
+    interpreter: &mut InterpreterMut<'_, impl InterpreterTypes>,
     gas_params: &GasParams,
     instruction_result: InstructionResult,
 ) -> Ip {
@@ -100,7 +102,7 @@ fn return_inner(
 
     interpreter.set_action_at(
         ip,
-        InterpreterAction::new_return(instruction_result, output, interpreter.gas),
+        InterpreterAction::new_return(instruction_result, output, *interpreter.gas),
     )
 }
 
@@ -111,8 +113,8 @@ pub fn ret<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
-    return_inner(ip, interpreter, host.gas_params(), InstructionResult::Return)
+    let (mut interpreter, host) = context.split();
+    return_inner(ip, &mut interpreter, host.gas_params(), InstructionResult::Return)
 }
 
 /// EIP-140: REVERT instruction
@@ -120,9 +122,9 @@ pub fn revert<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let (interpreter, host) = context.split();
+    let (mut interpreter, host) = context.split();
     check!(interpreter, BYZANTIUM);
-    return_inner(ip, interpreter, host.gas_params(), InstructionResult::Revert)
+    return_inner(ip, &mut interpreter, host.gas_params(), InstructionResult::Revert)
 }
 
 /// Stop opcode. This opcode halts the execution.

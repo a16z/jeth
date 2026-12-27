@@ -1,127 +1,69 @@
-use crate::{Interpreter, InterpreterTypes};
-use core::{marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
-
-#[repr(C)]
-pub(crate) struct DispatchContext<H: ?Sized, ITy: InterpreterTypes> {
-    pub(crate) interpreter: Interpreter<ITy>,
-    pub(crate) host: *mut H,
-}
-
-/// Moves an [`Interpreter`] into a stack-allocated [`DispatchContext`] alongside a typed
-/// host pointer for the duration of a dispatch call, writing it back unconditionally on drop.
-/// Keeping `host` outside `Interpreter` prevents safe code from corrupting the host borrow
-/// by replacing or swapping the interpreter.
-pub(crate) struct DispatchScope<'a, H: ?Sized, ITy: InterpreterTypes> {
-    dst: *mut Interpreter<ITy>,
-    ctx: ManuallyDrop<DispatchContext<H, ITy>>,
-    _borrow: PhantomData<(&'a mut Interpreter<ITy>, &'a mut H)>,
-}
-
-impl<'a, H: ?Sized, ITy: InterpreterTypes> DispatchScope<'a, H, ITy> {
-    #[inline(always)]
-    pub(crate) fn run<R>(
-        interpreter: &'a mut Interpreter<ITy>,
-        host: &'a mut H,
-        f: impl FnOnce(NonNull<DispatchContext<H, ITy>>) -> R,
-    ) -> R {
-        let dst: *mut Interpreter<ITy> = interpreter;
-        // SAFETY: `dst` is exclusively borrowed for `'a`; `Drop` writes `ctx.interpreter`
-        // back to `dst` before returning or unwinding, and `scope` never escapes this function.
-        let moved = unsafe { core::ptr::read(dst) };
-        let mut scope = Self {
-            dst,
-            ctx: ManuallyDrop::new(DispatchContext {
-                interpreter: moved,
-                host: host as *mut H,
-            }),
-            _borrow: PhantomData,
-        };
-        let ctx_ptr = NonNull::from(&mut *scope.ctx);
-        f(ctx_ptr)
-    }
-}
-
-impl<H: ?Sized, ITy: InterpreterTypes> Drop for DispatchScope<'_, H, ITy> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        // SAFETY: `self.ctx` was initialized in `run` and is wrapped in `ManuallyDrop`, so
-        // moving `interpreter` back into `self.dst` restores `*self.dst` without double-drop.
-        unsafe {
-            let interpreter = core::ptr::read(&raw const (*self.ctx).interpreter);
-            core::ptr::write(self.dst, interpreter);
-        }
-    }
-}
+use crate::{Interpreter, InterpreterMut, InterpreterTypes};
+use core::marker::PhantomData;
 
 /// Context passed to instruction implementations containing the interpreter and host.
 ///
-/// Represented as a single pointer to a scoped [`DispatchContext`] so dispatch passes only
-/// `(ip, ctx)` while keeping the typed host pointer separate from the replaceable interpreter.
+/// Represented as a single pointer to the interpreter; the active host pointer is installed on
+/// [`Interpreter`] for the duration of `run_plain`, `step`, or `with_host`. Because every accessor
+/// returns [`InterpreterMut`] (borrowing only the public execution fields, never `&mut Interpreter`),
+/// safe code cannot replace or swap the enclosing interpreter or its scoped host slot.
 #[repr(transparent)]
 pub struct InstructionContext<'a, H: ?Sized, ITy: InterpreterTypes> {
-    ctx: NonNull<DispatchContext<H, ITy>>,
-    _marker: PhantomData<(&'a mut Interpreter<ITy>, &'a mut H)>,
+    interpreter: &'a mut Interpreter<ITy>,
+    _host: PhantomData<&'a mut H>,
 }
 
 impl<'a, H: ?Sized, ITy: InterpreterTypes> InstructionContext<'a, H, ITy> {
-    /// Wraps a pointer to an active [`DispatchContext`].
+    /// Wraps an interpreter whose active host pointer is already installed.
     ///
     /// # Safety
-    /// `ctx` must point to a live [`DispatchContext`] whose `interpreter` and `host`
-    /// fields are exclusively accessible for `'a`.
+    /// `interpreter.host` must hold a live, non-aliasing `*mut H` valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn from_ptr(ctx: NonNull<DispatchContext<H, ITy>>) -> Self {
+    pub(crate) unsafe fn from_installed(interpreter: &'a mut Interpreter<ITy>) -> Self {
         Self {
-            ctx,
-            _marker: PhantomData,
+            interpreter,
+            _host: PhantomData,
         }
     }
 
-    /// Borrows the interpreter mutably.
+    /// Borrows the interpreter's execution fields mutably.
     #[inline(always)]
-    pub fn interpreter(&mut self) -> &mut Interpreter<ITy> {
-        // SAFETY: `ctx` is live and uniquely accessible for the borrow duration.
-        unsafe { &mut (*self.ctx.as_ptr()).interpreter }
+    pub fn interpreter(&mut self) -> InterpreterMut<'_, ITy> {
+        self.interpreter.as_mut_parts()
     }
 
-    /// Consumes the context and returns the mutable interpreter reference.
+    /// Consumes the context and returns a mutable view of the interpreter's execution fields.
     #[inline(always)]
-    pub fn into_interpreter(self) -> &'a mut Interpreter<ITy> {
-        // SAFETY: `ctx` is live and uniquely accessible for `'a`.
-        unsafe { &mut (*self.ctx.as_ptr()).interpreter }
+    pub fn into_interpreter(self) -> InterpreterMut<'a, ITy> {
+        self.interpreter.as_mut_parts()
     }
 
     /// Reborrows the context for a nested instruction call.
     #[inline(always)]
     pub fn reborrow(&mut self) -> InstructionContext<'_, H, ITy> {
         InstructionContext {
-            ctx: self.ctx,
-            _marker: PhantomData,
+            interpreter: &mut *self.interpreter,
+            _host: PhantomData,
         }
     }
 
-    /// Splits the context into disjoint mutable references to the interpreter and host.
+    /// Splits the context into disjoint mutable views of the interpreter's fields and the host.
     #[inline(always)]
-    pub fn split(self) -> (&'a mut Interpreter<ITy>, &'a mut H) {
-        // SAFETY: `interpreter` and `*host` are disjoint live objects owned by the
-        // enclosing `DispatchScope` for `'a`.
-        unsafe {
-            let ptr = self.ctx.as_ptr();
-            let host = (*ptr).host;
-            (&mut (*ptr).interpreter, &mut *host)
-        }
+    pub fn split(self) -> (InterpreterMut<'a, ITy>, &'a mut H) {
+        // SAFETY: `InstructionContext` is only constructed while `interpreter.host` holds a
+        // live, non-aliasing `*mut H` valid for `'a`, and `InterpreterMut` cannot access `host`.
+        let host = unsafe { &mut *self.interpreter.host.as_ptr::<H>() };
+        (self.interpreter.as_mut_parts(), host)
     }
 
-    /// Borrows both the interpreter and host mutably without consuming the context.
+    /// Borrows both the interpreter's fields and the host mutably without consuming the context.
     #[inline(always)]
-    pub fn split_mut(&mut self) -> (&mut Interpreter<ITy>, &mut H) {
-        // SAFETY: `interpreter` and `*host` are disjoint live objects uniquely accessible
-        // for the borrow duration.
-        unsafe {
-            let ptr = self.ctx.as_ptr();
-            let host = (*ptr).host;
-            (&mut (*ptr).interpreter, &mut *host)
-        }
+    pub fn split_mut(&mut self) -> (InterpreterMut<'_, ITy>, &mut H) {
+        // SAFETY: `InstructionContext` is only constructed while `interpreter.host` holds a
+        // live, non-aliasing `*mut H` valid for the borrow duration, and `InterpreterMut`
+        // cannot access `host`.
+        let host = unsafe { &mut *self.interpreter.host.as_ptr::<H>() };
+        (self.interpreter.as_mut_parts(), host)
     }
 }
 

@@ -90,7 +90,7 @@ macro_rules! static_gas {
                 $interpreter,
                 $crate::instructions::static_gas(
                     OPCODE,
-                    $crate::interpreter_types::RuntimeFlag::spec_id(&$interpreter.runtime_flag)
+                    $interpreter.spec_id()
                 )
             )
         }
@@ -116,7 +116,7 @@ macro_rules! berlin_load_account {
         }
     }};
     ($context:expr, $address:expr, $load_code:expr) => {{
-        let (interpreter, host) = $context.split_mut();
+        let (mut interpreter, host) = $context.split_mut();
         $crate::berlin_load_account!(interpreter, host, $address, $load_code)
     }};
 }
@@ -128,8 +128,8 @@ macro_rules! berlin_load_account {
 macro_rules! resize_memory {
     ($interpreter:expr, $gas_params:expr, $offset:expr, $len:expr) => {
         if let Err(result) = $crate::interpreter::resize_memory(
-            &mut $interpreter.gas,
-            &mut $interpreter.memory,
+            $interpreter.gas,
+            $interpreter.memory,
             $gas_params,
             $offset,
             $len,
@@ -139,8 +139,8 @@ macro_rules! resize_memory {
     };
     ($interpreter:expr, $gas_params:expr, $offset:expr, $len:expr, $ret:expr) => {
         if let Err(result) = $crate::interpreter::resize_memory(
-            &mut $interpreter.gas,
-            &mut $interpreter.memory,
+            $interpreter.gas,
+            $interpreter.memory,
             $gas_params,
             $offset,
             $len,

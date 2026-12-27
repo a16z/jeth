@@ -13,7 +13,7 @@ pub fn pop<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, POP);
     // Can ignore return. as relative N jump is safe operation.
     popn!([_i], interpreter);
@@ -27,7 +27,7 @@ pub fn push0<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, PUSH0);
     check!(interpreter, SHANGHAI);
     push!(interpreter, U256::ZERO);
@@ -44,7 +44,7 @@ pub fn push<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     // PUSH1..=PUSH32 share one static gas.
     static_gas!(interpreter, PUSH1);
     // SAFETY: `ip` points at the N immediate bytes (see `read_be_immediate`).
@@ -64,7 +64,7 @@ pub fn dup<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     // DUP1..=DUP16 share one static gas.
     static_gas!(interpreter, DUP1);
     if !interpreter.stack.dup(N) {
@@ -80,7 +80,7 @@ pub fn swap<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     // SWAP1..=SWAP16 share one static gas.
     static_gas!(interpreter, SWAP1);
     assert!(N != 0);
@@ -99,7 +99,7 @@ pub fn dupn<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, DUPN);
     check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
@@ -124,7 +124,7 @@ pub fn swapn<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, SWAPN);
     check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
@@ -149,7 +149,7 @@ pub fn exchange<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    let interpreter = context.into_interpreter();
+    let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, EXCHANGE);
     check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
