@@ -314,7 +314,14 @@ fn main() -> Result<()> {
             block_index,
             out,
             library,
-        } => eest::run(&fixture, case.as_deref(), block_index, &out, &library).map(|_| ()),
+        } => eest::run(
+            &fixture,
+            case.as_deref(),
+            block_index,
+            &out,
+            (!library.is_empty()).then_some(library.as_str()),
+        )
+        .map(|_| ()),
         Command::Merge {
             inputs,
             out,

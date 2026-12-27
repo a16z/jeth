@@ -37,7 +37,7 @@ pub fn run(
     case_name: Option<&str>,
     block_index: Option<usize>,
     out_dir: &str,
-    library_manifest: &str,
+    library_manifest: Option<&str>,
 ) -> Result<PathBuf> {
     let (selected_case, fixture) = load_fixture_case(Path::new(fixture_path), case_name)?;
     let converted = convert_fixture(&selected_case, &fixture, block_index)?;
@@ -49,7 +49,9 @@ pub fn run(
     write_block_dir(Path::new(out_dir), provenance, &converted, library_manifest)
 }
 
-/// Validate an already-decoded block input under the Osaka-from-genesis chain spec.
+/// Native `jeth_core::recover_block` uses the mainnet Homestead height even for
+/// low-height Osaka fixtures, so this enforces EIP-2 low-s explicitly and
+/// flushes `recovery_batch::verify()` under `secp-inline`.
 pub(crate) fn validate_osaka(
     block: Block,
     signers: Vec<UncompressedPublicKey>,
@@ -65,8 +67,12 @@ pub(crate) fn validate_osaka(
         .map_err(|error| anyhow!("signer recovery failed: {error}"))?;
     let chain_spec = Arc::new(ChainSpec::osaka_from_genesis());
     let evm_config = EthEvmConfig::new(chain_spec.clone());
-    jeth_core::validation::validate_recovered_pertx(recovered, witness, chain_spec, evm_config)
-        .map_err(|error| anyhow!("stateless validation FAILED: {error}"))
+    let validated =
+        jeth_core::validation::validate_recovered_pertx(recovered, witness, chain_spec, evm_config)
+            .map_err(|error| anyhow!("stateless validation FAILED: {error}"))?;
+    #[cfg(feature = "secp-inline")]
+    jeth_core::recovery_batch::verify();
+    Ok(validated)
 }
 
 struct ConvertedBlock {
@@ -947,12 +953,17 @@ fn write_block_dir(
     out_dir: &Path,
     provenance: FixtureProvenance<'_>,
     converted: &ConvertedBlock,
-    library_manifest: &str,
+    library_manifest: Option<&str>,
 ) -> Result<PathBuf> {
     let raw_witness = &converted.witness;
     let mut filtered_witness = raw_witness.clone();
-    let (library_id, coverage) =
-        crate::library::filter_witness(&mut filtered_witness, library_manifest)?;
+    let (library_id, coverage) = match library_manifest.filter(|path| !path.is_empty()) {
+        Some(manifest) => {
+            let (id, coverage) = crate::library::filter_witness(&mut filtered_witness, manifest)?;
+            (id, Some((manifest, coverage)))
+        }
+        None => ([0u8; 32], None),
+    };
     let input_bytes = jeth_core::container::ContainerWriter::write(
         converted.block_rlp.as_ref(),
         &converted.signers,
@@ -970,14 +981,7 @@ fn write_block_dir(
     )?;
     std::fs::write(out_dir.join("input.bin"), &input_bytes)?;
 
-    let meta = build_meta(
-        provenance,
-        converted,
-        &input_bytes,
-        library_manifest,
-        &library_id,
-        coverage,
-    );
+    let meta = build_meta(provenance, converted, &input_bytes, &library_id, coverage);
     std::fs::write(
         out_dir.join("meta.json"),
         serde_json::to_string_pretty(&meta)?,
@@ -1002,9 +1006,8 @@ fn build_meta(
     provenance: FixtureProvenance<'_>,
     converted: &ConvertedBlock,
     input_bytes: &[u8],
-    library_manifest: &str,
     library_id: &[u8; 32],
-    coverage: crate::library::Coverage,
+    coverage: Option<(&str, crate::library::Coverage)>,
 ) -> Value {
     let mut tx_type_counts = BTreeMap::<u8, usize>::new();
     for tx in &converted.block.body.transactions {
@@ -1013,6 +1016,22 @@ fn build_meta(
     let state_bytes: usize = converted.witness.state.iter().map(|b| b.len()).sum();
     let code_bytes: usize = converted.witness.codes.iter().map(|b| b.len()).sum();
     let sealed = SealedHeader::new(converted.block.header.clone(), converted.block_hash);
+    let code_library = coverage.map_or_else(
+        || {
+            json!({
+                "manifest": Value::Null,
+                "library_id": format!("0x{}", alloy_primitives::hex::encode(library_id)),
+                "coverage": Value::Null,
+            })
+        },
+        |(manifest, coverage)| {
+            json!({
+                "manifest": manifest,
+                "library_id": format!("0x{}", alloy_primitives::hex::encode(library_id)),
+                "coverage": coverage,
+            })
+        },
+    );
     json!({
         "format": 2,
         "block_number": sealed.number,
@@ -1040,11 +1059,7 @@ fn build_meta(
             "block_hash": format!("{}", sealed.hash()),
             "post_state_root": format!("{}", sealed.state_root),
         },
-        "code_library": {
-            "manifest": library_manifest,
-            "library_id": format!("0x{}", alloy_primitives::hex::encode(library_id)),
-            "coverage": coverage,
-        },
+        "code_library": code_library,
     })
 }
 

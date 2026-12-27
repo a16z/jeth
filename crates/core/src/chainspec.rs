@@ -30,6 +30,7 @@ const MAINNET_DEPOSIT_CONTRACT: DepositContract = DepositContract::new(
     b256!("649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"),
 );
 
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 const fn is_osaka_env(value: Option<&str>) -> bool {
     match value {
         Some(fork) => matches!(fork.as_bytes(), [b'o', b's', b'a', b'k', b'a']),
@@ -37,9 +38,13 @@ const fn is_osaka_env(value: Option<&str>) -> bool {
     }
 }
 
-/// Build-time fork override for EEST fixture ELFs (`JETH_EEST_FORK=osaka`).
-/// Unset in production builds, so LLVM folds `mainnet_spec()` to the mainnet schedule.
+/// Build-time fork override for bare-metal RV64 EEST fixture ELFs (`JETH_EEST_FORK=osaka`).
+/// Always false on host targets and unset in production guest builds, so LLVM folds
+/// `mainnet_spec()` to the mainnet schedule.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 const EEST_OSAKA_FROM_GENESIS: bool = is_osaka_env(option_env!("JETH_EEST_FORK"));
+#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+const EEST_OSAKA_FROM_GENESIS: bool = false;
 
 /// Ethereum mainnet specification (Fusaka-era: Osaka + BPO1/BPO2 blob schedules).
 pub fn mainnet_spec() -> ChainSpec {
@@ -52,48 +57,58 @@ pub fn mainnet_spec() -> ChainSpec {
 
 impl ChainSpec {
     pub fn mainnet() -> Self {
-        Self::with_forks(EthereumHardfork::mainnet().into())
+        Self::with_forks(
+            EthereumHardfork::mainnet().into(),
+            BlobScheduleBlobParams::default().with_scheduled([
+                (mainnet::MAINNET_BPO1_TIMESTAMP, BlobParams::bpo1()),
+                (mainnet::MAINNET_BPO2_TIMESTAMP, BlobParams::bpo2()),
+            ]),
+        )
     }
 
     /// Mainnet chain parameters with every hardfork through Osaka active from genesis
-    /// (block 0 / timestamp 0), matching EEST `Osaka` benchmark fixtures (`chainid = 1`).
+    /// (block 0 / timestamp 0) and no post-Osaka BPO blob schedules, matching EEST
+    /// `Osaka` benchmark fixtures (`chainid = 1`).
     pub fn osaka_from_genesis() -> Self {
-        Self::with_forks(BTreeMap::from([
-            (EthereumHardfork::Frontier, ForkCondition::Block(0)),
-            (EthereumHardfork::Homestead, ForkCondition::Block(0)),
-            (EthereumHardfork::Tangerine, ForkCondition::Block(0)),
-            (EthereumHardfork::SpuriousDragon, ForkCondition::Block(0)),
-            (EthereumHardfork::Byzantium, ForkCondition::Block(0)),
-            (EthereumHardfork::Constantinople, ForkCondition::Block(0)),
-            (EthereumHardfork::Petersburg, ForkCondition::Block(0)),
-            (EthereumHardfork::Istanbul, ForkCondition::Block(0)),
-            (EthereumHardfork::Berlin, ForkCondition::Block(0)),
-            (EthereumHardfork::London, ForkCondition::Block(0)),
-            (
-                EthereumHardfork::Paris,
-                ForkCondition::TTD {
-                    activation_block_number: 0,
-                    fork_block: None,
-                    total_difficulty: U256::ZERO,
-                },
-            ),
-            (EthereumHardfork::Shanghai, ForkCondition::Timestamp(0)),
-            (EthereumHardfork::Cancun, ForkCondition::Timestamp(0)),
-            (EthereumHardfork::Prague, ForkCondition::Timestamp(0)),
-            (EthereumHardfork::Osaka, ForkCondition::Timestamp(0)),
-        ]))
+        Self::with_forks(
+            BTreeMap::from([
+                (EthereumHardfork::Frontier, ForkCondition::Block(0)),
+                (EthereumHardfork::Homestead, ForkCondition::Block(0)),
+                (EthereumHardfork::Tangerine, ForkCondition::Block(0)),
+                (EthereumHardfork::SpuriousDragon, ForkCondition::Block(0)),
+                (EthereumHardfork::Byzantium, ForkCondition::Block(0)),
+                (EthereumHardfork::Constantinople, ForkCondition::Block(0)),
+                (EthereumHardfork::Petersburg, ForkCondition::Block(0)),
+                (EthereumHardfork::Istanbul, ForkCondition::Block(0)),
+                (EthereumHardfork::Berlin, ForkCondition::Block(0)),
+                (EthereumHardfork::London, ForkCondition::Block(0)),
+                (
+                    EthereumHardfork::Paris,
+                    ForkCondition::TTD {
+                        activation_block_number: 0,
+                        fork_block: None,
+                        total_difficulty: U256::ZERO,
+                    },
+                ),
+                (EthereumHardfork::Shanghai, ForkCondition::Timestamp(0)),
+                (EthereumHardfork::Cancun, ForkCondition::Timestamp(0)),
+                (EthereumHardfork::Prague, ForkCondition::Timestamp(0)),
+                (EthereumHardfork::Osaka, ForkCondition::Timestamp(0)),
+            ]),
+            BlobScheduleBlobParams::default(),
+        )
     }
 
-    fn with_forks(forks: BTreeMap<EthereumHardfork, ForkCondition>) -> Self {
+    fn with_forks(
+        forks: BTreeMap<EthereumHardfork, ForkCondition>,
+        blob_params: BlobScheduleBlobParams,
+    ) -> Self {
         Self {
             chain: NamedChain::Mainnet.into(),
             forks,
             deposit_contract_address: Some(MAINNET_DEPOSIT_CONTRACT_ADDRESS),
             base_fee_params: BaseFeeParams::ethereum(),
-            blob_params: BlobScheduleBlobParams::default().with_scheduled([
-                (mainnet::MAINNET_BPO1_TIMESTAMP, BlobParams::bpo1()),
-                (mainnet::MAINNET_BPO2_TIMESTAMP, BlobParams::bpo2()),
-            ]),
+            blob_params,
         }
     }
 }
@@ -238,9 +253,21 @@ mod tests {
         assert!(spec.is_prague_active_at_timestamp(0));
         assert!(spec.is_osaka_active_at_timestamp(0));
         assert_eq!(spec.blob_params_at_timestamp(12), Some(BlobParams::osaka()));
+        assert_eq!(
+            spec.blob_params_at_timestamp(mainnet::MAINNET_BPO1_TIMESTAMP),
+            Some(BlobParams::osaka())
+        );
 
         let mainnet = ChainSpec::mainnet();
         assert!(!mainnet.is_homestead_active_at_block(1));
         assert!(!mainnet.is_osaka_active_at_timestamp(12));
+        assert_eq!(
+            mainnet.blob_params_at_timestamp(mainnet::MAINNET_BPO1_TIMESTAMP),
+            Some(BlobParams::bpo1())
+        );
+
+        let host_default = mainnet_spec();
+        assert!(!host_default.is_homestead_active_at_block(1));
+        assert!(!host_default.is_osaka_active_at_timestamp(12));
     }
 }
