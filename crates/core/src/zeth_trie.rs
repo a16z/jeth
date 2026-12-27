@@ -1149,6 +1149,21 @@ mod tests {
             state: acct_nodes,
             ..Default::default()
         };
+        let acct_only_index = TrieIndex {
+            account_root_slot: 1,
+            node_meta: vec![
+                (META_KIND_BRANCH << META_KIND_SHIFT) | u64::from((1u16 << na) | (1u16 << nb)),
+                META_KIND_LEAF << META_KIND_SHIFT,
+                META_KIND_LEAF << META_KIND_SHIFT,
+            ],
+            edges: vec![2, 3],
+        };
+        assert!(validate_trie_index(
+            acct_only_index.account_root_slot,
+            &acct_only_index.node_meta,
+            &acct_only_index.edges
+        )
+        .is_ok());
         let mut wipe_recreate = HashedPostState::default();
         wipe_recreate.accounts.insert(
             ha,
@@ -1177,7 +1192,12 @@ mod tests {
             (hb, encode_account(&acct_b)),
         ]));
         assert_eq!(
-            run_both_modes(&acct_only_witness, None, false, &wipe_recreate),
+            run_both_modes(
+                &acct_only_witness,
+                Some(&acct_only_index),
+                false,
+                &wipe_recreate
+            ),
             expected_recreate_root
         );
 
