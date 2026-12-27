@@ -6,6 +6,7 @@ use jeth_core::{
         INDEX_MAGIC, INDEX_RECORD_SIZE, INDEX_VERSION, JT_BIT_LEN_OFFSET, JT_LEN_OFFSET,
         JT_OFFSET_OFFSET, KIND_EIP7702, KIND_LEGACY, KIND_OFFSET, ORIGINAL_LEN_OFFSET,
     },
+    container::ContainerReader,
     ExecutionWitness,
 };
 use revm_bytecode::{Bytecode, BytecodeKind};
@@ -142,46 +143,104 @@ pub fn build(block_dirs: &[String], top_n: Option<usize>, out: &str) -> Result<(
         !block_dirs.is_empty(),
         "--blocks requires at least one directory"
     );
+    let mut base_entries = BTreeMap::<B256, Bytes>::new();
+    let mut base_library_ids = BTreeSet::<u64>::new();
+    let mut required_library_ids = BTreeSet::<u64>::new();
     let mut candidates = BTreeMap::<B256, Candidate>::new();
     let mut source_blocks = Vec::with_capacity(block_dirs.len());
+
     for block_dir in block_dirs {
         let dir = Path::new(block_dir);
-        let witness: ExecutionWitness = serde_json::from_slice(
-            &std::fs::read(dir.join("witness.json"))
-                .with_context(|| format!("reading {}/witness.json", dir.display()))?,
-        )?;
-        let block: reth_ethereum_primitives::Block =
-            alloy_rlp::decode_exact(&std::fs::read(dir.join("block.rlp"))?).map_err(|error| {
-                anyhow::anyhow!("decoding {}/block.rlp: {error}", dir.display())
-            })?;
-        source_blocks.push(block.header.number);
+        if dir.join("manifest.json").is_file() && dir.join("index.bin").is_file() {
+            load_base_library(
+                dir,
+                &mut base_entries,
+                &mut base_library_ids,
+                &mut source_blocks,
+            )?;
+            continue;
+        }
+        let (block_number, codes) = if dir.join("witness.json").is_file() {
+            read_witness_dir(dir)?
+        } else if dir.join("input.bin").is_file() {
+            let (block_number, library_id_lo, codes) = read_container_dir(dir)?;
+            if library_id_lo != 0 {
+                required_library_ids.insert(library_id_lo);
+            }
+            (block_number, codes)
+        } else {
+            anyhow::bail!(
+                "{} contains neither witness.json, input.bin, nor a code library",
+                dir.display()
+            );
+        };
+        source_blocks.push(block_number);
         let mut seen = BTreeSet::new();
-        for code in witness.codes {
+        for code in codes {
             let hash = keccak256(&code);
             let entry = candidates.entry(hash).or_insert_with(|| Candidate {
                 code: code.clone(),
                 block_frequency: 0,
-                last_seen: block.header.number,
+                last_seen: block_number,
             });
             anyhow::ensure!(entry.code == code, "code hash collision for {hash}");
-            entry.last_seen = entry.last_seen.max(block.header.number);
+            entry.last_seen = entry.last_seen.max(block_number);
             if seen.insert(hash) {
                 entry.block_frequency += 1;
             }
         }
     }
 
+    for required in &required_library_ids {
+        anyhow::ensure!(
+            base_library_ids.contains(required),
+            "input.bin was filtered against code library 0x{required:016x}; pass that library directory in --blocks or use witness.json"
+        );
+    }
+
+    source_blocks.sort_unstable();
+    source_blocks.dedup();
     let oldest_block = *source_blocks.iter().min().context("no source blocks")?;
+
+    for (hash, base_code) in &base_entries {
+        if let Some(candidate) = candidates.remove(hash) {
+            anyhow::ensure!(
+                candidate.code == *base_code,
+                "code hash collision for {hash}"
+            );
+        }
+    }
+
     let score = |candidate: &Candidate| {
-        candidate.block_frequency * (candidate.last_seen - oldest_block + 1)
+        candidate
+            .block_frequency
+            .saturating_mul(candidate.last_seen - oldest_block + 1)
     };
-    let mut selected: Vec<_> = candidates.into_iter().collect();
-    selected.sort_by(|(hash_a, a), (hash_b, b)| {
+    let mut ranked: Vec<_> = candidates.into_iter().collect();
+    ranked.sort_by(|(hash_a, a), (hash_b, b)| {
         score(b).cmp(&score(a)).then_with(|| hash_a.cmp(hash_b))
     });
     if let Some(limit) = top_n {
-        selected.truncate(limit);
+        anyhow::ensure!(
+            limit >= base_entries.len(),
+            "--top-n ({limit}) is smaller than {} retained base-library entries",
+            base_entries.len()
+        );
+        ranked.truncate(limit - base_entries.len());
     }
+
+    let ranking = if base_entries.is_empty() {
+        "block_frequency * (last_seen_block - oldest_source_block + 1); hash ascending on ties"
+    } else {
+        "retained base library entries + top remaining by block_frequency * (last_seen_block - oldest_source_block + 1); hash ascending on ties"
+    };
+    let mut selected: Vec<(B256, Bytes)> = Vec::with_capacity(base_entries.len() + ranked.len());
+    selected.extend(base_entries);
+    selected.extend(
+        ranked
+            .into_iter()
+            .map(|(hash, candidate)| (hash, candidate.code)),
+    );
     selected.sort_by_key(|(hash, _)| *hash);
 
     let mut index = vec![0; INDEX_HEADER_SIZE];
@@ -193,10 +252,10 @@ pub fn build(block_dirs: &[String], top_n: Option<usize>, out: &str) -> Result<(
     let mut jump_tables = Vec::new();
     let mut original_code_bytes = 0usize;
 
-    for (hash, candidate) in &selected {
+    for (hash, code) in &selected {
         align(&mut codes);
         align(&mut jump_tables);
-        let analyzed = Bytecode::new_raw(candidate.code.clone());
+        let analyzed = Bytecode::new_raw(code.clone());
         let code_offset = codes.len();
         codes.extend_from_slice(analyzed.bytes_slice());
         let jump_table_offset = jump_tables.len();
@@ -210,7 +269,7 @@ pub fn build(block_dirs: &[String], top_n: Option<usize>, out: &str) -> Result<(
             }
             BytecodeKind::Eip7702 => (0, 0, KIND_EIP7702),
         };
-        original_code_bytes += candidate.code.len();
+        original_code_bytes += code.len();
 
         let mut record = vec![0; INDEX_RECORD_SIZE];
         record[HASH_OFFSET..HASH_OFFSET + 32].copy_from_slice(hash.as_slice());
@@ -235,8 +294,7 @@ pub fn build(block_dirs: &[String], top_n: Option<usize>, out: &str) -> Result<(
         jump_table_bytes: jump_tables.len(),
         index_bytes: index.len(),
         top_n,
-        ranking:
-            "block_frequency * (last_seen_block - oldest_source_block + 1); hash ascending on ties",
+        ranking,
     };
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out)?;
@@ -255,6 +313,96 @@ pub fn build(block_dirs: &[String], top_n: Option<usize>, out: &str) -> Result<(
         manifest.library_id
     );
     println!("wrote {}", out.display());
+    Ok(())
+}
+
+fn read_witness_dir(dir: &Path) -> Result<(u64, Vec<Bytes>)> {
+    let witness: ExecutionWitness = serde_json::from_slice(
+        &std::fs::read(dir.join("witness.json"))
+            .with_context(|| format!("reading {}/witness.json", dir.display()))?,
+    )?;
+    let block: reth_ethereum_primitives::Block =
+        alloy_rlp::decode_exact(&std::fs::read(dir.join("block.rlp"))?)
+            .map_err(|error| anyhow::anyhow!("decoding {}/block.rlp: {error}", dir.display()))?;
+    Ok((block.header.number, witness.codes))
+}
+
+fn read_container_dir(dir: &Path) -> Result<(u64, u64, Vec<Bytes>)> {
+    let raw = std::fs::read(dir.join("input.bin"))
+        .with_context(|| format!("reading {}/input.bin", dir.display()))?;
+    let pad_len = usize::from(*raw.first().context("empty input.bin")?);
+    anyhow::ensure!(
+        pad_len <= 7 && raw.len() > 1 + pad_len,
+        "invalid JEF prefix"
+    );
+    let body = &raw[1 + pad_len..];
+    // Re-pad to 8-byte alignment for this host buffer so ContainerReader accepts it.
+    let mut aligned = vec![0u8; 8 + body.len()];
+    let host_pad = (8 - (aligned.as_ptr() as usize + 1) % 8) % 8;
+    aligned[0] = host_pad as u8;
+    let end = 1 + host_pad + body.len();
+    aligned[1 + host_pad..end].copy_from_slice(body);
+    let view = ContainerReader::read(&aligned[..end])
+        .map_err(|error| anyhow::anyhow!("decoding {}/input.bin: {error}", dir.display()))?;
+    let block: reth_ethereum_primitives::Block =
+        alloy_rlp::decode_exact(view.block_rlp).map_err(|error| {
+            anyhow::anyhow!("decoding block in {}/input.bin: {error}", dir.display())
+        })?;
+    let codes = view.codes.into_iter().map(Bytes::copy_from_slice).collect();
+    Ok((block.header.number, view.library_id_lo, codes))
+}
+
+fn load_base_library(
+    dir: &Path,
+    base_entries: &mut BTreeMap<B256, Bytes>,
+    base_library_ids: &mut BTreeSet<u64>,
+    source_blocks: &mut Vec<u64>,
+) -> Result<()> {
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("manifest.json"))
+            .with_context(|| format!("reading {}/manifest.json", dir.display()))?,
+    )?;
+    let expected_id = parse_id(
+        manifest["library_id"]
+            .as_str()
+            .context("base library manifest library_id")?,
+    )?;
+    let index = std::fs::read(dir.join("index.bin"))?;
+    let codes = std::fs::read(dir.join("codes.bin"))?;
+    let jump_tables = std::fs::read(dir.join("jt.bin"))?;
+    anyhow::ensure!(
+        artifact_id(&index, &codes, &jump_tables) == expected_id,
+        "base code-library id mismatch in {}",
+        dir.display()
+    );
+    let view = LibraryView::new(&index, &codes, &jump_tables)
+        .map_err(|error| anyhow::anyhow!("invalid base code library: {error:?}"))?;
+    view.validate()
+        .map_err(|error| anyhow::anyhow!("invalid base code library: {error:?}"))?;
+
+    if let Some(blocks) = manifest["source_blocks"].as_array() {
+        for block in blocks {
+            if let Some(number) = block.as_u64() {
+                source_blocks.push(number);
+            }
+        }
+    }
+    base_library_ids.insert(u64::from_le_bytes(expected_id.as_chunks::<8>().0[0]));
+
+    for i in 0..view.len() {
+        let entry = view
+            .entry(i)
+            .map_err(|error| anyhow::anyhow!("invalid base code-library entry: {error:?}"))?;
+        let raw = Bytes::copy_from_slice(&entry.code[..entry.original_len]);
+        let hash = B256::from(*entry.hash);
+        anyhow::ensure!(
+            keccak256(&raw) == hash,
+            "base code-library hash mismatch for {hash}"
+        );
+        if let Some(existing) = base_entries.insert(hash, raw.clone()) {
+            anyhow::ensure!(existing == raw, "code hash collision for {hash}");
+        }
+    }
     Ok(())
 }
 
@@ -312,5 +460,93 @@ fn percent(numerator: u64, denominator: u64) -> f64 {
         0.0
     } else {
         numerator as f64 * 100.0 / denominator as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_rlp::Encodable;
+    use jeth_core::container::ContainerWriter;
+    use reth_ethereum_primitives::Block;
+
+    fn write_block_witness_dir(dir: &Path, number: u64, codes: Vec<Bytes>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut block = Block::default();
+        block.header.number = number;
+        let mut block_rlp = Vec::new();
+        block.encode(&mut block_rlp);
+        std::fs::write(dir.join("block.rlp"), &block_rlp).unwrap();
+        let witness = ExecutionWitness {
+            codes,
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("witness.json"),
+            serde_json::to_vec(&witness).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_container_dir(dir: &Path, number: u64, codes: Vec<Bytes>, library_id_lo: u64) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut block = Block::default();
+        block.header.number = number;
+        let mut block_rlp = Vec::new();
+        block.encode(&mut block_rlp);
+        let witness = ExecutionWitness {
+            codes,
+            ..Default::default()
+        };
+        let encoded =
+            ContainerWriter::write(&block_rlp, &[], &witness, 0x1000, library_id_lo).unwrap();
+        std::fs::write(dir.join("input.bin"), &encoded).unwrap();
+    }
+
+    #[test]
+    fn build_merges_base_library_and_filtered_container_inputs() {
+        let root = std::env::temp_dir().join(format!("jeth-lib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let b1 = root.join("b1");
+        let base_out = root.join("base");
+        let b2 = root.join("b2");
+        let merged_out = root.join("merged");
+
+        let code_a = Bytes::from_static(&[0x60, 0x01, 0x00]);
+        let code_b = Bytes::from_static(&[0x60, 0x02, 0x00]);
+        let code_c = Bytes::from_static(&[0x60, 0x03, 0x00]);
+        write_block_witness_dir(&b1, 100, vec![code_a.clone()]);
+        build(
+            &[b1.to_string_lossy().into_owned()],
+            None,
+            &base_out.to_string_lossy(),
+        )
+        .unwrap();
+
+        let base_lib = LoadedLibrary::load(&base_out.to_string_lossy()).unwrap();
+        let base_id_lo = u64::from_le_bytes(base_lib.id.as_chunks::<8>().0[0]);
+        write_container_dir(&b2, 200, vec![code_b.clone(), code_c.clone()], base_id_lo);
+
+        assert!(build(
+            &[b2.to_string_lossy().into_owned()],
+            None,
+            &merged_out.to_string_lossy()
+        )
+        .is_err());
+
+        build(
+            &[
+                base_out.to_string_lossy().into_owned(),
+                b2.to_string_lossy().into_owned(),
+            ],
+            Some(2),
+            &merged_out.to_string_lossy(),
+        )
+        .unwrap();
+
+        let merged = LoadedLibrary::load(&merged_out.to_string_lossy()).unwrap();
+        assert_eq!(merged.hashes.len(), 2);
+        assert!(merged.hashes.contains(&keccak256(&code_a)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
