@@ -255,3 +255,350 @@ pub fn advice_smoke() {
     let v = advice_u64!(SENTINEL);
     advice_assert_eq!(v, SENTINEL);
 }
+
+/// Host-supplied BLS12-381 pairing residue witness for one KZG point evaluation
+/// (ePrint 2024/640), carried in the JEF container under `FLAG_KZG_WITNESSES`.
+///
+/// The guest verifies canonical limbs, cyclotomic-subgroup membership, and the
+/// root identity locally, aborting on any invalid witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KzgWitness {
+    /// `0`: absent (guest runs full final exponentiation); `1`: `limbs` holds `w`.
+    pub available: u64,
+    pub limbs: [[u64; 6]; 12],
+}
+
+impl KzgWitness {
+    pub const fn absent() -> Self {
+        Self {
+            available: 0,
+            limbs: [[0; 6]; 12],
+        }
+    }
+
+    pub const fn root(limbs: [[u64; 6]; 12]) -> Self {
+        Self {
+            available: 1,
+            limbs,
+        }
+    }
+}
+
+/// Queue and ePrint 2024/640 math for KZG pairing residue witnesses.
+pub mod kzg_witnesses {
+    use super::KzgWitness;
+    use alloc::vec::Vec;
+    use ark_bls12_381::Fq12;
+    use ark_ff::{CyclotomicMultSubgroup, Field, Zero};
+
+    /// `|x|` for BLS12-381 (`x = -0xd201_0000_0001_0000`).
+    pub const ABS_X: u64 = 0xd201_0000_0001_0000;
+
+    /// `(p - x)^(-1) mod ((p^4 - p^2 + 1) / r)`, little-endian u64 limbs.
+    #[cfg(not(target_arch = "riscv64"))]
+    pub const ROOT_EXP: [u64; 20] = [
+        0x4e66_2c16_110d_608f,
+        0x8eab_f4a0_ee70_4cf4,
+        0xd202_a25a_d907_82e2,
+        0x1b66_a57f_35d9_f0ec,
+        0x66bd_bb50_b060_7859,
+        0x4bb7_cd94_0d0c_c31f,
+        0x7946_d556_9dae_71bf,
+        0x97e7_f89f_e8df_5a3b,
+        0xc974_6bae_7613_02cd,
+        0xfece_ee86_62eb_4f03,
+        0xc9cb_0b92_4938_8683,
+        0x2a41_3c3b_ea14_db86,
+        0xbd48_8612_3d0c_55ee,
+        0x2efb_4449_ca27_6299,
+        0x4365_5ffc_898e_b627,
+        0xfd80_c269_2316_f41c,
+        0x5bef_97df_d768_416f,
+        0xfe04_2a65_9057_bbfa,
+        0x551a_96cd_4a6f_0f8e,
+        0x000c_b0ed_eef3_2edd,
+    ];
+
+    struct Queue {
+        entries: Vec<KzgWitness>,
+        cursor: usize,
+    }
+
+    impl Queue {
+        const fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                cursor: 0,
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    extern crate std;
+
+    #[cfg(not(target_arch = "riscv64"))]
+    std::thread_local! {
+        static QUEUE: core::cell::RefCell<Queue> = const { core::cell::RefCell::new(Queue::new()) };
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    static mut QUEUE: Queue = Queue::new();
+
+    fn with_queue<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            QUEUE.with_borrow_mut(f)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: the guest has one hart, no interrupts, and no reentrant access.
+        unsafe {
+            f(&mut *core::ptr::addr_of_mut!(QUEUE))
+        }
+    }
+
+    /// Replace the queued KZG witnesses for the upcoming block run.
+    pub fn load(entries: Vec<KzgWitness>) {
+        with_queue(|queue| {
+            queue.entries = entries;
+            queue.cursor = 0;
+        });
+    }
+
+    /// Pop the next queued KZG witness in call order, or `None` when none remain.
+    pub fn next() -> Option<KzgWitness> {
+        with_queue(|queue| {
+            let entry = queue.entries.get(queue.cursor).copied()?;
+            queue.cursor += 1;
+            Some(entry)
+        })
+    }
+
+    /// Verify that `w` lies in the order-`(p^4 - p^2 + 1)` cyclotomic subgroup and
+    /// satisfies `w^(p - x) * h == h^(p^6)` for `h = f^(p^2 + 1)`, which holds
+    /// iff `f` has trivial BLS12-381 final exponentiation.
+    pub fn check_witness(f: &Fq12, w: &Fq12) -> bool {
+        // For nonzero w, w^(p^4) * w == w^(p^2) is equivalent to w^(p^4 - p^2 + 1) = 1.
+        if w.is_zero() || w.frobenius_map(4) * w != w.frobenius_map(2) || f.is_zero() {
+            return false;
+        }
+        let h = f.frobenius_map(2) * f;
+        w.frobenius_map(1) * w.cyclotomic_exp([ABS_X]) * h == h.frobenius_map(6)
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub fn compute_root(f: &Fq12) -> Option<Fq12> {
+        let a = f.frobenius_map(6) * f.inverse()?;
+        let g = a.frobenius_map(2) * a;
+        let w = g.cyclotomic_exp(ROOT_EXP);
+        check_witness(f, &w).then_some(w)
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub fn to_limbs(w: &Fq12) -> [[u64; 6]; 12] {
+        use ark_ff::PrimeField;
+        let mut limbs = [[0; 6]; 12];
+        for (dst, coefficient) in limbs.iter_mut().zip(w.to_base_prime_field_elements()) {
+            *dst = coefficient.into_bigint().0;
+        }
+        limbs
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub fn witness_for_miller_output(f: &Fq12) -> KzgWitness {
+        compute_root(f).map_or_else(KzgWitness::absent, |w| KzgWitness::root(to_limbs(&w)))
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "riscv64")))]
+    pub use host::compute_for_block;
+
+    #[cfg(all(feature = "std", not(target_arch = "riscv64")))]
+    mod host {
+        use super::{std, witness_for_miller_output, KzgWitness};
+        use alloc::{string::ToString, sync::Arc, vec::Vec};
+        use alloy_consensus::{BlockHeader, Header};
+        use alloy_primitives::{keccak256, Bytes};
+        use ark_bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
+        use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
+        use ark_ff::{BigInt, PrimeField};
+        use ark_serialize::CanonicalDeserialize;
+        use reth_ethereum_primitives::Block;
+        use reth_evm::{
+            execute::BlockExecutor,
+            revm::{
+                context_interface::ContextTr,
+                database::State,
+                interpreter::{interpreter::EthInterpreter, CallInputs, CallOutcome},
+                precompile::{
+                    bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
+                    kzg_point_evaluation::{self, kzg_to_versioned_hash},
+                },
+                Inspector,
+            },
+            ConfigureEvm,
+        };
+        use reth_primitives_traits::SealedHeader;
+        use stateless::{
+            validation::StatelessValidationError, ExecutionWitness, UncompressedPublicKey,
+        };
+
+        use crate::validation::{
+            compute_ancestor_hashes, validate_block_consensus, WitnessDatabase,
+            BLOCKHASH_ANCESTOR_LIMIT,
+        };
+
+        type Prepared = <Bls12_381 as Pairing>::G2Prepared;
+
+        fn fixed_points() -> Option<&'static [Prepared; 2]> {
+            static PREPARED: std::sync::OnceLock<Option<[Prepared; 2]>> =
+                std::sync::OnceLock::new();
+            PREPARED
+                .get_or_init(|| {
+                    let tau =
+                        G2Affine::deserialize_compressed(&TRUSTED_SETUP_TAU_G2_BYTES[..]).ok()?;
+                    Some([(-G2Affine::generator()).into(), tau.into()])
+                })
+                .as_ref()
+        }
+
+        fn canonical_fr(bytes: &[u8; 32]) -> Option<Fr> {
+            let mut limbs = [0u64; 4];
+            for (dst, chunk) in limbs.iter_mut().rev().zip(bytes.as_chunks::<8>().0) {
+                *dst = u64::from_be_bytes(*chunk);
+            }
+            Fr::from_bigint(BigInt::new(limbs))
+        }
+
+        fn witness_for_kzg_input(input: &[u8]) -> Option<KzgWitness> {
+            if input.len() != 192 {
+                return None;
+            }
+            let versioned_hash = &input[..32];
+            let commitment_bytes = &input[96..144];
+            if kzg_to_versioned_hash(commitment_bytes) != versioned_hash {
+                return None;
+            }
+            let z_bytes: &[u8; 32] = input[32..64].try_into().ok()?;
+            let y_bytes: &[u8; 32] = input[64..96].try_into().ok()?;
+            let proof_bytes = &input[144..192];
+
+            // Match the guest's parsing order: only calls that reach the pairing
+            // check consume a witness entry.
+            let commitment = G1Affine::deserialize_compressed(commitment_bytes).ok()?;
+            let proof = G1Affine::deserialize_compressed(proof_bytes).ok()?;
+            let z = canonical_fr(z_bytes)?;
+            let y = canonical_fr(y_bytes)?;
+
+            let lhs = (commitment.into_group() + proof.mul_bigint(z.into_bigint())
+                - G1Affine::generator().mul_bigint(y.into_bigint()))
+            .into_affine();
+            let [neg_g2, tau_g2] = fixed_points()?;
+            let f = Bls12_381::multi_miller_loop([lhs, proof], [neg_g2.clone(), tau_g2.clone()]).0;
+            Some(witness_for_miller_output(&f))
+        }
+
+        struct KzgCollector {
+            pending: Vec<Option<Bytes>>,
+            witnesses: Vec<KzgWitness>,
+        }
+
+        impl<CTX> Inspector<CTX, EthInterpreter> for KzgCollector
+        where
+            CTX: ContextTr,
+        {
+            fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+                let captured = (inputs.bytecode_address == kzg_point_evaluation::ADDRESS
+                    && inputs.gas_limit >= kzg_point_evaluation::GAS_COST
+                    && inputs.input.len() == 192)
+                    .then(|| inputs.input.bytes(context));
+                self.pending.push(captured);
+                None
+            }
+
+            fn call_end(
+                &mut self,
+                _context: &mut CTX,
+                inputs: &CallInputs,
+                outcome: &mut CallOutcome,
+            ) {
+                let Some(Some(input)) = self.pending.pop() else {
+                    return;
+                };
+                if !outcome.was_precompile_called
+                    || inputs.bytecode_address != kzg_point_evaluation::ADDRESS
+                {
+                    return;
+                }
+                if let Some(witness) = witness_for_kzg_input(&input) {
+                    self.witnesses.push(witness);
+                }
+            }
+        }
+
+        fn exec_error(e: impl ToString) -> StatelessValidationError {
+            StatelessValidationError::StatelessExecutionFailed(e.to_string())
+        }
+
+        /// Execute `block` natively over the unfiltered `witness` and return one
+        /// [`KzgWitness`] per EIP-4844 point-evaluation call that reaches the
+        /// pairing check, in guest execution order.
+        pub fn compute_for_block(
+            block: &Block,
+            signers: &[UncompressedPublicKey],
+            witness: &ExecutionWitness,
+        ) -> Result<Vec<KzgWitness>, StatelessValidationError> {
+            let current_block = crate::recover_block(block.clone(), signers.to_vec())?;
+            let chain_spec = Arc::new(crate::mainnet_spec());
+            let evm_config = crate::EthEvmConfig::new(chain_spec.clone());
+
+            let mut ancestor_headers: Vec<_> = witness
+                .headers
+                .iter()
+                .map(|bytes| {
+                    let hash = keccak256(bytes);
+                    alloy_rlp::decode_exact::<Header>(bytes)
+                        .map(|h| SealedHeader::new(h, hash))
+                        .map_err(|_| StatelessValidationError::HeaderDeserializationFailed)
+                })
+                .collect::<Result<_, _>>()?;
+            ancestor_headers.sort_by_key(|header| header.number());
+            let count = ancestor_headers.len();
+            if count > BLOCKHASH_ANCESTOR_LIMIT {
+                return Err(StatelessValidationError::AncestorHeaderLimitExceeded {
+                    count,
+                    limit: BLOCKHASH_ANCESTOR_LIMIT,
+                });
+            }
+            let ancestor_hashes = compute_ancestor_hashes(&current_block, &ancestor_headers)?;
+            let parent = ancestor_headers
+                .last()
+                .ok_or(StatelessValidationError::MissingAncestorHeader)?;
+            validate_block_consensus(chain_spec, &current_block, parent)?;
+
+            let (trie, bytecode) = crate::Trie::new_with_codes(witness, parent.state_root)?;
+            let db = WitnessDatabase::new(&trie, bytecode, ancestor_hashes);
+            let mut state = State::builder().with_database(db).build();
+
+            let mut collector = KzgCollector {
+                pending: Vec::new(),
+                witnesses: Vec::new(),
+            };
+            let evm_env = evm_config
+                .evm_env(current_block.sealed_block().header())
+                .map_err(exec_error)?;
+            let evm = evm_config.evm_with_env_and_inspector(&mut state, evm_env, &mut collector);
+            let ctx = evm_config
+                .context_for_block(current_block.sealed_block())
+                .map_err(exec_error)?;
+            let mut executor = evm_config.create_executor(evm, ctx);
+            executor.apply_pre_execution_changes().map_err(exec_error)?;
+            for tx in current_block.transactions_recovered() {
+                executor.execute_transaction(tx).map_err(exec_error)?;
+            }
+            executor
+                .apply_post_execution_changes()
+                .map_err(exec_error)?;
+
+            Ok(collector.witnesses)
+        }
+    }
+}
