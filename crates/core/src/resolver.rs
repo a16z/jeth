@@ -52,6 +52,19 @@ pub(crate) const SLOW_INLINE_BRANCH_BIT: u64 = 1u64 << 61;
 pub(crate) const PLAIN_OFF3_BIT: u64 = 1u64 << 61;
 pub(crate) const HASH_VALID_BIT: u64 = 1u64 << 60;
 
+#[inline(always)]
+fn is_branch_info(info: u64) -> bool {
+    let kind = info >> KIND_SHIFT;
+    kind == KIND_PLAIN_BRANCH || (kind == KIND_SLOW && (info & SLOW_INLINE_BRANCH_BIT) != 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountRoot {
+    Empty,
+    Unresolved(B256),
+    Resolved(usize),
+}
+
 /// Word-wise equality: derived `[u64; N] == [u64; N]` lowers to `memcmp` on
 /// riscv64imac, whereas XOR-folding stays in registers.
 #[inline(always)]
@@ -414,25 +427,21 @@ impl ResolverState {
             self.verified.write(slot, have);
             return self.parse_and_store_info(witness, slot);
         }
-        self.authenticate_slot_warm(witness, slot, info, w0, w1, w2, w3)
+        self.authenticate_slot_warm(witness, slot, w0, w1, w2, w3)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Mirrors authenticate_slot register-passed digest limbs."
-    )]
     #[cold]
     #[inline(never)]
     fn authenticate_slot_warm(
         &mut self,
         witness: &[Bytes],
         slot: usize,
-        info: u64,
         w0: u64,
         w1: u64,
         w2: u64,
         w3: u64,
     ) -> alloy_rlp::Result<u64> {
+        let info = self.node_info[slot];
         // SAFETY: `info != 0` implies `HASH_VALID_BIT` is set.
         let have = unsafe { self.verified.read_assumed(slot) };
         advice_assert_eq!(have[0], w0);
@@ -495,9 +504,14 @@ impl ResolverState {
         };
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
-        self.authenticate_slot(
+        let child_info = self.authenticate_slot(
             witness, child_slot, digest[0], digest[1], digest[2], digest[3],
         )?;
+        if !is_branch_info(child_info) {
+            return Err(alloy_rlp::Error::Custom(
+                "extension node with invalid child",
+            ));
+        }
         Ok(child_slot)
     }
 
@@ -535,6 +549,29 @@ impl ResolverState {
         self.authenticate_slot(
             witness, child_slot, digest[0], digest[1], digest[2], digest[3],
         )?;
+        Ok(child_slot)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_ext_by_digest(
+        &mut self,
+        witness: &[Bytes],
+        digest: [u64; 4],
+    ) -> alloy_rlp::Result<usize> {
+        let hint = match &self.lookup {
+            SlotLookup::PreIndexed(_) => 0,
+            SlotLookup::Legacy { .. } => advice_u64!(self.legacy_hint(digest)),
+        };
+        assert!(hint != 0, "MPT: unresolved node access");
+        let child_slot = (hint - 1) as usize;
+        let child_info = self.authenticate_slot(
+            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
+        )?;
+        if !is_branch_info(child_info) {
+            return Err(alloy_rlp::Error::Custom(
+                "extension node with invalid child",
+            ));
+        }
         Ok(child_slot)
     }
 }
@@ -613,7 +650,7 @@ impl WitnessResolver {
     pub(crate) fn authenticate_account_root(
         &mut self,
         pre_state_root: B256,
-    ) -> Result<Option<usize>, StatelessTrieError> {
+    ) -> Result<AccountRoot, StatelessTrieError> {
         let root_words = le_words_32(pre_state_root.as_slice());
         if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
             if matches!(
@@ -622,14 +659,14 @@ impl WitnessResolver {
             ) {
                 return Err(StatelessTrieError::WitnessRevealFailed { pre_state_root });
             }
-            return Ok(None);
+            return Ok(AccountRoot::Empty);
         }
         let hint = match &self.state.lookup {
             SlotLookup::PreIndexed(idx) => u64::from(idx.account_root_slot),
             SlotLookup::Legacy { .. } => advice_u64!(self.state.legacy_hint(root_words)),
         };
         if hint == 0 {
-            return Err(StatelessTrieError::WitnessRevealFailed { pre_state_root });
+            return Ok(AccountRoot::Unresolved(pre_state_root));
         }
         let slot = (hint - 1) as usize;
         if slot >= self.witness.len() {
@@ -644,7 +681,7 @@ impl WitnessResolver {
                 .parse_and_store_info(&self.witness, slot)
                 .map_err(|_| StatelessTrieError::WitnessRevealFailed { pre_state_root })?;
         }
-        Ok(Some(slot))
+        Ok(AccountRoot::Resolved(slot))
     }
 
     #[inline]
@@ -684,6 +721,10 @@ impl WitnessResolver {
             InlineStep::Value(rel) => Ok(Some((parent_slot, (off + rel.start)..(off + rel.end)))),
             InlineStep::Digest(digest) => {
                 let next_slot = self.state.resolve_by_digest(&self.witness, digest)?;
+                self.walk_from_slot_at(next_slot, key, depth)
+            }
+            InlineStep::ExtDigest(digest) => {
+                let next_slot = self.state.resolve_ext_by_digest(&self.witness, digest)?;
                 self.walk_from_slot_at(next_slot, key, depth)
             }
         }

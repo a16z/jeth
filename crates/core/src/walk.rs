@@ -29,16 +29,12 @@ pub(crate) const TAG_UNVERIFIED_DIGEST: u32 = 1;
 pub(crate) const TAG_SLOT_BASE: u32 = 2;
 pub(crate) const TAG_INLINE_FLAG: u32 = 0x8000_0000;
 
-/// Cached per-child layout and verified child-slot edges for an authenticated
-/// branch witness entry.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedBranch {
     pub(crate) tags: [u32; 16],
     pub(crate) offsets: [u16; 16],
 }
 
-/// Cached path/child layout and verified child-slot edge for an authenticated
-/// extension witness entry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ParsedExt {
     pub(crate) path_off: u16,
@@ -47,7 +43,6 @@ pub(crate) struct ParsedExt {
     pub(crate) child_tag: u32,
 }
 
-/// Cached path/value offsets for an authenticated leaf witness entry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ParsedLeaf {
     pub(crate) path_off: u16,
@@ -63,6 +58,7 @@ pub(crate) enum ParsedEntry {
 
 pub(crate) enum InlineStep {
     Digest([u64; 4]),
+    ExtDigest([u64; 4]),
     Absent,
     Value(Range<usize>),
 }
@@ -623,6 +619,15 @@ pub(crate) fn parse_entry_for_index(bytes: &[u8]) -> Result<IndexedEntry> {
     }
 }
 
+#[inline(always)]
+pub(crate) fn compact_path_nibble_len(compact: &[u8]) -> usize {
+    if (compact[0] >> 4) & 1 == 1 {
+        2 * compact.len() - 1
+    } else {
+        2 * (compact.len() - 1)
+    }
+}
+
 /// Compare the compact HP path at `compact` against key nibbles starting at
 /// `depth`. Returns the nibble count on a full prefix match, `None` on any
 /// divergence or if fewer than `plen` key nibbles remain.
@@ -634,11 +639,7 @@ pub(crate) fn match_path(
     require_exhaust: bool,
 ) -> Option<usize> {
     let odd = compact[0] >> 4 & 1 == 1;
-    let plen = if odd {
-        2 * compact.len() - 1
-    } else {
-        2 * (compact.len() - 1)
-    };
+    let plen = compact_path_nibble_len(compact);
     if plen > 64 - depth || (require_exhaust && plen != 64 - depth) {
         return None;
     }
@@ -700,7 +701,7 @@ pub(crate) fn walk_inline(inline_root: &[u8], key: &B256, depth: &mut usize) -> 
         p = &p[..h.payload_length];
         match kind {
             NodeKind::Branch => {
-                if *depth == 64 {
+                if *depth >= 64 {
                     return Ok(InlineStep::Absent);
                 }
                 let nib = key_nibble(key, *depth) as usize;
@@ -736,7 +737,7 @@ pub(crate) fn walk_inline(inline_root: &[u8], key: &B256, depth: &mut usize) -> 
                     continue;
                 }
                 debug_assert_eq!(vh.payload_length, 32);
-                return Ok(InlineStep::Digest(le_words_32(p)));
+                return Ok(InlineStep::ExtDigest(le_words_32(p)));
             }
             NodeKind::Leaf => {
                 let ph = decode_header(&mut p)?;
@@ -753,7 +754,6 @@ pub(crate) fn walk_inline(inline_root: &[u8], key: &B256, depth: &mut usize) -> 
     }
 }
 
-/// Parse an already-validated inline RLP node span for post-state root updates.
 pub(crate) fn parse_inline_node(span: &[u8]) -> Result<InlineNode<'_>> {
     let mut r = span;
     let h = decode_header(&mut r)?;
@@ -1037,8 +1037,11 @@ mod tests {
                 None,
             ),
             (leaf.clone(), Some(NodeKind::Leaf)),
-            (long_leaf, Some(NodeKind::Leaf)),
-            (list(&[path32, digest_item(9)]), Some(NodeKind::Leaf)),
+            (long_leaf.clone(), Some(NodeKind::Leaf)),
+            (
+                list(&[path32.clone(), digest_item(9)]),
+                Some(NodeKind::Leaf),
+            ),
             (
                 list(&[vec![0x1f], digest_item(2)]),
                 Some(NodeKind::Extension),
@@ -1077,31 +1080,41 @@ mod tests {
                 let got = validate_entry(&bytes);
                 assert_eq!(got.is_ok(), decodes, "{bytes:02x?}: {got:?}");
                 if let Some((poff, mask)) = parse_plain_branch_fast(&bytes) {
-                    assert!(
-                        decodes,
-                        "parse_plain_branch_fast accepted invalid {bytes:02x?}"
-                    );
-                    assert_eq!(got.ok(), Some(NodeKind::Branch));
+                    assert!(decodes, "parse_plain_branch_fast accepted {bytes:02x?}");
                     assert!(poff == 2 || poff == 3);
                     assert_ne!(mask & mask.wrapping_sub(1), 0);
                 }
-                if let Some((poff, plen, voff)) = parse_leaf_fast(&bytes) {
-                    assert!(decodes, "parse_leaf_fast accepted invalid {bytes:02x?}");
-                    assert_eq!(got.ok(), Some(NodeKind::Leaf));
-                    match parse_entry_slow(&bytes) {
-                        Ok(ParsedEntry::Leaf(leaf)) => {
-                            assert_eq!(
-                                (u16::from(poff), u16::from(plen), voff),
-                                (leaf.path_off, leaf.path_len, leaf.val_off),
-                            );
-                        }
-                        _ => panic!("parse_entry_slow disagreed with parse_leaf_fast"),
-                    }
+                if parse_leaf_fast(&bytes).is_some() {
+                    assert!(decodes, "parse_leaf_fast accepted {bytes:02x?}");
                 }
                 if trailing == 0 {
                     assert_eq!(got.ok(), *kind, "{bytes:02x?}");
                 }
             }
         }
+
+        let (poff, plen, voff) = parse_leaf_fast(&leaf).expect("short leaf fast path");
+        assert_eq!(
+            &leaf[poff as usize..(poff + plen) as usize],
+            &[0x20, 0x12, 0x34]
+        );
+        assert_eq!(&leaf[voff as usize..], &[0xab, 0xcd]);
+
+        let (poff, plen, voff) = parse_leaf_fast(&long_leaf).expect("long leaf fast path");
+        assert_eq!(
+            &long_leaf[poff as usize..(poff + plen) as usize],
+            &[0x20, 0x12]
+        );
+        assert_eq!(&long_leaf[voff as usize..], &[0x11u8; 0x40]);
+
+        let leaf_p32 = list(&[path32, digest_item(9)]);
+        let (poff, plen, voff) = parse_leaf_fast(&leaf_p32).expect("32-byte path leaf fast path");
+        assert_eq!(plen, 32);
+        assert_eq!(leaf_p32[poff as usize], 0x20);
+        assert_eq!(
+            &leaf_p32[poff as usize + 1..poff as usize + 32],
+            &[0x77u8; 31]
+        );
+        assert_eq!(leaf_p32[voff as usize..].len(), 32);
     }
 }

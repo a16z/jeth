@@ -24,7 +24,9 @@ use crate::keccak_memo::{
     address_words, hash_address, hash_address_words, hash_slot, hashed_post_state, AddressMemo,
     AlignedB256, LastRead, SlotMemo,
 };
-use crate::resolver::{b256_from_le_words, post_root, words_eq, WitnessResolver, EMPTY_ROOT_WORDS};
+use crate::resolver::{
+    b256_from_le_words, post_root, words_eq, AccountRoot, WitnessResolver, EMPTY_ROOT_WORDS,
+};
 use alloc::vec::Vec;
 use alloy_primitives::{keccak256, map::B256IndexMap, Address, B256, KECCAK256_EMPTY, U256};
 use alloy_rlp::Encodable;
@@ -90,8 +92,6 @@ impl StorageAnchor {
     };
 }
 
-/// Flat open-addressed table mapping `hashed_address` words to the account's
-/// pre-state `(storage_root_words, slot_state)`.
 #[derive(Debug, Clone)]
 struct StorageAnchorMap {
     entries: Vec<StorageAnchor>,
@@ -205,7 +205,7 @@ impl StorageAnchorMap {
 /// updates.
 #[derive(Debug, Clone)]
 pub struct SparseState {
-    account_root_slot: Option<usize>,
+    account_root: AccountRoot,
     storage_roots: RefCell<StorageAnchorMap>,
     resolver: RefCell<WitnessResolver>,
     address_hashes: RefCell<AddressMemo>,
@@ -220,13 +220,13 @@ impl SparseState {
         trusted_state: Option<&[[u8; 32]]>,
     ) -> Result<Self, StatelessTrieError> {
         let mut resolver = WitnessResolver::new(&witness.state, trusted_state);
-        let account_root_slot = resolver.authenticate_account_root(pre_state_root)?;
+        let account_root = resolver.authenticate_account_root(pre_state_root)?;
         #[cfg(feature = "premeasure")]
         crate::premeasure::STATE_BUILD.record();
 
         let n = witness.state.len();
         Ok(Self {
-            account_root_slot,
+            account_root,
             storage_roots: RefCell::new(StorageAnchorMap::with_capacity(n / 16)),
             resolver: RefCell::new(resolver),
             address_hashes: RefCell::new(AddressMemo::with_capacity(n / 8)),
@@ -315,8 +315,11 @@ fn lookup_pre_storage_anchor(
     let account: TrieAccount = alloy_rlp::decode_exact(&resolver.entry(leaf_slot)[range])
         .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
     let root = le_words_32(account.storage_root.as_slice());
-    let hint = u64::from(resolver.leaf_storage_root_hint(leaf_slot));
-    Ok((root, hint))
+    let hint = resolver.leaf_storage_root_hint(leaf_slot);
+    if hint != 0 && words_eq(&root, &EMPTY_ROOT_WORDS) {
+        return Err(StatelessTrieError::StatelessStateRootCalculationFailed);
+    }
+    Ok((root, u64::from(hint)))
 }
 
 impl StatelessTrie for SparseState {
@@ -356,8 +359,14 @@ impl StatelessTrie for SparseState {
                 hash_address_words(words, &self.address_hashes)
             }
         };
-        let Some(root_slot) = self.account_root_slot else {
-            return Ok(None);
+        let root_slot = match self.account_root {
+            AccountRoot::Empty => return Ok(None),
+            AccountRoot::Unresolved(root) => {
+                return Err(WitnessDbError::TrieWitness(alloc::format!(
+                    "account root {root} missing from witness"
+                )));
+            }
+            AccountRoot::Resolved(slot) => slot,
         };
         let (account, hint_slot) = {
             let mut resolver = self.resolver.borrow_mut();
@@ -372,6 +381,11 @@ impl StatelessTrie for SparseState {
             }
         };
         let root = le_words_32(account.storage_root.as_slice());
+        if hint_slot != 0 && words_eq(&root, &EMPTY_ROOT_WORDS) {
+            return Err(WitnessDbError::TrieWitness(alloc::format!(
+                "unexpected storage hint {hint_slot} for empty storage root"
+            )));
+        }
         let hashed_words = hashed_address.words();
         let slot_state = self
             .storage_roots
@@ -448,7 +462,22 @@ impl StatelessTrie for SparseState {
         #[cfg(feature = "premeasure")]
         crate::premeasure::EXEC_END.record();
 
-        let account_root_slot = self.account_root_slot;
+        let account_root_slot = match self.account_root {
+            AccountRoot::Empty => None,
+            AccountRoot::Unresolved(root) => {
+                if state.accounts.is_empty() {
+                    #[cfg(feature = "premeasure")]
+                    crate::premeasure::PRE_STATE_HASH.record();
+                    #[cfg(feature = "premeasure")]
+                    crate::premeasure::POST_ROOT.record();
+                    return Ok(root);
+                }
+                return Err(StatelessTrieError::WitnessRevealFailed {
+                    pre_state_root: root,
+                });
+            }
+            AccountRoot::Resolved(slot) => Some(slot),
+        };
         let storage_roots = self.storage_roots.get_mut();
         let resolver = self.resolver.get_mut();
 
@@ -484,40 +513,43 @@ impl StatelessTrie for SparseState {
                     b256_from_le_words(root_words)
                 }
                 Some(storage) => {
-                    let pre_slot = if storage.wiped {
-                        None
+                    if storage.storage.is_empty() {
+                        if storage.wiped {
+                            EMPTY_ROOT_HASH
+                        } else {
+                            let (root_words, _) = lookup_pre_storage_anchor(
+                                account_root_slot,
+                                storage_roots,
+                                resolver,
+                                hashed_address,
+                            )?;
+                            b256_from_le_words(root_words)
+                        }
                     } else {
-                        let (root_words, slot_state) = lookup_pre_storage_anchor(
-                            account_root_slot,
-                            storage_roots,
-                            resolver,
-                            hashed_address,
-                        )?;
-                        if slot_state & VERIFIED_SLOT_BIT != 0 {
-                            Some((slot_state & !VERIFIED_SLOT_BIT) as usize - 1)
-                        } else if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
+                        let pre_slot = if storage.wiped {
                             None
                         } else {
-                            Some(
-                                resolver
-                                    .resolve_storage_root(slot_state as u32, root_words)
-                                    .map_err(|_| {
-                                        StatelessTrieError::StatelessStateRootCalculationFailed
-                                    })?,
-                            )
-                        }
-                    };
+                            let (root_words, slot_state) = lookup_pre_storage_anchor(
+                                account_root_slot,
+                                storage_roots,
+                                resolver,
+                                hashed_address,
+                            )?;
+                            if slot_state & VERIFIED_SLOT_BIT != 0 {
+                                Some((slot_state & !VERIFIED_SLOT_BIT) as usize - 1)
+                            } else if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
+                                None
+                            } else {
+                                Some(
+                                    resolver
+                                        .resolve_storage_root(slot_state as u32, root_words)
+                                        .map_err(|_| {
+                                            StatelessTrieError::StatelessStateRootCalculationFailed
+                                        })?,
+                                )
+                            }
+                        };
 
-                    if storage.storage.is_empty() {
-                        match pre_slot {
-                            None => EMPTY_ROOT_HASH,
-                            Some(s) => resolver
-                                .compute_post_root(Some(s), &[], &[], &mut scratch)
-                                .map_err(|_| {
-                                    StatelessTrieError::StatelessStateRootCalculationFailed
-                                })?,
-                        }
-                    } else {
                         slots_scratch.clear();
                         slots_scratch.extend(storage.storage.iter().map(|(&k, &v)| (k, v)));
                         if slots_scratch.len() > 1 {
@@ -581,5 +613,46 @@ impl StatelessTrie for SparseState {
         #[cfg(feature = "premeasure")]
         crate::premeasure::POST_ROOT.record();
         Ok(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_primitives_traits::Account;
+
+    #[test]
+    fn empty_witness_with_nonempty_root_handles_noop_and_rejects_access() {
+        let pre_state_root = B256::repeat_byte(0x42);
+        let witness = ExecutionWitness::default();
+
+        let (mut noop_state, _) =
+            SparseState::new(&witness, pre_state_root).expect("unresolved root allowed");
+        assert_eq!(
+            noop_state
+                .calculate_state_root(HashedPostState::default())
+                .expect("empty post state returns parent root"),
+            pre_state_root
+        );
+
+        let (mut read_state, _) =
+            SparseState::new(&witness, pre_state_root).expect("unresolved root allowed");
+        assert!(read_state.account(Address::repeat_byte(0x11)).is_err());
+
+        let mut non_empty = HashedPostState::default();
+        non_empty.accounts.insert(
+            keccak256(Address::repeat_byte(0x11)),
+            Some(Account {
+                nonce: 1,
+                balance: U256::from(1u64),
+                bytecode_hash: None,
+            }),
+        );
+        assert!(matches!(
+            read_state.calculate_state_root(non_empty),
+            Err(StatelessTrieError::WitnessRevealFailed {
+                pre_state_root: r
+            }) if r == pre_state_root
+        ));
     }
 }

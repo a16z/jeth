@@ -91,7 +91,6 @@ impl EncodedRef<'_> {
 
 enum BuiltNode<'a> {
     Empty,
-    /// Leaf reusing the authenticated compact HP path slice from the witness.
     RawLeaf {
         compact_path: &'a [u8],
         value: &'a [u8],
@@ -229,7 +228,6 @@ fn write_encoded_ref(dst: &mut [u8], r: EncodedRef<'_>) -> usize {
     }
 }
 
-/// Finalize an RLP node written at `scratch.bytes[..len]` (8-aligned).
 #[inline(always)]
 fn finish_buf_ref<'a>(bytes: &[u8]) -> EncodedRef<'a> {
     if bytes.len() < 32 {
@@ -291,63 +289,94 @@ fn prepend_nibbles(prefix: &Nibbles, tail: &Nibbles) -> Nibbles {
 }
 
 #[inline]
-fn wrap_prefix(prefix: Nibbles, node: BuiltNode<'_>) -> BuiltNode<'_> {
+fn wrap_prefix(prefix: Nibbles, node: BuiltNode<'_>) -> alloy_rlp::Result<BuiltNode<'_>> {
     if prefix.is_empty() {
-        return node;
+        return Ok(node);
     }
     match node {
-        BuiltNode::Empty => BuiltNode::Empty,
+        BuiltNode::Empty => Ok(BuiltNode::Empty),
         BuiltNode::RawLeaf {
             compact_path,
             value,
         } => {
             let path = walk::decode_compact_path(compact_path);
-            BuiltNode::Leaf {
+            if prefix.len() + path.len() > 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Leaf {
                 path: prepend_nibbles(&prefix, &path),
                 value,
-            }
+            })
         }
-        BuiltNode::Leaf { path, value } => BuiltNode::Leaf {
-            path: prepend_nibbles(&prefix, &path),
-            value,
-        },
-        BuiltNode::Extension { path, child } => BuiltNode::Extension {
-            path: prepend_nibbles(&prefix, &path),
-            child,
-        },
-        BuiltNode::Branch(r) => BuiltNode::Extension {
-            path: prefix,
-            child: r,
-        },
+        BuiltNode::Leaf { path, value } => {
+            if prefix.len() + path.len() > 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Leaf {
+                path: prepend_nibbles(&prefix, &path),
+                value,
+            })
+        }
+        BuiltNode::Extension { path, child } => {
+            if prefix.len() + path.len() >= 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Extension {
+                path: prepend_nibbles(&prefix, &path),
+                child,
+            })
+        }
+        BuiltNode::Branch(r) => {
+            if prefix.len() >= 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Extension {
+                path: prefix,
+                child: r,
+            })
+        }
     }
 }
 
 #[inline]
-fn collapse_single_child(nib: u8, child: BuiltNode<'_>) -> BuiltNode<'_> {
+fn collapse_single_child(nib: u8, child: BuiltNode<'_>) -> alloy_rlp::Result<BuiltNode<'_>> {
     match child {
-        BuiltNode::Empty => BuiltNode::Empty,
+        BuiltNode::Empty => Ok(BuiltNode::Empty),
         BuiltNode::RawLeaf {
             compact_path,
             value,
         } => {
             let path = walk::decode_compact_path(compact_path);
-            BuiltNode::Leaf {
+            if path.len() >= 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Leaf {
                 path: prepend_nibble(nib, &path),
                 value,
-            }
+            })
         }
-        BuiltNode::Leaf { path, value } => BuiltNode::Leaf {
-            path: prepend_nibble(nib, &path),
-            value,
-        },
-        BuiltNode::Extension { path, child } => BuiltNode::Extension {
-            path: prepend_nibble(nib, &path),
-            child,
-        },
-        BuiltNode::Branch(r) => BuiltNode::Extension {
+        BuiltNode::Leaf { path, value } => {
+            if path.len() >= 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Leaf {
+                path: prepend_nibble(nib, &path),
+                value,
+            })
+        }
+        BuiltNode::Extension { path, child } => {
+            if path.len() >= 63 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
+            Ok(BuiltNode::Extension {
+                path: prepend_nibble(nib, &path),
+                child,
+            })
+        }
+        BuiltNode::Branch(r) => Ok(BuiltNode::Extension {
             path: Nibbles::from_nibbles_unchecked([nib]),
             child: r,
-        },
+        }),
     }
 }
 
@@ -394,7 +423,7 @@ fn key_nibbles_lcp(key: &B256, depth: usize, path: &Nibbles) -> usize {
 }
 
 fn reconstruct_key(prefix_key: &B256, depth: usize, tail: &Nibbles) -> B256 {
-    debug_assert_eq!(depth + tail.len(), 64);
+    assert_eq!(depth + tail.len(), 64, "MPT: leaf path length mismatch");
     let mut out = [0u8; 32];
     let full_bytes = depth / 2;
     out[..full_bytes].copy_from_slice(&prefix_key[..full_bytes]);
@@ -512,7 +541,6 @@ fn build_from_updates<'a>(
     }
 }
 
-/// Build a fresh subtree from strictly sorted live `(key, value)` pairs.
 fn build_from_entries<'a>(
     entries: &[(B256, &'a [u8])],
     depth: usize,
@@ -583,34 +611,44 @@ fn apply_to_leaf<'a>(
     depth: usize,
     value_buf: &'a [u8],
     scratch: &mut AlignedBuf,
-) -> BuiltNode<'a> {
+) -> alloy_rlp::Result<BuiltNode<'a>> {
+    if depth + walk::compact_path_nibble_len(compact_path) != 64 {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
     if updates.len() == 1 {
         let u = updates[0];
         if walk::match_path(compact_path, &u.key, depth, true).is_some() {
-            return match u.value {
+            return Ok(match u.value {
                 Some((s, e)) => BuiltNode::RawLeaf {
                     compact_path,
                     value: &value_buf[s as usize..e as usize],
                 },
                 None => BuiltNode::Empty,
-            };
+            });
         }
         let Some((s, e)) = u.value else {
-            return BuiltNode::RawLeaf {
+            return Ok(BuiltNode::RawLeaf {
                 compact_path,
                 value: old_val,
-            };
+            });
         };
-        return apply_leaf_split_single(
+        return Ok(apply_leaf_split_single(
             compact_path,
             old_val,
             &u.key,
             &value_buf[s as usize..e as usize],
             depth,
             scratch,
-        );
+        ));
     }
-    apply_leaf_multi(compact_path, old_val, updates, depth, value_buf, scratch)
+    Ok(apply_leaf_multi(
+        compact_path,
+        old_val,
+        updates,
+        depth,
+        value_buf,
+        scratch,
+    ))
 }
 
 #[cold]
@@ -789,11 +827,14 @@ fn apply_to_witness_slot<'a>(
     let info = state.node_info[slot];
     let kind = info >> KIND_SHIFT;
     if kind == KIND_PLAIN_BRANCH {
+        if depth >= 64 {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
         let first_nib = walk::key_nibble(&updates[0].key, depth) as usize;
         let last_nib = walk::key_nibble(&updates[updates.len() - 1].key, depth) as usize;
         if first_nib != last_nib {
             return apply_to_plain_branch_multi(
-                witness, state, slot, info, updates, depth, value_buf, scratch,
+                witness, state, slot, updates, depth, value_buf, scratch,
             );
         }
         let nib = first_nib;
@@ -879,18 +920,16 @@ fn apply_to_witness_slot<'a>(
         let path_len = ((info >> 16) & 0xff) as usize;
         let val_off = (info & 0xffff) as usize;
         let entry = &witness[slot];
-        Ok(apply_to_leaf(
+        apply_to_leaf(
             &entry[path_off..path_off + path_len],
             &entry[val_off..],
             updates,
             depth,
             value_buf,
             scratch,
-        ))
-    } else if kind == KIND_SLOW {
-        apply_to_slow_slot(
-            witness, state, slot, info, updates, depth, value_buf, scratch,
         )
+    } else if kind == KIND_SLOW {
+        apply_to_slow_slot(witness, state, slot, updates, depth, value_buf, scratch)
     } else {
         unreachable!("apply_to_witness_slot requires validated slot")
     }
@@ -918,24 +957,20 @@ fn collapse_plain_branch_to_sibling<'a>(
         s
     };
     let sibling = load_witness_slot_as_built(witness, state, child_slot, digest);
-    Ok(collapse_single_child(only_nib as u8, sibling))
+    collapse_single_child(only_nib as u8, sibling)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Multi-nibble branch update threads witness, state, slot metadata, updates, and scratch."
-)]
 #[inline(never)]
 fn apply_to_plain_branch_multi<'a>(
     witness: &'a [Bytes],
     state: &mut ResolverState,
     slot: usize,
-    mut info: u64,
     updates: &[Update],
     depth: usize,
     value_buf: &'a [u8],
     scratch: &mut AlignedBuf,
 ) -> alloy_rlp::Result<BuiltNode<'a>> {
+    let mut info = state.node_info[slot];
     let present_mask = plain_branch_present_mask(info);
     let payload_off = plain_branch_payload_off(info);
     let entry = &witness[slot];
@@ -1034,7 +1069,7 @@ fn apply_to_plain_branch_multi<'a>(
         0 => Ok(BuiltNode::Empty),
         1 => {
             if let Some((only_nib, _, only_node)) = first_updated {
-                return Ok(collapse_single_child(only_nib, only_node));
+                return collapse_single_child(only_nib, only_node);
             }
             let only_nib = remaining_untouched.trailing_zeros() as usize;
             collapse_plain_branch_to_sibling(witness, state, slot, info, only_nib)
@@ -1060,28 +1095,24 @@ fn apply_to_plain_branch_multi<'a>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Slow-slot dispatch handles rare extension and inline-branch witness nodes out of line."
-)]
 #[cold]
 #[inline(never)]
 fn apply_to_slow_slot<'a>(
     witness: &'a [Bytes],
     state: &mut ResolverState,
     slot: usize,
-    info: u64,
     updates: &[Update],
     depth: usize,
     value_buf: &'a [u8],
     scratch: &mut AlignedBuf,
 ) -> alloy_rlp::Result<BuiltNode<'a>> {
-    let idx = (info & 0xffff_ffff) as usize;
+    let info = state.node_info[slot];
     if (info & SLOW_INLINE_BRANCH_BIT) != 0 {
         return apply_to_inline_witness_branch(
-            witness, state, slot, idx, updates, depth, value_buf, scratch,
+            witness, state, slot, updates, depth, value_buf, scratch,
         );
     }
+    let idx = (info & 0xffff_ffff) as usize;
     let ext = state.exts[idx];
     let entry = &witness[slot];
     let ext_path = walk::decode_compact_path(
@@ -1098,17 +1129,25 @@ fn apply_to_slow_slot<'a>(
     apply_to_extension(
         witness,
         state,
-        ext_path,
-        ExtChildSource::WitnessExt {
-            slot,
-            e_idx: idx,
-            child_ref,
+        ExtNode {
+            path: ext_path,
+            child: ExtChildSource::WitnessExt {
+                slot,
+                e_idx: idx,
+                child_ref,
+            },
         },
         updates,
         depth,
         value_buf,
         scratch,
     )
+}
+
+#[derive(Clone, Copy)]
+struct ExtNode<'a> {
+    path: Nibbles,
+    child: ExtChildSource<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -1161,15 +1200,8 @@ impl<'a> ExtChildSource<'a> {
                 } else {
                     let off = ext.child_off as usize;
                     let len = (tag & !TAG_INLINE_FLAG) as usize;
-                    apply_to_inline(
-                        witness,
-                        state,
-                        &witness[slot][off..off + len],
-                        updates,
-                        depth,
-                        value_buf,
-                        scratch,
-                    )
+                    let span = &witness[slot][off..off + len];
+                    apply_to_inline(witness, state, span, updates, depth, value_buf, scratch)
                 }
             }
             Self::InlineChild { child, .. } => match child {
@@ -1179,7 +1211,7 @@ impl<'a> ExtChildSource<'a> {
                 }
                 InlineChild::Digest(item) => {
                     let digest = le_words_32(&item[1..]);
-                    let child_slot = state.resolve_by_digest(witness, digest)?;
+                    let child_slot = state.resolve_ext_by_digest(witness, digest)?;
                     apply_to_witness_slot(
                         witness, state, child_slot, updates, depth, value_buf, scratch,
                     )
@@ -1189,23 +1221,25 @@ impl<'a> ExtChildSource<'a> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Extension update threads immutable witness, mutable cache, path slice, updates, and scratch."
-)]
 #[cold]
 #[inline(never)]
 fn apply_to_extension<'a>(
     witness: &'a [Bytes],
     state: &mut ResolverState,
-    ext_path: Nibbles,
-    child_src: ExtChildSource<'a>,
+    ext: ExtNode<'a>,
     updates: &[Update],
     depth: usize,
     value_buf: &'a [u8],
     scratch: &mut AlignedBuf,
 ) -> alloy_rlp::Result<BuiltNode<'a>> {
+    let ExtNode {
+        path: ext_path,
+        child: child_src,
+    } = ext;
     let ext_len = ext_path.len();
+    if depth + ext_len >= 64 {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
     let mut lo = 0usize;
     while lo < updates.len() && cmp_key_with_nibbles(&updates[lo].key, depth, &ext_path).is_lt() {
         lo += 1;
@@ -1236,7 +1270,7 @@ fn apply_to_extension<'a>(
             value_buf,
             scratch,
         )?;
-        return Ok(wrap_prefix(ext_path, child_res));
+        return wrap_prefix(ext_path, child_res);
     }
 
     let mut split_pos = ext_len;
@@ -1304,8 +1338,10 @@ fn apply_to_extension<'a>(
                 apply_to_extension(
                     witness,
                     state,
-                    tail,
-                    child_src,
+                    ExtNode {
+                        path: tail,
+                        child: child_src,
+                    },
                     &active[start..end],
                     branch_depth + 1,
                     value_buf,
@@ -1335,7 +1371,7 @@ fn apply_to_extension<'a>(
 
     let branch_or_collapsed = match (non_empty, first_node) {
         (0, _) => BuiltNode::Empty,
-        (1, Some((only_nib, only_node))) => collapse_single_child(only_nib, only_node),
+        (1, Some((only_nib, only_node))) => collapse_single_child(only_nib, only_node)?,
         _ => {
             let mut payload_len = 17usize;
             for (nib, slot) in slots.iter().enumerate() {
@@ -1360,7 +1396,7 @@ fn apply_to_extension<'a>(
             BuiltNode::Branch(finish_buf_ref(&scratch.bytes[..pos]))
         }
     };
-    Ok(wrap_prefix(common, branch_or_collapsed))
+    wrap_prefix(common, branch_or_collapsed)
 }
 
 fn load_witness_slot_as_built<'a>(
@@ -1434,22 +1470,21 @@ fn load_inline_as_built(span: &[u8]) -> alloy_rlp::Result<BuiltNode<'_>> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Inline-branch update threads witness, resolver state, slot indices, updates, and scratch."
-)]
 #[cold]
 #[inline(never)]
 fn apply_to_inline_witness_branch<'a>(
     witness: &'a [Bytes],
     state: &mut ResolverState,
     slot: usize,
-    b_idx: usize,
     updates: &[Update],
     depth: usize,
     value_buf: &'a [u8],
     scratch: &mut AlignedBuf,
 ) -> alloy_rlp::Result<BuiltNode<'a>> {
+    if depth >= 64 {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    let b_idx = (state.node_info[slot] & 0xffff_ffff) as usize;
     let entry = &witness[slot];
     let payload_off = state.inline_branches[b_idx].offsets[0] as usize;
     let mut untouched_mask = 0u16;
@@ -1566,7 +1601,7 @@ fn apply_to_inline_witness_branch<'a>(
         0 => Ok(BuiltNode::Empty),
         1 => {
             if let Some((only_nib, _, only_node)) = first_updated {
-                return Ok(collapse_single_child(only_nib, only_node));
+                return collapse_single_child(only_nib, only_node);
             }
             let only_nib = untouched_mask.trailing_zeros() as usize;
             let tag = state.inline_branches[b_idx].tags[only_nib];
@@ -1585,7 +1620,7 @@ fn apply_to_inline_witness_branch<'a>(
                 };
                 load_witness_slot_as_built(witness, state, child_slot, digest)
             };
-            Ok(collapse_single_child(only_nib as u8, sibling_built))
+            collapse_single_child(only_nib as u8, sibling_built)
         }
         _ => {
             if let Some((_, fidx, fnode)) = first_updated.take() {
@@ -1623,14 +1658,7 @@ fn apply_to_inline<'a>(
         InlineNode::Leaf {
             compact_path,
             value,
-        } => Ok(apply_to_leaf(
-            compact_path,
-            value,
-            updates,
-            depth,
-            value_buf,
-            scratch,
-        )),
+        } => apply_to_leaf(compact_path, value, updates, depth, value_buf, scratch),
         InlineNode::Extension {
             compact_path,
             child,
@@ -1644,8 +1672,10 @@ fn apply_to_inline<'a>(
             apply_to_extension(
                 witness,
                 state,
-                ext_path,
-                ExtChildSource::InlineChild { child, child_ref },
+                ExtNode {
+                    path: ext_path,
+                    child: ExtChildSource::InlineChild { child, child_ref },
+                },
                 updates,
                 depth,
                 value_buf,
@@ -1653,6 +1683,9 @@ fn apply_to_inline<'a>(
             )
         }
         InlineNode::Branch { children } => {
+            if depth >= 64 {
+                return Err(alloy_rlp::Error::UnexpectedLength);
+            }
             let mut untouched_mask = 0u16;
             for (nib, child) in children.iter().enumerate() {
                 if !matches!(child, InlineChild::Empty) {
@@ -1715,7 +1748,7 @@ fn apply_to_inline<'a>(
                 0 => Ok(BuiltNode::Empty),
                 1 => {
                     if let Some((only_nib, only_node)) = first_updated {
-                        return Ok(collapse_single_child(only_nib, only_node));
+                        return collapse_single_child(only_nib, only_node);
                     }
                     let only_nib = untouched_mask.trailing_zeros() as usize;
                     let sibling_built = match children[only_nib] {
@@ -1727,7 +1760,7 @@ fn apply_to_inline<'a>(
                             load_witness_slot_as_built(witness, state, child_slot, digest)
                         }
                     };
-                    Ok(collapse_single_child(only_nib as u8, sibling_built))
+                    collapse_single_child(only_nib as u8, sibling_built)
                 }
                 _ => {
                     if let Some((fnib, fnode)) = first_updated.take() {
@@ -1785,10 +1818,27 @@ fn apply_to_inline<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resolver::WitnessResolver;
+    use crate::resolver::{AccountRoot, WitnessResolver};
     use alloc::{collections::BTreeMap, vec, vec::Vec};
     use alloy_primitives::keccak256;
+    use alloy_rlp::Header;
     use alloy_trie::{proof::ProofRetainer, HashBuilder};
+
+    fn rlp_str(bytes: &[u8]) -> Vec<u8> {
+        alloy_rlp::encode(bytes)
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = items.concat();
+        let mut out = Vec::new();
+        Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    }
 
     fn alloy_root_and_witness(entries: &BTreeMap<B256, Vec<u8>>) -> (B256, Vec<Bytes>) {
         if entries.is_empty() {
@@ -1815,9 +1865,14 @@ mod tests {
     ) {
         let (pre_root, witness) = alloy_root_and_witness(initial);
         let mut resolver = WitnessResolver::new(&witness, None);
-        let root_slot = resolver
+        let root_slot = match resolver
             .authenticate_account_root(pre_root)
-            .expect("valid witness root");
+            .expect("valid witness root")
+        {
+            AccountRoot::Empty => None,
+            AccountRoot::Resolved(s) => Some(s),
+            AccountRoot::Unresolved(_) => panic!("complete witness must resolve root"),
+        };
 
         for (k, v) in initial {
             let got = root_slot.and_then(|s| {
@@ -1873,7 +1928,6 @@ mod tests {
     fn post_root_matches_alloy_trie_across_inline_and_collapse_cases() {
         let k1 = pref_key(&[0xab, 0xcd], 1);
         let k2 = pref_key(&[0xab, 0xce], 2);
-        let k3 = pref_key(&[0xab, 0x01], 3);
         let k4 = pref_key(&[0x10], 4);
         let short_a = vec![0x01];
         let short_b = vec![0x82, 0x11, 0x22];
@@ -1895,15 +1949,26 @@ mod tests {
         assert_mutations_match_alloy(&single, &[(k2, Some(short_a.clone()))]);
         assert_mutations_match_alloy(&single, &[(k4, Some(short_b.clone()))]);
 
-        let inline_trie = BTreeMap::from([
-            (k1, short_a.clone()),
-            (k2, short_b.clone()),
-            (k3, vec![0x05]),
-        ]);
-        assert_mutations_match_alloy(&inline_trie, &[(k1, Some(vec![0x09]))]);
-        assert_mutations_match_alloy(&inline_trie, &[(k1, None), (k2, None)]);
-        assert_mutations_match_alloy(&inline_trie, &[(k1, None), (k2, None), (k3, None)]);
-        assert_mutations_match_alloy(&inline_trie, &[(k3, None), (k4, Some(long_a.clone()))]);
+        let in1 = pref_key(&[0xab; 31], 0x10);
+        let in2 = pref_key(&[0xab; 31], 0x11);
+        let in3 = pref_key(&[0xab; 31], 0x12);
+        let inline_trie =
+            BTreeMap::from([(in1, short_a.clone()), (in2, vec![0x02]), (in3, vec![0x05])]);
+        let (_, inline_witness) = alloy_root_and_witness(&inline_trie);
+        assert!(
+            inline_witness.iter().any(|entry| matches!(
+                walk::parse_entry_slow(entry),
+                Ok(walk::ParsedEntry::Branch(b)) if b.tags.iter().any(|&t| (t & TAG_INLINE_FLAG) != 0)
+            ) || matches!(
+                walk::parse_entry_slow(entry),
+                Ok(walk::ParsedEntry::Extension(e)) if (e.child_tag & TAG_INLINE_FLAG) != 0
+            )),
+            "fixture must produce an inline child node (< 32 bytes)"
+        );
+        assert_mutations_match_alloy(&inline_trie, &[(in1, Some(vec![0x09]))]);
+        assert_mutations_match_alloy(&inline_trie, &[(in1, None), (in2, None)]);
+        assert_mutations_match_alloy(&inline_trie, &[(in1, None), (in2, None), (in3, None)]);
+        assert_mutations_match_alloy(&inline_trie, &[(in3, None), (k4, Some(long_a.clone()))]);
 
         let hashed_trie = BTreeMap::from([
             (k1, long_a.clone()),
@@ -1967,5 +2032,272 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rejects_leaf_path_length_mismatch() {
+        let k = pref_key(&[0x12], 0x01);
+        let l = pref_key(&[0x12], 0x02);
+        assert!(k < l);
+
+        let mut overlong_hp = Vec::with_capacity(33);
+        overlong_hp.push(0x20);
+        for j in 0..31 {
+            let hi = walk::key_nibble(&k, 1 + 2 * j);
+            let lo = walk::key_nibble(&k, 2 + 2 * j);
+            overlong_hp.push((hi << 4) | lo);
+        }
+        overlong_hp.push((walk::key_nibble(&k, 63) << 4) | 0x5);
+        let overlong_leaf = Bytes::from(rlp_list(&[rlp_str(&overlong_hp), rlp_str(&[0xaa; 40])]));
+
+        let short_hp = vec![0x30 | walk::key_nibble(&k, 1), k.as_slice()[1]];
+        let short_leaf_hashed = Bytes::from(rlp_list(&[rlp_str(&short_hp), rlp_str(&[0xaa; 40])]));
+        let short_leaf_inline = rlp_list(&[rlp_str(&short_hp), rlp_str(&[0x01])]);
+        assert!(short_leaf_inline.len() < 32);
+
+        let other_key = pref_key(&[0x23], 0x99);
+        let mut other_hp = Vec::with_capacity(32);
+        other_hp.push(0x30 | walk::key_nibble(&other_key, 1));
+        other_hp.extend_from_slice(&other_key.as_slice()[1..]);
+        let other_leaf = Bytes::from(rlp_list(&[rlp_str(&other_hp), rlp_str(&[0xbb; 40])]));
+
+        let val_buf = [[0xccu8; 40], [0xddu8; 40]].concat();
+        let single_insert = [Update {
+            key: k,
+            value: Some((0, 40)),
+        }];
+        let multi_insert = [
+            Update {
+                key: k,
+                value: Some((0, 40)),
+            },
+            Update {
+                key: l,
+                value: Some((40, 80)),
+            },
+        ];
+
+        for (bad_child, extra_node) in [
+            (
+                rlp_str(keccak256(&overlong_leaf).as_slice()),
+                Some(overlong_leaf.clone()),
+            ),
+            (
+                rlp_str(keccak256(&short_leaf_hashed).as_slice()),
+                Some(short_leaf_hashed.clone()),
+            ),
+            (short_leaf_inline, None),
+        ] {
+            let mut branch_items = vec![vec![EMPTY_STRING_CODE]; 17];
+            branch_items[1] = bad_child;
+            branch_items[2] = rlp_str(keccak256(&other_leaf).as_slice());
+            let root_branch = Bytes::from(rlp_list(&branch_items));
+            let pre_root = keccak256(&root_branch);
+            let mut witness = vec![root_branch, other_leaf.clone()];
+            if let Some(node) = extra_node {
+                witness.push(node);
+            }
+
+            for updates in [&single_insert[..], &multi_insert[..]] {
+                let mut resolver = WitnessResolver::new(&witness, None);
+                let AccountRoot::Resolved(root_slot) =
+                    resolver.authenticate_account_root(pre_root).unwrap()
+                else {
+                    panic!("expected resolved root");
+                };
+                assert_eq!(resolver.walk_from_slot(root_slot, &k).unwrap(), None);
+                let mut scratch = AlignedBuf::new();
+                let res =
+                    resolver.compute_post_root(Some(root_slot), updates, &val_buf, &mut scratch);
+                assert!(res.is_err(), "bad leaf length must fail in release");
+            }
+        }
+
+        // Inline overlong leaf (< 32 B) at depth 61: 4-nibble path gives depth + len = 65 != 64.
+        let deep_k = pref_key(&[0xab; 30], 0x01);
+        let deep_l = pref_key(&[0xab; 30], 0x02);
+        let mut ext_hp = Vec::with_capacity(31);
+        ext_hp.push(0x00);
+        ext_hp.extend_from_slice(&[0xab; 30]);
+        let inline_overlong = rlp_list(&[rlp_str(&[0x20, 0x00, 0x15]), rlp_str(&[0x01])]);
+        assert!(inline_overlong.len() < 32);
+        let inline_sibling = rlp_list(&[rlp_str(&[0x30, 0x09]), rlp_str(&[0x02])]);
+        assert!(inline_sibling.len() < 32);
+        let mut deep_branch_items = vec![vec![EMPTY_STRING_CODE]; 17];
+        deep_branch_items[0] = inline_overlong;
+        deep_branch_items[1] = inline_sibling;
+        let deep_branch = Bytes::from(rlp_list(&deep_branch_items));
+        let deep_ext = Bytes::from(rlp_list(&[
+            rlp_str(&ext_hp),
+            rlp_str(keccak256(&deep_branch).as_slice()),
+        ]));
+        let deep_root = keccak256(&deep_ext);
+        let deep_witness = vec![deep_ext, deep_branch];
+        let deep_single = [Update {
+            key: deep_k,
+            value: Some((0, 40)),
+        }];
+        let deep_multi = [
+            Update {
+                key: deep_k,
+                value: Some((0, 40)),
+            },
+            Update {
+                key: deep_l,
+                value: Some((40, 80)),
+            },
+        ];
+        for updates in [&deep_single[..], &deep_multi[..]] {
+            let mut resolver = WitnessResolver::new(&deep_witness, None);
+            let AccountRoot::Resolved(root_slot) =
+                resolver.authenticate_account_root(deep_root).unwrap()
+            else {
+                panic!("expected resolved root");
+            };
+            assert_eq!(resolver.walk_from_slot(root_slot, &deep_k).unwrap(), None);
+            let mut scratch = AlignedBuf::new();
+            let res = resolver.compute_post_root(Some(root_slot), updates, &val_buf, &mut scratch);
+            assert!(res.is_err(), "inline overlong leaf must fail in release");
+        }
+    }
+
+    #[test]
+    fn rejects_non_branch_extension_child() {
+        let k = pref_key(&[0x12], 0x01);
+        let mut tail_hp = Vec::with_capacity(32);
+        tail_hp.push(0x30 | walk::key_nibble(&k, 1));
+        tail_hp.extend_from_slice(&k.as_slice()[1..]);
+        let leaf_node = Bytes::from(rlp_list(&[rlp_str(&tail_hp), rlp_str(&[0xaa; 40])]));
+        let leaf_hash = keccak256(&leaf_node);
+
+        let other_key = pref_key(&[0x13], 0x02);
+        let mut other_hp = Vec::with_capacity(32);
+        other_hp.push(0x30 | walk::key_nibble(&other_key, 1));
+        other_hp.extend_from_slice(&other_key.as_slice()[1..]);
+        let other_leaf = Bytes::from(rlp_list(&[rlp_str(&other_hp), rlp_str(&[0xbb; 40])]));
+
+        let mut valid_branch_items = vec![vec![EMPTY_STRING_CODE]; 17];
+        valid_branch_items[2] = rlp_str(leaf_hash.as_slice());
+        valid_branch_items[3] = rlp_str(keccak256(&other_leaf).as_slice());
+        let valid_branch = Bytes::from(rlp_list(&valid_branch_items));
+        let inner_ext = Bytes::from(rlp_list(&[
+            rlp_str(&[0x12]),
+            rlp_str(keccak256(&valid_branch).as_slice()),
+        ]));
+        let inner_ext_hash = keccak256(&inner_ext);
+
+        let ext_to_leaf = Bytes::from(rlp_list(&[rlp_str(&[0x11]), rlp_str(leaf_hash.as_slice())]));
+        let ext_to_ext = Bytes::from(rlp_list(&[
+            rlp_str(&[0x11]),
+            rlp_str(inner_ext_hash.as_slice()),
+        ]));
+
+        let val_buf = [0xccu8; 40];
+        let updates = [Update {
+            key: k,
+            value: Some((0, 40)),
+        }];
+
+        for (bad_ext, target_node, extra) in [
+            (ext_to_leaf.clone(), leaf_node.clone(), None),
+            (
+                ext_to_ext.clone(),
+                inner_ext.clone(),
+                Some((valid_branch.clone(), other_leaf.clone())),
+            ),
+        ] {
+            let pre_root = keccak256(&bad_ext);
+            let mut witness = vec![bad_ext.clone(), target_node.clone()];
+            if let Some((b, o)) = &extra {
+                witness.push(b.clone());
+                witness.push(o.clone());
+            }
+
+            let mut resolver = WitnessResolver::new(&witness, None);
+            let AccountRoot::Resolved(root_slot) =
+                resolver.authenticate_account_root(pre_root).unwrap()
+            else {
+                panic!("expected resolved root");
+            };
+            assert!(resolver.walk_from_slot(root_slot, &k).is_err());
+            let mut scratch = AlignedBuf::new();
+            assert!(resolver
+                .compute_post_root(Some(root_slot), &updates, &val_buf, &mut scratch)
+                .is_err());
+
+            let mut root_items = vec![vec![EMPTY_STRING_CODE]; 17];
+            root_items[0] = rlp_str(keccak256(&target_node).as_slice());
+            root_items[1] = rlp_str(keccak256(&bad_ext).as_slice());
+            let top_branch = Bytes::from(rlp_list(&root_items));
+            let top_root = keccak256(&top_branch);
+            let mut warm_witness = vec![top_branch, bad_ext, target_node];
+            if let Some((b, o)) = extra {
+                warm_witness.push(b);
+                warm_witness.push(o);
+            }
+            let mut resolver = WitnessResolver::new(&warm_witness, None);
+            let AccountRoot::Resolved(top_slot) =
+                resolver.authenticate_account_root(top_root).unwrap()
+            else {
+                panic!("expected resolved root");
+            };
+            let warm_key = pref_key(&[0x00], 0x00);
+            let _ = resolver.walk_from_slot(top_slot, &warm_key);
+            let bad_key = pref_key(&[0x11, 0x20], 0x01);
+            assert!(resolver.walk_from_slot(top_slot, &bad_key).is_err());
+            let bad_updates = [Update {
+                key: bad_key,
+                value: Some((0, 40)),
+            }];
+            let mut scratch = AlignedBuf::new();
+            assert!(resolver
+                .compute_post_root(Some(top_slot), &bad_updates, &val_buf, &mut scratch)
+                .is_err());
+        }
+
+        let inline_leaf = rlp_list(&[rlp_str(&[0x31, 0x23]), rlp_str(&[0x01])]);
+        let inline_ext_to_leaf = rlp_list(&[rlp_str(&[0x11]), inline_leaf]);
+        assert!(inline_ext_to_leaf.len() < 32);
+        let mut inline_top = vec![vec![EMPTY_STRING_CODE]; 17];
+        inline_top[0] = rlp_str(keccak256(&other_leaf).as_slice());
+        inline_top[1] = inline_ext_to_leaf;
+        let top_branch = Bytes::from(rlp_list(&inline_top));
+        let top_root = keccak256(&top_branch);
+        let witness = vec![top_branch, other_leaf];
+        let mut resolver = WitnessResolver::new(&witness, None);
+        assert!(resolver.authenticate_account_root(top_root).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "MPT: unresolved node access")]
+    fn two_child_deletion_rejects_missing_untouched_sibling() {
+        let k_a = pref_key(&[0x10], 1);
+        let k_b = pref_key(&[0x20], 2);
+        let initial = BTreeMap::from([(k_a, vec![0xaa; 40]), (k_b, vec![0xbb; 40])]);
+        let (pre_root, full_witness) = alloy_root_and_witness(&initial);
+
+        let mut hp_b = Vec::with_capacity(32);
+        hp_b.push(0x30 | walk::key_nibble(&k_b, 1));
+        hp_b.extend_from_slice(&k_b.as_slice()[1..]);
+        let leaf_b_bytes = rlp_list(&[rlp_str(&hp_b), rlp_str(&[0xbb; 40])]);
+        let leaf_b_hash = keccak256(&leaf_b_bytes);
+        let pruned_witness: Vec<Bytes> = full_witness
+            .into_iter()
+            .filter(|n| keccak256(n) != leaf_b_hash)
+            .collect();
+        assert_eq!(pruned_witness.len(), 2);
+
+        let mut resolver = WitnessResolver::new(&pruned_witness, None);
+        let AccountRoot::Resolved(root_slot) =
+            resolver.authenticate_account_root(pre_root).unwrap()
+        else {
+            panic!("expected resolved root");
+        };
+        let updates = [Update {
+            key: k_a,
+            value: None,
+        }];
+        let mut scratch = AlignedBuf::new();
+        let _ = resolver.compute_post_root(Some(root_slot), &updates, &[], &mut scratch);
     }
 }

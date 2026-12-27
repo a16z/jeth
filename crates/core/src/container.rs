@@ -136,9 +136,11 @@ impl TrieIndex {
     }
 }
 
-/// Binds a parsed [`TrieIndex`] to the exact `witness.state` slice addresses
-/// produced by [`ContainerReader::read`] so stale or mutated witnesses never
-/// reuse an unrelated index.
+/// Samples `len` and the first, middle, and last `witness.state` slice
+/// addresses and lengths to match a stashed [`TrieIndex`] to the view decoded
+/// by [`ContainerReader::read`]. Soundness never depends on this fingerprint:
+/// every visited slot is verified against its parent digest with Keccak-256,
+/// and a mismatch falls back to legacy lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StateFingerprint {
     len: usize,
@@ -206,21 +208,22 @@ impl StateFingerprint {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 mod handoff {
     use super::{StateFingerprint, TrieIndex};
 
     static mut PENDING: Option<(StateFingerprint, TrieIndex)> = None;
 
     pub(super) fn stash(fp: StateFingerprint, index: TrieIndex) {
-        // SAFETY: riscv64 guests are single-hart with no interrupts or threads.
+        // SAFETY: bare-metal riscv64 guests (`target_os = "none"`) are single-hart
+        // with no interrupts or threads.
         unsafe {
             *core::ptr::addr_of_mut!(PENDING) = Some((fp, index));
         }
     }
 
     pub(crate) fn take(fp: StateFingerprint) -> Option<TrieIndex> {
-        // SAFETY: single-hart guest; takes ownership once when fingerprints match.
+        // SAFETY: bare-metal single-hart guest; takes ownership once when fingerprints match.
         unsafe {
             let slot = &mut *core::ptr::addr_of_mut!(PENDING);
             match slot {
@@ -231,7 +234,7 @@ mod handoff {
     }
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
 mod handoff {
     use super::{StateFingerprint, TrieIndex};
     use alloc::vec::Vec;
@@ -305,6 +308,7 @@ pub enum ContainerError {
     InvalidCount,
     InvalidBlockRlp,
     InvalidLibrary,
+    InvalidTrieIndex,
     TooLarge,
 }
 
@@ -321,6 +325,7 @@ impl fmt::Display for ContainerError {
             Self::InvalidCount => "invalid JEF count",
             Self::InvalidBlockRlp => "invalid block RLP",
             Self::InvalidLibrary => "JEF code-library id does not match the guest",
+            Self::InvalidTrieIndex => "invalid JEF trie index",
             Self::TooLarge => "JEF input exceeds v1 limits",
         })
     }
@@ -757,6 +762,16 @@ pub(crate) fn validate_trie_index(
 }
 
 #[cfg(feature = "std")]
+pub(crate) struct ContainerSections<'a> {
+    pub(crate) block_rlp: &'a [u8],
+    pub(crate) signers: &'a [crate::UncompressedPublicKey],
+    pub(crate) state: &'a [Bytes],
+    pub(crate) codes: &'a [Bytes],
+    pub(crate) headers: &'a [Bytes],
+    pub(crate) trie_index: Option<&'a TrieIndex>,
+}
+
+#[cfg(feature = "std")]
 pub struct ContainerWriter;
 
 #[cfg(feature = "std")]
@@ -768,51 +783,33 @@ impl ContainerWriter {
         stream_start: u64,
         library_id_lo: u64,
     ) -> Result<Vec<u8>, ContainerError> {
-        match build_trie_index(block_rlp, witness) {
-            Some((reordered_state, index)) => write_container_body(
+        let (reordered_state, index) = build_trie_index(block_rlp, witness)?;
+        write_container_body(
+            ContainerSections {
                 block_rlp,
                 signers,
-                &reordered_state,
-                &witness.codes,
-                &witness.headers,
-                Some(&index),
-                stream_start,
-                library_id_lo,
-            ),
-            None => write_container_body(
-                block_rlp,
-                signers,
-                &witness.state,
-                &witness.codes,
-                &witness.headers,
-                None,
-                stream_start,
-                library_id_lo,
-            ),
-        }
+                state: &reordered_state,
+                codes: &witness.codes,
+                headers: &witness.headers,
+                trie_index: Some(&index),
+            },
+            stream_start,
+            library_id_lo,
+        )
     }
 }
 
 #[cfg(feature = "std")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Container serialization takes each JEF section explicitly."
-)]
 pub(crate) fn write_container_body(
-    block_rlp: &[u8],
-    signers: &[crate::UncompressedPublicKey],
-    state: &[Bytes],
-    codes: &[Bytes],
-    headers: &[Bytes],
-    trie_index: Option<&TrieIndex>,
+    sections: ContainerSections<'_>,
     stream_start: u64,
     library_id_lo: u64,
 ) -> Result<Vec<u8>, ContainerError> {
-    let state_count = count_u32(state.len())?;
-    let code_count = count_u32(codes.len())?;
-    let header_count = count_u32(headers.len())?;
-    let signer_count = count_u32(signers.len())?;
-    let flags = if trie_index.is_some() {
+    let state_count = count_u32(sections.state.len())?;
+    let code_count = count_u32(sections.codes.len())?;
+    let header_count = count_u32(sections.headers.len())?;
+    let signer_count = count_u32(sections.signers.len())?;
+    let flags = if sections.trie_index.is_some() {
         FLAG_TRIE_INDEX
     } else {
         FLAGS
@@ -820,27 +817,27 @@ pub(crate) fn write_container_body(
 
     let mut body = vec![0; HEADER_SIZE];
     body.extend_from_slice(
-        &u64::try_from(block_rlp.len())
+        &u64::try_from(sections.block_rlp.len())
             .map_err(|_| ContainerError::TooLarge)?
             .to_le_bytes(),
     );
-    body.extend_from_slice(block_rlp);
+    body.extend_from_slice(sections.block_rlp);
     align_body(&mut body);
 
-    for signer in signers {
+    for signer in sections.signers {
         body.extend_from_slice(&signer.0);
         body.resize(body.len() + SIGNER_SIZE - signer.0.len(), 0);
     }
-    for record in state {
+    for record in sections.state {
         write_record(&mut body, record)?;
     }
-    for record in codes {
+    for record in sections.codes {
         write_record(&mut body, record)?;
     }
-    for record in headers {
+    for record in sections.headers {
         write_record(&mut body, record)?;
     }
-    if let Some(index) = trie_index {
+    if let Some(index) = sections.trie_index {
         write_trie_index(&mut body, index)?;
     }
 
@@ -890,14 +887,14 @@ fn write_trie_index(body: &mut Vec<u8>, index: &TrieIndex) -> Result<(), Contain
 /// Build a BFS-ordered flat witness and child-slot index rooted at the parent
 /// header's `state_root` and every reachable account's `storage_root`.
 ///
-/// Returns `None` when the inputs are not a valid indexed block witness (e.g.
-/// empty state, unit-test stub block, or malformed witness node), letting the
-/// caller fall back to the legacy format (`FLAGS = 0`).
+/// An empty witness produces an explicit empty index (`account_root_slot = 0`).
+/// Malformed block RLP, missing parent headers or root nodes, or malformed
+/// reachable RLP nodes fail packing rather than falling back to legacy framing.
 #[cfg(feature = "std")]
 pub(crate) fn build_trie_index(
     block_rlp: &[u8],
     witness: &crate::ExecutionWitness,
-) -> Option<(Vec<Bytes>, TrieIndex)> {
+) -> Result<(Vec<Bytes>, TrieIndex), ContainerError> {
     use crate::walk::{parse_entry_for_index, IndexedEntry};
     use alloc::collections::VecDeque;
     use alloy_consensus::Header;
@@ -906,22 +903,38 @@ pub(crate) fn build_trie_index(
     use reth_ethereum_primitives::Block;
 
     if witness.state.is_empty() {
-        return None;
+        return Ok((
+            Vec::new(),
+            TrieIndex {
+                account_root_slot: 0,
+                node_meta: Vec::new(),
+                edges: Vec::new(),
+            },
+        ));
     }
-    let block: Block = alloy_rlp::decode_exact(block_rlp).ok()?;
+    let block: Block =
+        alloy_rlp::decode_exact(block_rlp).map_err(|_| ContainerError::InvalidBlockRlp)?;
     let mut parent_state_root = None;
     for raw_header in &witness.headers {
         if keccak256(raw_header) == block.header.parent_hash {
-            let header: Header = alloy_rlp::decode_exact(raw_header).ok()?;
+            let header: Header = alloy_rlp::decode_exact(raw_header)
+                .map_err(|_| ContainerError::InvalidTrieIndex)?;
             if header.number + 1 == block.header.number {
                 parent_state_root = Some(header.state_root);
                 break;
             }
         }
     }
-    let parent_state_root = parent_state_root?;
+    let parent_state_root = parent_state_root.ok_or(ContainerError::InvalidTrieIndex)?;
     if parent_state_root == EMPTY_ROOT_HASH {
-        return None;
+        return Ok((
+            Vec::new(),
+            TrieIndex {
+                account_root_slot: 0,
+                node_meta: Vec::new(),
+                edges: Vec::new(),
+            },
+        ));
     }
 
     let mut digest_to_raw: B256Map<usize> =
@@ -929,7 +942,9 @@ pub(crate) fn build_trie_index(
     for (idx, raw) in witness.state.iter().enumerate() {
         digest_to_raw.insert(keccak256(raw), idx);
     }
-    let &root_raw = digest_to_raw.get(&parent_state_root)?;
+    let &root_raw = digest_to_raw
+        .get(&parent_state_root)
+        .ok_or(ContainerError::InvalidTrieIndex)?;
 
     let mut reordered: Vec<Bytes> = Vec::with_capacity(witness.state.len());
     let mut digest_to_slot: B256Map<u32> =
@@ -947,24 +962,26 @@ pub(crate) fn build_trie_index(
                       reordered: &mut Vec<Bytes>,
                       digest_to_slot: &mut B256Map<u32>,
                       queue: &mut VecDeque<(usize, bool)>|
-     -> Option<u32> {
-        let &raw_idx = digest_to_raw.get(&digest)?;
+     -> Result<Option<u32>, ContainerError> {
+        let Some(&raw_idx) = digest_to_raw.get(&digest) else {
+            return Ok(None);
+        };
         if let Some(&existing) = digest_to_slot.get(&digest) {
-            return Some(existing);
+            return Ok(Some(existing));
         }
-        let slot = u32::try_from(reordered.len()).ok()?;
+        let slot = count_u32(reordered.len())?;
         reordered.push(witness.state[raw_idx].clone());
         digest_to_slot.insert(digest, slot);
         queue.push_back((slot as usize, is_account));
-        Some(slot)
+        Ok(Some(slot))
     };
 
     while let Some((slot, is_account)) = queue.pop_front() {
         debug_assert_eq!(slot, node_meta.len());
         let entry = reordered[slot].clone();
-        match parse_entry_for_index(&entry).ok()? {
+        match parse_entry_for_index(&entry).map_err(|_| ContainerError::InvalidTrieIndex)? {
             IndexedEntry::Branch { child_digests } => {
-                let edge_offset = u32::try_from(edges.len()).ok()?;
+                let edge_offset = count_u32(edges.len())?;
                 let mut mask = 0u16;
                 for (nib, child_digest) in child_digests.iter().copied().enumerate() {
                     if let Some(digest) = child_digest {
@@ -974,7 +991,7 @@ pub(crate) fn build_trie_index(
                             &mut reordered,
                             &mut digest_to_slot,
                             &mut queue,
-                        ) {
+                        )? {
                             mask |= 1u16 << nib;
                             edges.push(child_slot + 1);
                         }
@@ -994,7 +1011,7 @@ pub(crate) fn build_trie_index(
                         &mut reordered,
                         &mut digest_to_slot,
                         &mut queue,
-                    )
+                    )?
                     .map_or(0, |s| s + 1),
                     None => 0,
                 };
@@ -1009,7 +1026,7 @@ pub(crate) fn build_trie_index(
                             &mut reordered,
                             &mut digest_to_slot,
                             &mut queue,
-                        )
+                        )?
                         .map_or(0, |s| s + 1),
                         _ => 0,
                     }
@@ -1026,8 +1043,8 @@ pub(crate) fn build_trie_index(
         node_meta,
         edges,
     };
-    validate_trie_index(index.account_root_slot, &index.node_meta, &index.edges).ok()?;
-    Some((reordered, index))
+    validate_trie_index(index.account_root_slot, &index.node_meta, &index.edges)?;
+    Ok((reordered, index))
 }
 
 /// Prepend a `u8 pad_len | zero pad` prefix so the byte after it lands at
@@ -1108,21 +1125,87 @@ fn postcard_varint_len(mut value: usize) -> usize {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::zeth_trie::SparseState;
+    use alloc::collections::BTreeMap;
     use alloc::vec;
-    use alloy_primitives::Bytes;
+    use alloy_consensus::Header;
+    use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
+    use alloy_rlp::Encodable;
+    use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles, TrieAccount, EMPTY_ROOT_HASH};
+    use reth_ethereum_primitives::Block;
+    use reth_primitives_traits::Account;
+    use reth_trie_common::{HashedPostState, HashedStorage};
+    use tries::StatelessTrie;
+
+    fn trie_root_and_nodes(entries: &BTreeMap<B256, Vec<u8>>) -> (B256, Vec<Bytes>) {
+        let targets: Vec<Nibbles> = entries.keys().map(Nibbles::unpack).collect();
+        let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
+        for (k, v) in entries {
+            hb.add_leaf(Nibbles::unpack(k), v);
+        }
+        let root = hb.root();
+        let nodes = hb
+            .take_proof_nodes()
+            .into_nodes_sorted()
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect();
+        (root, nodes)
+    }
+
+    fn rlp_bytes(v: &impl Encodable) -> Vec<u8> {
+        let mut out = Vec::new();
+        v.encode(&mut out);
+        out
+    }
+
+    fn pack_static(sections: ContainerSections<'_>) -> &'static [u8] {
+        let encoded = write_container_body(sections, 0x1000, 0).unwrap();
+        let wrapped = postcard::to_stdvec(&encoded).unwrap();
+        let leaked: &'static [u8] = alloc::boxed::Box::leak(wrapped.into_boxed_slice());
+        postcard::from_bytes(leaked).unwrap()
+    }
+
+    fn test_block_and_parent(pre_state_root: B256) -> (Vec<u8>, Bytes) {
+        let parent_header = Header {
+            number: 10,
+            state_root: pre_state_root,
+            ..Default::default()
+        };
+        let parent_rlp = Bytes::from(rlp_bytes(&parent_header));
+        let block = Block {
+            header: Header {
+                number: 11,
+                parent_hash: keccak256(&parent_rlp),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (rlp_bytes(&block), parent_rlp)
+    }
 
     #[test]
     fn round_trip_and_alignment() {
         let block = [0xc0];
         let signers = [crate::UncompressedPublicKey([7; 65])];
-        let witness = crate::ExecutionWitness {
-            state: vec![Bytes::from_static(&[1, 2, 3]), Bytes::new()],
-            codes: vec![Bytes::from_static(&[4, 5])],
-            keys: vec![Bytes::from_static(&[99])],
-            headers: vec![Bytes::from_static(&[6])],
-        };
+        let state = vec![Bytes::from_static(&[1, 2, 3]), Bytes::new()];
+        let codes = vec![Bytes::from_static(&[4, 5])];
+        let headers = vec![Bytes::from_static(&[6])];
         let stream_start = 0x1000;
-        let encoded = ContainerWriter::write(&block, &signers, &witness, stream_start, 0).unwrap();
+
+        let encoded = write_container_body(
+            ContainerSections {
+                block_rlp: &block,
+                signers: &signers,
+                state: &state,
+                codes: &codes,
+                headers: &headers,
+                trie_index: None,
+            },
+            stream_start,
+            0,
+        )
+        .unwrap();
         let wrapped = postcard::to_stdvec(&encoded).unwrap();
         let borrowed: &[u8] = postcard::from_bytes(&wrapped).unwrap();
         assert_eq!(
@@ -1152,6 +1235,51 @@ mod tests {
         assert_eq!(view.state, [&[1, 2, 3][..], &[][..]]);
         assert_eq!(view.codes, [&[4, 5][..]]);
         assert_eq!(view.headers, [&[6][..]]);
+
+        let empty_witness = crate::ExecutionWitness {
+            codes: codes.clone(),
+            headers: headers.clone(),
+            ..Default::default()
+        };
+        let indexed =
+            ContainerWriter::write(&block, &signers, &empty_witness, stream_start, 0).unwrap();
+        let pad = indexed[0] as usize;
+        let flags = u16::from_le_bytes([
+            indexed[1 + pad + FLAGS_OFFSET],
+            indexed[1 + pad + FLAGS_OFFSET + 1],
+        ]);
+        assert_eq!(flags, FLAG_TRIE_INDEX);
+        let wrapped_idx = postcard::to_stdvec(&indexed).unwrap();
+        let borrowed_idx: &[u8] = postcard::from_bytes(&wrapped_idx).unwrap();
+        let idx_view = ContainerReader::read(borrowed_idx).unwrap();
+        assert!(idx_view.state.is_empty());
+        assert_eq!(idx_view.codes, [&[4, 5][..]]);
+        assert_eq!(idx_view.headers, [&[6][..]]);
+    }
+
+    #[test]
+    fn writer_rejects_malformed_witness_instead_of_legacy_fallback() {
+        let bad_block_witness = crate::ExecutionWitness {
+            state: vec![Bytes::from_static(&[1, 2, 3])],
+            ..Default::default()
+        };
+        assert_eq!(
+            ContainerWriter::write(&[0xc0], &[], &bad_block_witness, 0x1000, 0).err(),
+            Some(ContainerError::InvalidBlockRlp)
+        );
+
+        let malformed_node = Bytes::from_static(&[0xc1]);
+        let pre_state_root = keccak256(&malformed_node);
+        let (block_rlp, parent_rlp) = test_block_and_parent(pre_state_root);
+        let malformed_witness = crate::ExecutionWitness {
+            state: vec![malformed_node],
+            headers: vec![parent_rlp],
+            ..Default::default()
+        };
+        assert_eq!(
+            ContainerWriter::write(&block_rlp, &[], &malformed_witness, 0x1000, 0).err(),
+            Some(ContainerError::InvalidTrieIndex)
+        );
     }
 
     #[test]
@@ -1170,99 +1298,45 @@ mod tests {
     }
 
     #[test]
-    fn preindexed_witness_rejects_tampering() {
-        use crate::zeth_trie::SparseState;
-        use alloc::collections::BTreeMap;
-        use alloy_consensus::Header;
-        use alloy_primitives::{keccak256, Address, B256, KECCAK256_EMPTY, U256};
-        use alloy_rlp::Encodable;
-        use alloy_trie::{
-            proof::ProofRetainer, HashBuilder, Nibbles, TrieAccount, EMPTY_ROOT_HASH,
+    fn empty_state_indexed_container_supports_noop_and_rejects_access() {
+        let pre_state_root = B256::repeat_byte(0x77);
+        let (block_rlp, parent_rlp) = test_block_and_parent(pre_state_root);
+        let witness = crate::ExecutionWitness {
+            headers: vec![parent_rlp],
+            ..Default::default()
         };
-        use reth_ethereum_primitives::Block;
-        use reth_primitives_traits::Account;
-        use reth_trie_common::{HashedPostState, HashedStorage};
-        use tries::StatelessTrie;
+        let encoded = ContainerWriter::write(&block_rlp, &[], &witness, 0x1000, 0).unwrap();
+        let wrapped = postcard::to_stdvec(&encoded).unwrap();
+        let leaked: &'static [u8] = alloc::boxed::Box::leak(wrapped.into_boxed_slice());
+        let borrowed: &'static [u8] = postcard::from_bytes(leaked).unwrap();
 
-        fn trie_root_and_nodes(entries: &BTreeMap<B256, Vec<u8>>) -> (B256, Vec<Bytes>) {
-            let targets: Vec<Nibbles> = entries.keys().map(Nibbles::unpack).collect();
-            let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
-            for (k, v) in entries {
-                hb.add_leaf(Nibbles::unpack(k), v);
-            }
-            let root = hb.root();
-            let nodes = hb
-                .take_proof_nodes()
-                .into_nodes_sorted()
-                .into_iter()
-                .map(|(_, b)| b)
-                .collect();
-            (root, nodes)
-        }
+        let view = ContainerReader::read(borrowed).unwrap();
+        let (_, _, decoded_witness) = crate::from_container(view).unwrap();
+        let (mut trie, _) = SparseState::new(&decoded_witness, pre_state_root).unwrap();
+        assert_eq!(
+            trie.calculate_state_root(HashedPostState::default())
+                .unwrap(),
+            pre_state_root
+        );
 
-        fn rlp_bytes(v: &impl Encodable) -> Vec<u8> {
-            let mut out = Vec::new();
-            v.encode(&mut out);
-            out
-        }
+        let view = ContainerReader::read(borrowed).unwrap();
+        let (_, _, decoded_witness) = crate::from_container(view).unwrap();
+        let (mut trie, _) = SparseState::new(&decoded_witness, pre_state_root).unwrap();
+        assert!(trie.account(Address::repeat_byte(0x11)).is_err());
+        let mut non_empty = HashedPostState::default();
+        non_empty.accounts.insert(
+            keccak256(Address::repeat_byte(0x11)),
+            Some(Account {
+                nonce: 1,
+                balance: U256::from(1u64),
+                bytecode_hash: None,
+            }),
+        );
+        assert!(trie.calculate_state_root(non_empty).is_err());
+    }
 
-        fn pack_raw(
-            block_rlp: &[u8],
-            headers: &[Bytes],
-            state: &[Bytes],
-            index: Option<&TrieIndex>,
-        ) -> &'static [u8] {
-            let mut body = vec![0u8; HEADER_SIZE];
-            let block_len = count_u32(block_rlp.len()).unwrap();
-            body.extend_from_slice(&block_len.to_le_bytes());
-            body.extend_from_slice(&[0; 4]);
-            body.extend_from_slice(block_rlp);
-            align_body(&mut body);
-            for s in state {
-                write_record(&mut body, s).unwrap();
-            }
-            for h in headers {
-                write_record(&mut body, h).unwrap();
-            }
-            let flags = if let Some(idx) = index {
-                write_trie_index(&mut body, idx).unwrap();
-                FLAG_TRIE_INDEX
-            } else {
-                FLAGS
-            };
-            let total_len = count_u32(body.len()).unwrap();
-            put_u32(&mut body, MAGIC_OFFSET, MAGIC);
-            put_u16(&mut body, VERSION_OFFSET, VERSION);
-            put_u16(&mut body, FLAGS_OFFSET, flags);
-            put_u32(&mut body, TOTAL_LEN_OFFSET, total_len);
-            put_u32(
-                &mut body,
-                STATE_COUNT_OFFSET,
-                count_u32(state.len()).unwrap(),
-            );
-            put_u32(&mut body, CODE_COUNT_OFFSET, 0);
-            put_u32(
-                &mut body,
-                HEADER_COUNT_OFFSET,
-                count_u32(headers.len()).unwrap(),
-            );
-            put_u32(&mut body, SIGNER_COUNT_OFFSET, 0);
-            let encoded = self_align(body, 0, 0).unwrap();
-            let pad_len = encoded[0] as usize;
-            let start = (8 - (1 + pad_len) % 8) % 8;
-            let words = (start + encoded.len()).div_ceil(8);
-            let mut aligned = vec![0u64; words];
-            // SAFETY: `aligned` is 8-aligned with `words * 8` initialized bytes and no padding.
-            let dst: &mut [u8] =
-                unsafe { core::slice::from_raw_parts_mut(aligned.as_mut_ptr().cast(), words * 8) };
-            dst[start..start + encoded.len()].copy_from_slice(&encoded);
-            let leaked: &'static [u64] = alloc::boxed::Box::leak(aligned.into_boxed_slice());
-            // SAFETY: `leaked` lives for `'static` and spans `words * 8` initialized bytes.
-            let bytes: &'static [u8] =
-                unsafe { core::slice::from_raw_parts(leaked.as_ptr().cast(), words * 8) };
-            &bytes[start..start + encoded.len()]
-        }
-
+    #[test]
+    fn preindexed_witness_rejects_tampering() {
         let addr_a = Address::repeat_byte(0x11);
         let addr_b = Address::repeat_byte(0x22);
         let addr_c = Address::repeat_byte(0x33);
@@ -1312,21 +1386,7 @@ mod tests {
         state_nodes.extend(nodes_a);
         state_nodes.extend(nodes_b);
 
-        let parent_header = Header {
-            number: 10,
-            state_root: pre_state_root,
-            ..Default::default()
-        };
-        let parent_rlp = Bytes::from(rlp_bytes(&parent_header));
-        let block = Block {
-            header: Header {
-                number: 11,
-                parent_hash: keccak256(&parent_rlp),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let block_rlp = rlp_bytes(&block);
+        let (block_rlp, parent_rlp) = test_block_and_parent(pre_state_root);
         let witness = crate::ExecutionWitness {
             state: state_nodes,
             codes: Vec::new(),
@@ -1353,39 +1413,38 @@ mod tests {
         );
         let (expected_post_root, _) = trie_root_and_nodes(&post_acct_map);
 
-        let eval = |input: &'static [u8]| -> Result<B256, ()> {
+        let make_post = || {
+            let mut post = HashedPostState::default();
+            post.accounts.insert(
+                keccak256(addr_a),
+                Some(Account {
+                    nonce: 2,
+                    balance: U256::from(150u64),
+                    bytecode_hash: None,
+                }),
+            );
+            let mut hs = HashedStorage::default();
+            hs.storage
+                .insert(keccak256(slot_1.to_be_bytes::<32>()), new_slot_val);
+            post.storages.insert(keccak256(addr_a), hs);
+            post
+        };
+
+        let run_guest = |input: &'static [u8]| -> Result<(), ()> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let view = ContainerReader::read(input).map_err(|_| ())?;
                 let (_, _, w) = crate::from_container(view).map_err(|_| ())?;
                 let (mut trie, _) = SparseState::new(&w, pre_state_root).map_err(|_| ())?;
-                let a = trie.account(addr_a).map_err(|_| ())?.ok_or(())?;
-                let b = trie.account(addr_b).map_err(|_| ())?.ok_or(())?;
-                let c = trie.account(addr_c).map_err(|_| ())?.ok_or(())?;
-                if a.nonce != 1 || b.nonce != 2 || c.nonce != 3 {
-                    return Err(());
-                }
-                if trie.storage(addr_a, slot_1).map_err(|_| ())? != val_big_1
-                    || trie.storage(addr_a, slot_2).map_err(|_| ())? != val_big_2
-                    || trie.storage(addr_a, slot_3).map_err(|_| ())? != val_big_3
-                    || trie.storage(addr_b, slot_1).map_err(|_| ())? != val_big_2
-                    || trie.storage(addr_b, slot_2).map_err(|_| ())? != val_big_3
-                {
-                    return Err(());
-                }
-                let mut post = HashedPostState::default();
-                post.accounts.insert(
-                    keccak256(addr_a),
-                    Some(Account {
-                        nonce: 2,
-                        balance: U256::from(150u64),
-                        bytecode_hash: None,
-                    }),
-                );
-                let mut hs = HashedStorage::default();
-                hs.storage
-                    .insert(keccak256(slot_1.to_be_bytes::<32>()), new_slot_val);
-                post.storages.insert(keccak256(addr_a), hs);
-                trie.calculate_state_root(post).map_err(|_| ())
+                let _ = trie.account(addr_a).map_err(|_| ())?;
+                let _ = trie.account(addr_b).map_err(|_| ())?;
+                let _ = trie.account(addr_c).map_err(|_| ())?;
+                let _ = trie.storage(addr_a, slot_1).map_err(|_| ())?;
+                let _ = trie.storage(addr_a, slot_2).map_err(|_| ())?;
+                let _ = trie.storage(addr_a, slot_3).map_err(|_| ())?;
+                let _ = trie.storage(addr_b, slot_1).map_err(|_| ())?;
+                let _ = trie.storage(addr_b, slot_2).map_err(|_| ())?;
+                let _ = trie.calculate_state_root(make_post()).map_err(|_| ())?;
+                Ok(())
             }))
             .unwrap_or(Err(()))
         };
@@ -1399,37 +1458,48 @@ mod tests {
         assert_eq!(flags, FLAG_TRIE_INDEX);
 
         let parent_headers = core::slice::from_ref(&parent_rlp);
+        let pack = |state: &[Bytes], index: Option<&TrieIndex>| {
+            pack_static(ContainerSections {
+                block_rlp: &block_rlp,
+                signers: &[],
+                state,
+                codes: &[],
+                headers: parent_headers,
+                trie_index: index,
+            })
+        };
 
         let (ordered_state, valid_index) = build_trie_index(&block_rlp, &witness).unwrap();
-        let valid_input = pack_raw(
-            &block_rlp,
-            parent_headers,
-            &ordered_state,
-            Some(&valid_index),
+        let valid_input = pack(&ordered_state, Some(&valid_index));
+        let view = ContainerReader::read(valid_input).unwrap();
+        let (_, _, w) = crate::from_container(view).unwrap();
+        let (mut trie, _) = SparseState::new(&w, pre_state_root).unwrap();
+        assert_eq!(trie.account(addr_a).unwrap(), Some(acct_a));
+        assert_eq!(trie.account(addr_b).unwrap(), Some(acct_b));
+        assert_eq!(trie.account(addr_c).unwrap(), Some(acct_c));
+        assert_eq!(trie.storage(addr_a, slot_1).unwrap(), val_big_1);
+        assert_eq!(trie.storage(addr_a, slot_2).unwrap(), val_big_2);
+        assert_eq!(trie.storage(addr_a, slot_3).unwrap(), val_big_3);
+        assert_eq!(trie.storage(addr_b, slot_1).unwrap(), val_big_2);
+        assert_eq!(trie.storage(addr_b, slot_2).unwrap(), val_big_3);
+        assert_eq!(
+            trie.calculate_state_root(make_post()).unwrap(),
+            expected_post_root
         );
-        assert_eq!(eval(valid_input), Ok(expected_post_root));
 
-        // 1a. Wrong child ID: swap two branch edges (passes validate_trie_index; Keccak rejects).
-        let mut wrong_edge_idx = valid_index.clone();
-        assert!(wrong_edge_idx.edges.len() >= 2);
-        wrong_edge_idx.edges.swap(0, 1);
+        let mut swapped_branch_edges = valid_index.clone();
+        assert!(swapped_branch_edges.edges.len() >= 2);
+        swapped_branch_edges.edges.swap(0, 1);
         assert!(validate_trie_index(
-            wrong_edge_idx.account_root_slot,
-            &wrong_edge_idx.node_meta,
-            &wrong_edge_idx.edges,
+            swapped_branch_edges.account_root_slot,
+            &swapped_branch_edges.node_meta,
+            &swapped_branch_edges.edges,
         )
         .is_ok());
-        assert!(eval(pack_raw(
-            &block_rlp,
-            parent_headers,
-            &ordered_state,
-            Some(&wrong_edge_idx),
-        ))
-        .is_err());
+        assert!(run_guest(pack(&ordered_state, Some(&swapped_branch_edges))).is_err());
 
-        // 1b. Wrong child ID: swap storage-root hints on two account leaves (Keccak rejects).
-        let mut wrong_leaf_idx = valid_index.clone();
-        let stor_leaves: Vec<usize> = wrong_leaf_idx
+        let mut swapped_leaf_storage_hints = valid_index.clone();
+        let stor_leaves: Vec<usize> = swapped_leaf_storage_hints
             .node_meta
             .iter()
             .enumerate()
@@ -1438,60 +1508,31 @@ mod tests {
             })
             .collect();
         assert!(stor_leaves.len() >= 2);
-        wrong_leaf_idx
+        swapped_leaf_storage_hints
             .node_meta
             .swap(stor_leaves[0], stor_leaves[1]);
-        assert!(eval(pack_raw(
-            &block_rlp,
-            parent_headers,
-            &ordered_state,
-            Some(&wrong_leaf_idx),
-        ))
-        .is_err());
+        assert!(run_guest(pack(&ordered_state, Some(&swapped_leaf_storage_hints))).is_err());
 
-        // 1c. Wrong child ID: out-of-bounds slot in edges (rejected at container parse).
-        let mut oob_idx = valid_index.clone();
-        oob_idx.edges[0] = ordered_state.len() as u32 + 1;
+        let mut oob_edge_index = valid_index.clone();
+        oob_edge_index.edges[0] = ordered_state.len() as u32 + 1;
         assert_eq!(
-            ContainerReader::read(pack_raw(
-                &block_rlp,
-                parent_headers,
-                &ordered_state,
-                Some(&oob_idx),
-            ))
-            .err(),
+            ContainerReader::read(pack(&ordered_state, Some(&oob_edge_index))).err(),
             Some(ContainerError::InvalidCount)
         );
 
-        // 2a. Node swapped for another valid node (non-root swap; Keccak rejects).
-        let mut swapped_state = ordered_state.clone();
-        swapped_state.swap(1, 2);
-        assert!(eval(pack_raw(
-            &block_rlp,
-            parent_headers,
-            &swapped_state,
-            Some(&valid_index),
-        ))
-        .is_err());
+        let mut swapped_non_root_nodes = ordered_state.clone();
+        swapped_non_root_nodes.swap(1, 2);
+        assert!(run_guest(pack(&swapped_non_root_nodes, Some(&valid_index))).is_err());
 
-        // 2b. Node swapped for another valid node (root swapped with child; reveal rejects).
-        let mut swapped_root = ordered_state.clone();
-        swapped_root.swap(0, 1);
-        assert!(eval(pack_raw(
-            &block_rlp,
-            parent_headers,
-            &swapped_root,
-            Some(&valid_index),
-        ))
-        .is_err());
+        let mut swapped_root_node = ordered_state.clone();
+        swapped_root_node.swap(0, 1);
+        assert!(run_guest(pack(&swapped_root_node, Some(&valid_index))).is_err());
 
-        // 3. Missing node on a touched path: drop a touched leaf (no outgoing edges) and rewrite
-        //    TrieIndex so structural validation passes, then traversal rejects the missing node.
         let drop_slot = ordered_state.len() - 1;
-        let mut missing_state = ordered_state.clone();
-        missing_state.remove(drop_slot);
+        let mut missing_leaf_state = ordered_state.clone();
+        missing_leaf_state.remove(drop_slot);
         let drop_1 = (drop_slot + 1) as u32;
-        let mut new_meta = Vec::with_capacity(missing_state.len());
+        let mut new_meta = Vec::with_capacity(missing_leaf_state.len());
         let mut new_edges = Vec::new();
         for &meta in &valid_index.node_meta[..drop_slot] {
             match meta >> META_KIND_SHIFT {
@@ -1528,74 +1569,174 @@ mod tests {
                 }
             }
         }
-        let missing_idx = TrieIndex {
+        let missing_leaf_index = TrieIndex {
             account_root_slot: 1,
             node_meta: new_meta,
             edges: new_edges,
         };
         assert!(validate_trie_index(
-            missing_idx.account_root_slot,
-            &missing_idx.node_meta,
-            &missing_idx.edges,
+            missing_leaf_index.account_root_slot,
+            &missing_leaf_index.node_meta,
+            &missing_leaf_index.edges,
         )
         .is_ok());
-        assert!(eval(pack_raw(
-            &block_rlp,
-            parent_headers,
-            &missing_state,
-            Some(&missing_idx),
-        ))
-        .is_err());
+        assert!(run_guest(pack(&missing_leaf_state, Some(&missing_leaf_index))).is_err());
 
-        // 4a. Extra node: appended to state without updating TrieIndex.
-        let mut extra_state = ordered_state.clone();
-        extra_state.push(ordered_state[1].clone());
+        let mut extra_node_state = ordered_state.clone();
+        extra_node_state.push(ordered_state[1].clone());
         assert_eq!(
-            ContainerReader::read(pack_raw(
-                &block_rlp,
-                parent_headers,
-                &extra_state,
-                Some(&valid_index),
-            ))
-            .err(),
+            ContainerReader::read(pack(&extra_node_state, Some(&valid_index))).err(),
             Some(ContainerError::InvalidCount)
         );
 
-        // 4b. Extra node: appended with an unreferenced node_meta entry.
-        let mut unref_idx = valid_index.clone();
-        unref_idx.node_meta.push(META_KIND_LEAF << META_KIND_SHIFT);
+        let mut unreferenced_extra_index = valid_index.clone();
+        unreferenced_extra_index
+            .node_meta
+            .push(META_KIND_LEAF << META_KIND_SHIFT);
         assert_eq!(
-            ContainerReader::read(pack_raw(
-                &block_rlp,
-                parent_headers,
-                &extra_state,
-                Some(&unref_idx),
-            ))
-            .err(),
+            ContainerReader::read(pack(&extra_node_state, Some(&unreferenced_extra_index))).err(),
             Some(ContainerError::InvalidCount)
         );
 
-        // 4c. Extra nodes: disconnected 2-node cycle unreachable from slot 0.
-        let mut cycle_state = ordered_state.clone();
-        let n = cycle_state.len() as u64;
-        cycle_state.push(ordered_state[1].clone());
-        cycle_state.push(ordered_state[2].clone());
-        let mut cycle_idx = valid_index.clone();
-        cycle_idx
+        let mut empty_storage_hint_index = valid_index.clone();
+        let empty_acct_leaf = ordered_state
+            .iter()
+            .enumerate()
+            .position(|(slot, entry)| {
+                (valid_index.node_meta[slot] >> META_KIND_SHIFT) == META_KIND_LEAF
+                    && (valid_index.node_meta[slot] & 0xffff_ffff) == 0
+                    && entry
+                        .windows(rlp_bytes(&acct_c).len())
+                        .any(|w| w == rlp_bytes(&acct_c).as_slice())
+            })
+            .expect("empty-storage account leaf slot");
+        let extra_slot_1 = (ordered_state.len() + 1) as u64;
+        empty_storage_hint_index.node_meta[empty_acct_leaf] |= extra_slot_1;
+        empty_storage_hint_index
+            .node_meta
+            .push(META_KIND_LEAF << META_KIND_SHIFT);
+        assert!(validate_trie_index(
+            empty_storage_hint_index.account_root_slot,
+            &empty_storage_hint_index.node_meta,
+            &empty_storage_hint_index.edges,
+        )
+        .is_ok());
+        assert!(run_guest(pack(&extra_node_state, Some(&empty_storage_hint_index))).is_err());
+
+        let mut disconnected_cycle_state = ordered_state.clone();
+        let n = disconnected_cycle_state.len() as u64;
+        disconnected_cycle_state.push(ordered_state[1].clone());
+        disconnected_cycle_state.push(ordered_state[2].clone());
+        let mut disconnected_cycle_index = valid_index.clone();
+        disconnected_cycle_index
             .node_meta
             .push((META_KIND_EXT << META_KIND_SHIFT) | (n + 2));
-        cycle_idx
+        disconnected_cycle_index
             .node_meta
             .push((META_KIND_EXT << META_KIND_SHIFT) | (n + 1));
         assert_eq!(
-            ContainerReader::read(pack_raw(
-                &block_rlp,
-                parent_headers,
-                &cycle_state,
-                Some(&cycle_idx),
+            ContainerReader::read(pack(
+                &disconnected_cycle_state,
+                Some(&disconnected_cycle_index),
             ))
             .err(),
             Some(ContainerError::InvalidCount)
+        );
+    }
+
+    #[test]
+    fn preindexed_warm_slot_alias_and_deletion_collapse_reject() {
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_b = Address::repeat_byte(0x22);
+        let hash_a = keccak256(addr_a);
+        let hash_b = keccak256(addr_b);
+        let nib_a = (hash_a[0] >> 4) as usize;
+        let nib_b = (hash_b[0] >> 4) as usize;
+        assert_ne!(nib_a, nib_b);
+
+        let acct_a = TrieAccount {
+            nonce: 1,
+            balance: U256::from(100u64),
+            storage_root: EMPTY_ROOT_HASH,
+            code_hash: KECCAK256_EMPTY,
+        };
+        let acct_b = TrieAccount {
+            nonce: 2,
+            balance: U256::from(200u64),
+            storage_root: EMPTY_ROOT_HASH,
+            code_hash: KECCAK256_EMPTY,
+        };
+        let acct_map = BTreeMap::from([(hash_a, rlp_bytes(&acct_a)), (hash_b, rlp_bytes(&acct_b))]);
+        let (pre_state_root, state_nodes) = trie_root_and_nodes(&acct_map);
+        let (block_rlp, parent_rlp) = test_block_and_parent(pre_state_root);
+        let witness = crate::ExecutionWitness {
+            state: state_nodes,
+            headers: vec![parent_rlp.clone()],
+            ..Default::default()
+        };
+        let (ordered_state, valid_index) = build_trie_index(&block_rlp, &witness).unwrap();
+        assert_eq!(ordered_state.len(), 3);
+        let root_mask = (valid_index.node_meta[0] & 0xffff) as u16;
+        assert_eq!(root_mask, (1u16 << nib_a) | (1u16 << nib_b));
+
+        // Keep slot 0 (root branch) and slot 1 (leaf for `first_addr`), and point both branch
+        // edges to slot 1 so `validate_trie_index` accepts the graph.
+        let slot1_is_a = ordered_state[1]
+            .windows(rlp_bytes(&acct_a).len())
+            .any(|w| w == rlp_bytes(&acct_a).as_slice());
+        let (first_addr, first_acct, first_hash, second_addr) = if slot1_is_a {
+            (addr_a, acct_a, hash_a, addr_b)
+        } else {
+            (addr_b, acct_b, hash_b, addr_a)
+        };
+
+        let alias_state = vec![ordered_state[0].clone(), ordered_state[1].clone()];
+        let alias_index = TrieIndex {
+            account_root_slot: 1,
+            node_meta: vec![
+                (META_KIND_BRANCH << META_KIND_SHIFT) | u64::from(root_mask),
+                META_KIND_LEAF << META_KIND_SHIFT,
+            ],
+            edges: vec![2, 2],
+        };
+        assert!(validate_trie_index(
+            alias_index.account_root_slot,
+            &alias_index.node_meta,
+            &alias_index.edges,
+        )
+        .is_ok());
+
+        let alias_input = pack_static(ContainerSections {
+            block_rlp: &block_rlp,
+            signers: &[],
+            state: &alias_state,
+            codes: &[],
+            headers: core::slice::from_ref(&parent_rlp),
+            trie_index: Some(&alias_index),
+        });
+
+        let view = ContainerReader::read(alias_input).unwrap();
+        let (_, _, w) = crate::from_container(view).unwrap();
+        let (trie, _) = SparseState::new(&w, pre_state_root).unwrap();
+        assert_eq!(trie.account(first_addr).unwrap(), Some(first_acct));
+        let second_lookup =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trie.account(second_addr)));
+        assert!(
+            matches!(second_lookup, Err(_) | Ok(Err(_))),
+            "warm-slot alias must fail on second lookup"
+        );
+
+        let view = ContainerReader::read(alias_input).unwrap();
+        let (_, _, w) = crate::from_container(view).unwrap();
+        let (mut trie, _) = SparseState::new(&w, pre_state_root).unwrap();
+        let mut del = HashedPostState::default();
+        del.accounts.insert(first_hash, None);
+        let collapse = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trie.calculate_state_root(del)
+        }));
+        assert!(
+            matches!(collapse, Err(_) | Ok(Err(_))),
+            "branch collapse must reject misdirected untouched sibling"
         );
     }
 }
