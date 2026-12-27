@@ -101,22 +101,23 @@ macro_rules! static_gas {
 #[macro_export]
 #[collapse_debuginfo(yes)]
 macro_rules! berlin_load_account {
-    ($context:expr, $address:expr, $load_code:expr) => {{
-        let cold_load_gas = $context.host.gas_params().cold_account_additional_cost();
-        let skip_cold_load = $context.interpreter.gas.remaining() < cold_load_gas;
-        match $context
-            .host
-            .load_account_info_skip_cold_load($address, $load_code, skip_cold_load)
-        {
+    ($interpreter:expr, $host:expr, $address:expr, $load_code:expr) => {{
+        let cold_load_gas = $host.gas_params().cold_account_additional_cost();
+        let skip_cold_load = $interpreter.gas.remaining() < cold_load_gas;
+        match $host.load_account_info_skip_cold_load($address, $load_code, skip_cold_load) {
             Ok(account) => {
                 if account.is_cold {
-                    $crate::gas!($context.interpreter, cold_load_gas);
+                    $crate::gas!($interpreter, cold_load_gas);
                 }
                 account
             }
-            Err(LoadError::ColdLoadSkipped) => return $context.interpreter.halt_oog(),
-            Err(LoadError::DBError) => return $context.interpreter.halt_fatal(),
+            Err(LoadError::ColdLoadSkipped) => return $interpreter.halt_oog(),
+            Err(LoadError::DBError) => return $interpreter.halt_fatal(),
         }
+    }};
+    ($context:expr, $address:expr, $load_code:expr) => {{
+        let (interpreter, host) = $context.split_mut();
+        $crate::berlin_load_account!(interpreter, host, $address, $load_code)
     }};
 }
 

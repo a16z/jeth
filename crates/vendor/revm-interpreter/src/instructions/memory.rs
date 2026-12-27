@@ -41,10 +41,11 @@ fn mload_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
     offset: usize,
 ) -> Ip {
-    resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
+    let (interpreter, host) = context.split();
+    resize_memory!(interpreter, host.gas_params(), offset, 32);
     // SAFETY: caller checked `has_items(1)`.
-    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
-    *top = context.interpreter.memory.get_u256(offset);
+    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
+    *top = interpreter.memory.get_u256(offset);
     ip
 }
 
@@ -90,10 +91,11 @@ fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
     offset: usize,
 ) -> Ip {
+    let (interpreter, host) = context.split();
     // SAFETY: caller checked `has_items(2)`.
-    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
-    resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
-    context.interpreter.memory.set_u256(offset, value);
+    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    resize_memory!(interpreter, host.gas_params(), offset, 32);
+    interpreter.memory.set_u256(offset, value);
     ip
 }
 
@@ -138,10 +140,11 @@ fn mstore8_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
     offset: usize,
 ) -> Ip {
+    let (interpreter, host) = context.split();
     // SAFETY: caller checked `stack.len() >= 2`.
-    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
-    resize_memory!(context.interpreter, context.host.gas_params(), offset, 1);
-    context.interpreter.memory.set(offset, &[value.byte(0)]);
+    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    resize_memory!(interpreter, host.gas_params(), offset, 1);
+    interpreter.memory.set(offset, &[value.byte(0)]);
     ip
 }
 
@@ -167,32 +170,25 @@ pub fn mcopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MCOPY);
-    check!(context.interpreter, CANCUN);
-    popn!([dst, src, len], context.interpreter);
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, MCOPY);
+    check!(interpreter, CANCUN);
+    popn!([dst, src, len], interpreter);
 
     // Into usize or fail
-    let len = as_usize_or_fail!(context.interpreter, len);
+    let len = as_usize_or_fail!(interpreter, len);
     // Deduce gas
-    gas!(
-        context.interpreter,
-        context.host.gas_params().mcopy_cost(len)
-    );
+    gas!(interpreter, host.gas_params().mcopy_cost(len));
 
     if len == 0 {
         return ip;
     }
 
-    let dst = as_usize_or_fail!(context.interpreter, dst);
-    let src = as_usize_or_fail!(context.interpreter, src);
+    let dst = as_usize_or_fail!(interpreter, dst);
+    let src = as_usize_or_fail!(interpreter, src);
     // Resize memory
-    resize_memory!(
-        context.interpreter,
-        context.host.gas_params(),
-        max(dst, src),
-        len
-    );
+    resize_memory!(interpreter, host.gas_params(), max(dst, src), len);
     // Copy memory in place
-    context.interpreter.memory.copy(dst, src, len);
+    interpreter.memory.copy(dst, src, len);
     ip
 }

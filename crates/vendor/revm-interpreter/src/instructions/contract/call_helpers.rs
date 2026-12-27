@@ -61,26 +61,20 @@ pub fn load_acc_and_calc_gas<H: Host + ?Sized>(
 ) -> Option<(u64, Bytecode, B256)> {
     // Transfer value cost
     if transfers_value {
-        gas!(
-            context.interpreter,
-            context.host.gas_params().transfer_value_cost(),
-            None
-        );
+        let (interpreter, host) = context.split_mut();
+        gas!(interpreter, host.gas_params().transfer_value_cost(), None);
     }
 
     // load account delegated and deduct dynamic gas.
     let (gas, state_gas_cost, bytecode, code_hash) =
         load_account_delegated_handle_error(context, to, transfers_value, create_empty_account)?;
-    let interpreter = &mut context.interpreter;
+    let (interpreter, host) = context.split_mut();
 
     // deduct dynamic gas.
     gas!(interpreter, gas, None);
 
     // deduct state gas (EIP-8037) if any.
     state_gas!(interpreter, state_gas_cost, None);
-
-    let interpreter = &mut context.interpreter;
-    let host = &mut context.host;
 
     // EIP-150: Gas cost changes for IO-heavy operations
     let mut gas_limit = if interpreter.runtime_flag.spec_id().is_enabled_in(TANGERINE) {
@@ -112,11 +106,12 @@ pub fn load_account_delegated_handle_error<H: Host + ?Sized>(
     transfers_value: bool,
     create_empty_account: bool,
 ) -> Option<(u64, u64, Bytecode, B256)> {
+    let (interpreter, host) = context.split_mut();
     // move this to static gas.
-    let remaining_gas = context.interpreter.gas.remaining();
+    let remaining_gas = interpreter.gas.remaining();
     match load_account_delegated(
-        context.host,
-        context.interpreter.runtime_flag.spec_id(),
+        host,
+        interpreter.runtime_flag.spec_id(),
         remaining_gas,
         to,
         transfers_value,
@@ -124,10 +119,10 @@ pub fn load_account_delegated_handle_error<H: Host + ?Sized>(
     ) {
         Ok(out) => return Some(out),
         Err(LoadError::ColdLoadSkipped) => {
-            let _ = context.interpreter.halt_oog();
+            let _ = interpreter.halt_oog();
         }
         Err(LoadError::DBError) => {
-            let _ = context.interpreter.halt_fatal();
+            let _ = interpreter.halt_fatal();
         }
     }
     None

@@ -110,12 +110,8 @@ pub fn ret<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    return_inner(
-        ip,
-        context.interpreter,
-        context.host.gas_params(),
-        InstructionResult::Return,
-    )
+    let (interpreter, host) = context.split();
+    return_inner(ip, interpreter, host.gas_params(), InstructionResult::Return)
 }
 
 /// EIP-140: REVERT instruction
@@ -123,13 +119,9 @@ pub fn revert<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    check!(context.interpreter, BYZANTIUM);
-    return_inner(
-        ip,
-        context.interpreter,
-        context.host.gas_params(),
-        InstructionResult::Revert,
-    )
+    let (interpreter, host) = context.split();
+    check!(interpreter, BYZANTIUM);
+    return_inner(ip, interpreter, host.gas_params(), InstructionResult::Revert)
 }
 
 /// Stop opcode. This opcode halts the execution.

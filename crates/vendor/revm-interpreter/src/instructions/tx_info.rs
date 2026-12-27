@@ -12,8 +12,9 @@ pub fn gasprice<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, GASPRICE);
-    push!(context.interpreter, context.host.effective_gas_price());
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, GASPRICE);
+    push!(interpreter, host.effective_gas_price());
     ip
 }
 
@@ -24,11 +25,9 @@ pub fn origin<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ORIGIN);
-    push!(
-        context.interpreter,
-        context.host.caller().into_word().into()
-    );
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, ORIGIN);
+    push!(interpreter, host.caller().into_word().into());
     ip
 }
 
@@ -39,10 +38,11 @@ pub fn blob_hash<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, BLOBHASH);
-    check!(context.interpreter, CANCUN);
-    popn_top!([], index, context.interpreter);
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, BLOBHASH);
+    check!(interpreter, CANCUN);
+    popn_top!([], index, interpreter);
     let i = as_usize_saturated!(*index);
-    *index = context.host.blob_hash(i).unwrap_or_default();
+    *index = host.blob_hash(i).unwrap_or_default();
     ip
 }

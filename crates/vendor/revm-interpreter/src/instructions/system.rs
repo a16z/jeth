@@ -18,19 +18,17 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, KECCAK256);
-    popn_top!([offset], top, context.interpreter);
-    let len = as_usize_or_fail!(context.interpreter, top);
-    gas!(
-        context.interpreter,
-        context.host.gas_params().keccak256_cost(len)
-    );
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, KECCAK256);
+    popn_top!([offset], top, interpreter);
+    let len = as_usize_or_fail!(interpreter, top);
+    gas!(interpreter, host.gas_params().keccak256_cost(len));
     let hash = if len == 0 {
         KECCAK_EMPTY
     } else {
-        let from = as_usize_or_fail!(context.interpreter, offset);
-        resize_memory!(context.interpreter, context.host.gas_params(), from, len);
-        primitives::keccak256(context.interpreter.memory.slice_len(from, len).as_ref())
+        let from = as_usize_or_fail!(interpreter, offset);
+        resize_memory!(interpreter, host.gas_params(), from, len);
+        primitives::keccak256(interpreter.memory.slice_len(from, len).as_ref())
     };
     *top = hash.into();
     ip
@@ -99,31 +97,24 @@ pub fn codecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CODECOPY);
-    popn!([memory_offset, code_offset, len], context.interpreter);
-    let len = as_usize_or_fail!(context.interpreter, len);
-    gas!(
-        context.interpreter,
-        context.host.gas_params().copy_cost(len)
-    );
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, CODECOPY);
+    popn!([memory_offset, code_offset, len], interpreter);
+    let len = as_usize_or_fail!(interpreter, len);
+    gas!(interpreter, host.gas_params().copy_cost(len));
     if len == 0 {
         return ip;
     }
-    let memory_offset = as_usize_or_fail!(context.interpreter, memory_offset);
-    resize_memory!(
-        context.interpreter,
-        context.host.gas_params(),
-        memory_offset,
-        len
-    );
+    let memory_offset = as_usize_or_fail!(interpreter, memory_offset);
+    resize_memory!(interpreter, host.gas_params(), memory_offset, len);
     let code_offset = as_usize_saturated!(code_offset);
 
     // Note: This can't panic because we resized memory to fit.
-    context.interpreter.memory.set_data(
+    interpreter.memory.set_data(
         memory_offset,
         code_offset,
         len,
-        context.interpreter.bytecode.bytecode_slice(),
+        interpreter.bytecode.bytecode_slice(),
     );
     ip
 }
@@ -229,39 +220,28 @@ pub fn calldatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLDATACOPY);
-    popn!([memory_offset, data_offset, len], context.interpreter);
-    let len = as_usize_or_fail!(context.interpreter, len);
-    gas!(
-        context.interpreter,
-        context.host.gas_params().copy_cost(len)
-    );
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, CALLDATACOPY);
+    popn!([memory_offset, data_offset, len], interpreter);
+    let len = as_usize_or_fail!(interpreter, len);
+    gas!(interpreter, host.gas_params().copy_cost(len));
     if len == 0 {
         return ip;
     }
-    let memory_offset = as_usize_or_fail!(context.interpreter, memory_offset);
-    resize_memory!(
-        context.interpreter,
-        context.host.gas_params(),
-        memory_offset,
-        len
-    );
+    let memory_offset = as_usize_or_fail!(interpreter, memory_offset);
+    resize_memory!(interpreter, host.gas_params(), memory_offset, len);
 
     let data_offset = as_usize_saturated!(data_offset);
-    match context.interpreter.input.input() {
+    match interpreter.input.input() {
         CallInput::Bytes(bytes) => {
-            context
-                .interpreter
+            interpreter
                 .memory
                 .set_data(memory_offset, data_offset, len, bytes.as_ref());
         }
         CallInput::SharedBuffer(range) => {
-            context.interpreter.memory.set_data_from_global(
-                memory_offset,
-                data_offset,
-                len,
-                range.clone(),
-            );
+            interpreter
+                .memory
+                .set_data_from_global(memory_offset, data_offset, len, range.clone());
         }
     }
     ip
@@ -287,40 +267,33 @@ pub fn returndatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, RETURNDATACOPY);
-    check!(context.interpreter, BYZANTIUM);
-    popn!([memory_offset, offset, len], context.interpreter);
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, RETURNDATACOPY);
+    check!(interpreter, BYZANTIUM);
+    popn!([memory_offset, offset, len], interpreter);
 
-    let len = as_usize_or_fail!(context.interpreter, len);
+    let len = as_usize_or_fail!(interpreter, len);
     let data_offset = as_usize_saturated!(offset);
 
     // Old legacy behavior is to panic if data_end is out of scope of return buffer.
     let data_end = data_offset.saturating_add(len);
-    if data_end > context.interpreter.return_data.buffer().len() {
-        return context.interpreter.halt(InstructionResult::OutOfOffset);
+    if data_end > interpreter.return_data.buffer().len() {
+        return interpreter.halt(InstructionResult::OutOfOffset);
     }
 
-    gas!(
-        context.interpreter,
-        context.host.gas_params().copy_cost(len)
-    );
+    gas!(interpreter, host.gas_params().copy_cost(len));
     if len == 0 {
         return ip;
     }
-    let memory_offset = as_usize_or_fail!(context.interpreter, memory_offset);
-    resize_memory!(
-        context.interpreter,
-        context.host.gas_params(),
-        memory_offset,
-        len
-    );
+    let memory_offset = as_usize_or_fail!(interpreter, memory_offset);
+    resize_memory!(interpreter, host.gas_params(), memory_offset, len);
 
     // Note: This can't panic because we resized memory to fit.
-    context.interpreter.memory.set_data(
+    interpreter.memory.set_data(
         memory_offset,
         data_offset,
         len,
-        context.interpreter.return_data.buffer(),
+        interpreter.return_data.buffer(),
     );
     ip
 }

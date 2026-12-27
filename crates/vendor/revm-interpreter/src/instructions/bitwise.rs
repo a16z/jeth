@@ -289,7 +289,7 @@ mod tests {
         host::DummyHost,
         instructions::bitwise::{byte, clz, sar, shl, shr},
         interpreter_types::Jumps,
-        InstructionContext, Interpreter,
+        Interpreter,
     };
     use primitives::{hardfork::SpecId, uint, U256};
 
@@ -452,11 +452,7 @@ mod tests {
             assert!(interpreter.stack.push(test.value));
             assert!(interpreter.stack.push(test.shift));
             let ip = interpreter.bytecode.ip();
-            let context = InstructionContext {
-                host: &mut DummyHost::default(),
-                interpreter: &mut interpreter,
-            };
-            shl(ip, context);
+            interpreter.with_host(&mut DummyHost::default(), |context| shl(ip, context));
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(res, test.expected);
         }
@@ -536,11 +532,7 @@ mod tests {
             assert!(interpreter.stack.push(test.value));
             assert!(interpreter.stack.push(test.shift));
             let ip = interpreter.bytecode.ip();
-            let context = InstructionContext {
-                host: &mut DummyHost::default(),
-                interpreter: &mut interpreter,
-            };
-            shr(ip, context);
+            interpreter.with_host(&mut DummyHost::default(), |context| shr(ip, context));
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(res, test.expected);
         }
@@ -645,11 +637,7 @@ mod tests {
             assert!(interpreter.stack.push(test.value));
             assert!(interpreter.stack.push(test.shift));
             let ip = interpreter.bytecode.ip();
-            let context = InstructionContext {
-                host: &mut DummyHost::default(),
-                interpreter: &mut interpreter,
-            };
-            sar(ip, context);
+            interpreter.with_host(&mut DummyHost::default(), |context| sar(ip, context));
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(res, test.expected);
         }
@@ -684,11 +672,7 @@ mod tests {
             assert!(interpreter.stack.push(test.input));
             assert!(interpreter.stack.push(U256::from(test.index)));
             let ip = interpreter.bytecode.ip();
-            let context = InstructionContext {
-                host: &mut DummyHost::default(),
-                interpreter: &mut interpreter,
-            };
-            byte(ip, context);
+            interpreter.with_host(&mut DummyHost::default(), |context| byte(ip, context));
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(res, test.expected, "Failed at index: {}", test.index);
         }
@@ -739,11 +723,7 @@ mod tests {
         for test in test_cases {
             assert!(interpreter.stack.push(test.value));
             let ip = interpreter.bytecode.ip();
-            let context = InstructionContext {
-                host: &mut host,
-                interpreter: &mut interpreter,
-            };
-            clz(ip, context);
+            interpreter.with_host(&mut host, |context| clz(ip, context));
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(
                 res, test.expected,

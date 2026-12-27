@@ -268,20 +268,16 @@ fn run<EXT: Default>(
 
 type Observed = EthInterpreter<(usize, u64, usize)>;
 
-fn observe<const OP: u8>(ip: Ip, context: InstructionContext<'_, DummyHost, Observed>) -> Ip {
-    let InstructionContext { interpreter, host } = context;
+fn observe<const OP: u8>(
+    ip: Ip,
+    mut context: InstructionContext<'_, DummyHost, Observed>,
+) -> Ip {
     let default = instruction_table::<Observed, DummyHost>()[OP as usize];
-    let next = default.execute(
-        ip,
-        InstructionContext {
-            interpreter: &mut *interpreter,
-            host,
-        },
-    );
-    interpreter.extend = (
-        interpreter.stack.len(),
-        interpreter.gas.remaining(),
-        interpreter.bytecode.pc_of(next),
+    let next = default.execute(ip, context.reborrow());
+    context.interpreter.extend = (
+        context.interpreter.stack.len(),
+        context.interpreter.gas.remaining(),
+        context.interpreter.bytecode.pc_of(next),
     );
     next
 }

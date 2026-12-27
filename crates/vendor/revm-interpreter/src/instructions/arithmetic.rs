@@ -208,12 +208,10 @@ pub fn exp<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, EXP);
-    popn_top!([op1], op2, context.interpreter);
-    gas!(
-        context.interpreter,
-        context.host.gas_params().exp_cost(*op2)
-    );
+    let (interpreter, host) = context.split();
+    static_gas!(interpreter, EXP);
+    popn_top!([op1], op2, interpreter);
+    gas!(interpreter, host.gas_params().exp_cost(*op2));
     *op2 = op1.pow(*op2);
     ip
 }

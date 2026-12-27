@@ -28,6 +28,94 @@ use crate::{
 use bytecode::Bytecode;
 use primitives::{hardfork::SpecId, Bytes};
 
+/// Type-erased pointer slot holding `&mut H` (thin or fat) while `run_plain`, `step`, or
+/// `with_host` is active. Always null outside those calls; `Clone` resets to null.
+#[repr(C)]
+pub(crate) struct HostPtr([*mut (); 2]);
+
+// SAFETY: `HostPtr` is null outside an active `&mut Interpreter` call; while non-null, the
+// enclosing `Interpreter` is exclusively borrowed on the calling thread.
+unsafe impl Send for HostPtr {}
+unsafe impl Sync for HostPtr {}
+
+impl Default for HostPtr {
+    #[inline]
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
+impl Clone for HostPtr {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::null()
+    }
+}
+
+impl core::fmt::Debug for HostPtr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("<host>")
+    }
+}
+
+impl HostPtr {
+    #[inline]
+    pub(crate) const fn null() -> Self {
+        Self([core::ptr::null_mut(); 2])
+    }
+
+    #[inline(always)]
+    fn raw_copy(&self) -> Self {
+        Self(self.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_mut<H: ?Sized>(host: &mut H) -> Self {
+        const {
+            assert!(core::mem::size_of::<*mut H>() <= core::mem::size_of::<Self>());
+            assert!(core::mem::align_of::<*mut H>() <= core::mem::align_of::<Self>());
+        }
+        let mut raw = Self::null();
+        let ptr: *mut H = host;
+        // SAFETY: size and alignment of `*mut H` fit inside `HostPtr`, verified above.
+        unsafe {
+            core::ptr::write((&raw mut raw.0).cast::<*mut H>(), ptr);
+        }
+        raw
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn as_ptr<H: ?Sized>(&self) -> *mut H {
+        const {
+            assert!(core::mem::size_of::<*mut H>() <= core::mem::size_of::<Self>());
+            assert!(core::mem::align_of::<*mut H>() <= core::mem::align_of::<Self>());
+        }
+        // SAFETY: caller guarantees `self` holds a live `*mut H` written by `from_mut::<H>`.
+        unsafe { core::ptr::read((&raw const self.0).cast::<*mut H>()) }
+    }
+}
+
+struct HostGuard<'a, IW: InterpreterTypes> {
+    interpreter: &'a mut Interpreter<IW>,
+    prev: HostPtr,
+}
+
+impl<'a, IW: InterpreterTypes> HostGuard<'a, IW> {
+    #[inline(always)]
+    fn new<H: ?Sized>(interpreter: &'a mut Interpreter<IW>, host: &mut H) -> Self {
+        let prev = interpreter.host.raw_copy();
+        interpreter.host = HostPtr::from_mut(host);
+        Self { interpreter, prev }
+    }
+}
+
+impl<IW: InterpreterTypes> Drop for HostGuard<'_, IW> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.interpreter.host = self.prev.raw_copy();
+    }
+}
+
 /// Main interpreter structure that contains all components defined in [`InterpreterTypes`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -52,6 +140,8 @@ pub struct Interpreter<WIRE: InterpreterTypes = EthInterpreter> {
     #[cfg_attr(feature = "serde", serde(skip))]
     // Word-sized 0/1 flag avoids sub-word guest loads in each PUSH2.
     pub(crate) fuse_push_jumps: u64,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) host: HostPtr,
 }
 
 impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
@@ -118,6 +208,7 @@ impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
             extend: Default::default(),
             #[cfg(feature = "push-jump-fusion")]
             fuse_push_jumps: 0,
+            host: HostPtr::null(),
         }
     }
 
@@ -145,11 +236,13 @@ impl<EXT: Default> Interpreter<EthInterpreter<EXT>> {
             extend,
             #[cfg(feature = "push-jump-fusion")]
             fuse_push_jumps,
+            host,
         } = self;
         #[cfg(feature = "push-jump-fusion")]
         {
             *fuse_push_jumps = 0;
         }
+        *host = HostPtr::null();
         *bytecode_ref = bytecode;
         *gas = Gas::new_with_regular_gas_and_reservoir(gas_limit, reservoir_remaining_gas);
         if stack.capacity() == 0 {
@@ -311,6 +404,19 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         ));
     }
 
+    /// Runs `f` with `host` installed in this interpreter's context slot.
+    #[inline]
+    pub fn with_host<H: ?Sized, R>(
+        &mut self,
+        host: &mut H,
+        f: impl FnOnce(InstructionContext<'_, H, IW>) -> R,
+    ) -> R {
+        let guard = HostGuard::new(self, host);
+        // SAFETY: `guard` installed `host` and keeps it live until `f` returns.
+        let context = unsafe { InstructionContext::from_installed(guard.interpreter) };
+        f(context)
+    }
+
     /// Executes the instruction at the persisted instruction pointer and persists the next one.
     ///
     /// Single-step entry for inspectors (`revm_inspector::inspect_instructions`); the run loop
@@ -321,27 +427,26 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         instruction_table: &InstructionTable<IW, H>,
         host: &mut H,
     ) {
+        let guard = HostGuard::new(self, host);
         #[cfg(feature = "push-jump-fusion")]
         {
-            self.fuse_push_jumps = 0;
+            guard.interpreter.fuse_push_jumps = 0;
         }
-        let ip = self.bytecode.ip();
+        let ip = guard.interpreter.bytecode.ip();
         // SAFETY: In analysis we are doing padding of bytecode so that we are sure that last
         // byte instruction is STOP so we are safe to just increment program_counter bcs on last instruction
         // it will do noop and just stop execution of this contract
         let (opcode, ip) = unsafe { (*ip, ip.add(1)) };
         // Persist the incremented pointer first so `pc()` after a halt is the byte after the opcode.
-        self.bytecode.set_ip(ip);
+        guard.interpreter.bytecode.set_ip(ip);
 
         let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
 
-        let context = InstructionContext {
-            interpreter: self,
-            host,
-        };
+        // SAFETY: `guard` installed `host` for the duration of this call.
+        let context = unsafe { InstructionContext::from_installed(guard.interpreter) };
         let next = instruction.execute(ip, context);
         if !next.is_null() {
-            self.bytecode.set_ip(next);
+            guard.interpreter.bytecode.set_ip(next);
         }
     }
 
@@ -366,19 +471,19 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         instruction_table: &InstructionTable<IW, H>,
         host: &mut H,
     ) -> InterpreterAction {
+        let guard = HostGuard::new(self, host);
         #[cfg(feature = "push-jump-fusion")]
         {
-            self.fuse_push_jumps = u64::from(crate::instructions::fusion::matches(instruction_table));
+            guard.interpreter.fuse_push_jumps =
+                u64::from(crate::instructions::fusion::matches(instruction_table));
         }
-        let mut ip = self.bytecode.ip();
+        let mut ip = guard.interpreter.bytecode.ip();
         loop {
             // SAFETY: analysed bytecode is padded with STOP, so `ip` stays inside it (see `step`).
             let (opcode, next) = unsafe { (*ip, ip.add(1)) };
             let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
-            let context = InstructionContext {
-                interpreter: self,
-                host,
-            };
+            // SAFETY: `guard` installed `host` for the duration of this loop.
+            let context = unsafe { InstructionContext::from_installed(guard.interpreter) };
             ip = instruction.execute(next, context);
             if ip.is_null() {
                 break;
@@ -386,9 +491,9 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         }
         #[cfg(feature = "push-jump-fusion")]
         {
-            self.fuse_push_jumps = 0;
+            guard.interpreter.fuse_push_jumps = 0;
         }
-        self.take_next_action()
+        guard.interpreter.take_next_action()
     }
 }
 
