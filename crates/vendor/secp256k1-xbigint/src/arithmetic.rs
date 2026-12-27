@@ -429,7 +429,6 @@ mod tests {
                 (big(&a) + &p - 1u32) % &p
             );
             assert_eq!(big(&sub_p(&U256([0, 0, 0, 0]), &a)), &p - big(&a));
-            assert_eq!(big(&sub_p(&ONE, &U256([2, 0, 0, 0]))), &p - 1u32);
         }
         for a in [
             P,

@@ -1,4 +1,4 @@
-use super::{recover_block, verify_and_compute_sender};
+use super::{is_homestead_block, prepare_tx_batch, recover_block, verify_and_compute_sender};
 use crate::{StatelessValidationError, UncompressedPublicKey};
 use alloc::{vec, vec::Vec};
 use alloy_eips::eip2718::Decodable2718;
@@ -134,7 +134,32 @@ fn tx_sender_enforces_homestead_boundary() {
     .unwrap();
     assert_eq!(recovered.senders(), [HIGH_S.sender]);
     assert!(matches!(
-        recover_block(block(HOMESTEAD_BLOCK, vec![tx]), vec![HIGH_S.signer()]),
+        recover_block(
+            block(HOMESTEAD_BLOCK, vec![tx.clone()]),
+            vec![HIGH_S.signer()]
+        ),
+        Err(StatelessValidationError::HomesteadSignatureNotNormalized)
+    ));
+
+    let (items, senders) = prepare_tx_batch(
+        &[HIGH_S.signer()],
+        core::slice::from_ref(&tx),
+        is_homestead_block(HOMESTEAD_BLOCK - 1),
+    )
+    .unwrap();
+    assert_eq!(senders, [HIGH_S.sender]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].r, *tx.signature().r().as_limbs());
+    assert_eq!(items[0].s, *tx.signature().s().as_limbs());
+    assert_eq!(items[0].msg, tx.signature_hash().0);
+    assert_eq!(items[0].key, HIGH_S.key);
+    assert_eq!(items[0].recid, u8::from(tx.signature().v()));
+    assert!(matches!(
+        prepare_tx_batch(
+            &[HIGH_S.signer()],
+            &[tx],
+            is_homestead_block(HOMESTEAD_BLOCK),
+        ),
         Err(StatelessValidationError::HomesteadSignatureNotNormalized)
     ));
 }

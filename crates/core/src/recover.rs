@@ -18,8 +18,7 @@ pub fn recover_block(
         ));
     }
 
-    let chain_spec = crate::mainnet_spec();
-    let is_homestead = chain_spec.is_homestead_active_at_block(block.header.number);
+    let is_homestead = is_homestead_block(block.header.number);
 
     #[cfg(all(
         target_arch = "riscv64",
@@ -44,12 +43,30 @@ pub fn recover_block(
     Ok(RecoveredBlock::new(block, senders, block_hash))
 }
 
+fn is_homestead_block(block_number: u64) -> bool {
+    crate::mainnet_spec().is_homestead_active_at_block(block_number)
+}
+
+fn check_homestead_s(
+    sig: &alloy_primitives::Signature,
+    is_homestead: bool,
+) -> Result<(), StatelessValidationError> {
+    // EIP-2: non-normalized (high-s) signatures are only valid pre-homestead.
+    if is_homestead && sig.s() > alloy_consensus::crypto::SECP256K1N_HALF {
+        return Err(StatelessValidationError::HomesteadSignatureNotNormalized);
+    }
+    Ok(())
+}
+
 /// Layout mirrored by `crates/rv64-guest/src/crypto.rs` for `jeth_verify_tx_batch`.
-#[cfg(all(
-    target_arch = "riscv64",
-    feature = "portable",
-    feature = "guest-instrument",
-    not(feature = "secp-inline")
+#[cfg(any(
+    all(test, not(feature = "secp-inline")),
+    all(
+        target_arch = "riscv64",
+        feature = "portable",
+        feature = "guest-instrument",
+        not(feature = "secp-inline")
+    )
 ))]
 #[repr(C)]
 struct TxSignature {
@@ -61,15 +78,53 @@ struct TxSignature {
     _pad: [u8; 6],
 }
 
-#[cfg(all(
-    target_arch = "riscv64",
-    feature = "portable",
-    feature = "guest-instrument",
-    not(feature = "secp-inline")
+#[cfg(any(
+    all(test, not(feature = "secp-inline")),
+    all(
+        target_arch = "riscv64",
+        feature = "portable",
+        feature = "guest-instrument",
+        not(feature = "secp-inline")
+    )
 ))]
 const _: () = assert!(
     core::mem::size_of::<TxSignature>() == 168 && core::mem::align_of::<TxSignature>() == 8
 );
+
+#[cfg(any(
+    all(test, not(feature = "secp-inline")),
+    all(
+        target_arch = "riscv64",
+        feature = "portable",
+        feature = "guest-instrument",
+        not(feature = "secp-inline")
+    )
+))]
+fn prepare_tx_batch(
+    public_keys: &[UncompressedPublicKey],
+    transactions: &[TransactionSigned],
+    is_homestead: bool,
+) -> Result<(Vec<TxSignature>, Vec<Address>), StatelessValidationError> {
+    let mut items = Vec::with_capacity(transactions.len());
+    let mut senders = Vec::with_capacity(transactions.len());
+    for (vk, tx) in public_keys.iter().zip(transactions) {
+        let sig = tx.signature();
+        check_homestead_s(sig, is_homestead)?;
+        if vk.0[0] != 0x04 {
+            return Err(StatelessValidationError::SignerRecovery);
+        }
+        items.push(TxSignature {
+            r: *sig.r().as_limbs(),
+            s: *sig.s().as_limbs(),
+            msg: tx.signature_hash().0,
+            key: vk.0,
+            recid: u8::from(sig.v()),
+            _pad: [0; 6],
+        });
+        senders.push(Address::from_word(alloy_primitives::keccak256(&vk.0[1..])));
+    }
+    Ok((items, senders))
+}
 
 #[cfg(all(
     target_arch = "riscv64",
@@ -95,27 +150,7 @@ fn verify_tx_batch(
     if transactions.is_empty() {
         return Ok(Vec::new());
     }
-    let mut items = Vec::with_capacity(transactions.len());
-    let mut senders = Vec::with_capacity(transactions.len());
-    for (vk, tx) in public_keys.iter().zip(transactions) {
-        let sig = tx.signature();
-        // EIP-2: non-normalized (high-s) signatures are only valid pre-homestead.
-        if is_homestead && sig.s() > alloy_consensus::crypto::SECP256K1N_HALF {
-            return Err(StatelessValidationError::HomesteadSignatureNotNormalized);
-        }
-        if vk.0[0] != 0x04 {
-            return Err(StatelessValidationError::SignerRecovery);
-        }
-        items.push(TxSignature {
-            r: *sig.r().as_limbs(),
-            s: *sig.s().as_limbs(),
-            msg: tx.signature_hash().0,
-            key: vk.0,
-            recid: u8::from(sig.v()),
-            _pad: [0; 6],
-        });
-        senders.push(Address::from_word(alloy_primitives::keccak256(&vk.0[1..])));
-    }
+    let (items, senders) = prepare_tx_batch(public_keys, transactions, is_homestead)?;
     // SAFETY: `jeth_verify_tx_batch` is exported by `crates/rv64-guest/src/crypto.rs`
     // with the identical `TxSignature` layout; `items` is live for `items.len()`.
     let ok = unsafe { jeth_verify_tx_batch(items.as_ptr(), items.len()) };
@@ -137,11 +172,7 @@ pub(crate) fn verify_and_compute_sender(
     is_homestead: bool,
 ) -> Result<Address, StatelessValidationError> {
     let sig = tx.signature();
-
-    // EIP-2: non-normalized (high-s) signatures are only valid pre-homestead.
-    if is_homestead && sig.s() > alloy_consensus::crypto::SECP256K1N_HALF {
-        return Err(StatelessValidationError::HomesteadSignatureNotNormalized);
-    }
+    check_homestead_s(sig, is_homestead)?;
     let sig_hash = tx.signature_hash();
 
     #[cfg(feature = "secp-inline")]

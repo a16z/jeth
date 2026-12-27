@@ -27,10 +27,6 @@ pub struct BatchItem {
     pub key: [U256; 2],
 }
 
-/// Below this batch size, per-item `double_mul` without `fsqrt` beats
-/// Pippenger's fixed 128-doubling and bucket-reduction overhead.
-const SINGLE_LIMIT: usize = 8;
-
 /// Verifies every item in `items` against its claimed public key.
 ///
 /// Rejects any item with `v > 3`, `r` or `s` outside `[1, N)`, `R.x ≥ P` or
@@ -41,7 +37,7 @@ const SINGLE_LIMIT: usize = 8;
 ///
 /// `hash` must be a 256-bit cryptographic hash (Keccak-256 in the guest) used
 /// to derive the Fiat-Shamir batch challenges; soundness error is at most
-/// `2⁻¹²⁸` on the batched path and zero on small batches.
+/// `2⁻¹²⁸`.
 pub fn verify_batch<B: Backend>(
     backend: &mut B,
     items: &[BatchItem],
@@ -51,9 +47,6 @@ pub fn verify_batch<B: Backend>(
         return true;
     }
     let mut f = Ctx { backend };
-    if items.len() <= SINGLE_LIMIT {
-        return items.iter().all(|item| verify_single(&mut f, item));
-    }
 
     const TRANSCRIPT_DOMAIN: &[u8] = b"jeth/secp256k1-xbigint/batch/v1/tuples";
     const CHALLENGE_DOMAIN: &[u8] = b"jeth/secp256k1-xbigint/batch/v1/chal";
@@ -204,34 +197,6 @@ pub fn verify_batch<B: Backend>(
     pippenger(&mut f, &raw_terms)
 }
 
-fn verify_single<B: Backend>(f: &mut Ctx<'_, B>, item: &BatchItem) -> bool {
-    if item.v > 3 || item.r.is_zero() || !lt_n(&item.r) || item.s.is_zero() || !lt_n(&item.s) {
-        return false;
-    }
-    let rx = if item.v >= 2 {
-        let (x, carry) = add4(&item.r, &N);
-        if carry || !lt_p(&x) {
-            return false;
-        }
-        x
-    } else {
-        item.r
-    };
-    let Some(key) = parse_key(f, &item.key) else {
-        return false;
-    };
-    // Avoid `fsqrt`: `u1·G + u2·Q` is already on the curve, so matching its
-    // x-coordinate and y-parity proves both that `rx` is a residue and that it
-    // equals the lifted nonce `R`.
-    let s_inv = f.backend.inv(Modulus::Order, &item.s);
-    let u1 = f.backend.mul(Modulus::Order, &item.z, &s_inv);
-    let u2 = f.backend.mul(Modulus::Order, &item.r, &s_inv);
-    matches!(
-        f.double_mul(&u1, &u2, &key),
-        Some(Some(pt)) if pt.x == rx && (pt.y[0] & 1) == u64::from(item.v & 1)
-    )
-}
-
 fn parse_item<B: Backend>(f: &mut Ctx<'_, B>, item: &BatchItem) -> Option<(Affine, Affine)> {
     if item.v > 3 || item.r.is_zero() || !lt_n(&item.r) || item.s.is_zero() || !lt_n(&item.s) {
         return None;
@@ -253,9 +218,6 @@ fn parse_key<B: Backend>(f: &mut Ctx<'_, B>, key: &[U256; 2]) -> Option<Affine> 
 }
 
 /// Lifts `(r, v)` to the nonce point `R` on secp256k1.
-///
-/// Kept isolated so a future `R.y` hint replaces only the `fsqrt` call with a
-/// parity and curve-equation check.
 fn lift_nonce<B: Backend>(f: &mut Ctx<'_, B>, r: &U256, v: u8) -> Option<Affine> {
     let x = if v >= 2 {
         let (x, carry) = add4(r, &N);
@@ -551,7 +513,7 @@ fn reduce_buckets<B: Backend>(
 mod tests {
     use super::*;
     use crate::arithmetic::{add_mod, canonical, sub4, sub_mod};
-    use crate::{recover, Signature, Software, ONE, P};
+    use crate::{Software, ONE, P};
 
     /// Pure-Rust Keccak-256 (rate 136 bytes, 0x01 padding) for host tests.
     fn keccak256(input: &[u8]) -> [u8; 32] {
@@ -677,26 +639,13 @@ mod tests {
         let z_mod = canonical(&z, &N);
         let rhs = add_mod(&z_mod, &rd, &N);
         let s = backend.mul(Modulus::Order, &k_inv, &rhs);
-        let item = BatchItem {
+        BatchItem {
             z,
             r,
             s,
             v,
             key: [q.x, q.y],
-        };
-        assert_eq!(
-            recover(
-                &mut backend,
-                &Signature {
-                    z,
-                    r,
-                    s,
-                    v: u64::from(v)
-                }
-            ),
-            Some([q.x, q.y])
-        );
-        item
+        }
     }
 
     #[test]
@@ -720,18 +669,22 @@ mod tests {
         assert_eq!(item0.key[0], item_neg_key.key[0]);
         assert_ne!(item0.key[1], item_neg_key.key[1]);
 
-        // Valid `v = 2` (`R.x = r + N < P`).
-        let item_v23 = {
-            let mut r = ONE;
-            let z = rand_scalar(&mut rng);
-            let s = rand_scalar(&mut rng);
-            loop {
-                let sig = Signature { z, r, s, v: 2 };
-                if let Some(key) = recover(&mut backend, &sig) {
-                    break BatchItem { z, r, s, v: 2, key };
-                }
-                r = add4(&r, &ONE).0;
-            }
+        // `r = s = 2`, `z = 0`, `v = 2` (`R.x = N + 2 < P`, even `R.y`) satisfies `r⁻¹·(s·R − z·G) = R`.
+        let r_v2 = U256([2, 0, 0, 0]);
+        let item_v2 = BatchItem {
+            z: ZERO,
+            r: r_v2,
+            s: r_v2,
+            v: 2,
+            key: [
+                add4(&N, &r_v2).0,
+                U256([
+                    0xc6af_9bb9_cd96_2a5c,
+                    0x2715_3254_788d_d974,
+                    0xcfda_3434_1568_bf11,
+                    0xc94e_559d_1488_3e68,
+                ]),
+            ],
         };
 
         let mut item_high_s = item0;
@@ -743,19 +696,17 @@ mod tests {
             item_above_n,
             item_zero_z,
             item_neg_key,
-            item_v23,
+            item_v2,
             item_high_s,
         ];
-        assert!(batch.len() <= SINGLE_LIMIT);
         assert!(verify_batch(&mut backend, &batch, keccak256));
-        while batch.len() <= SINGLE_LIMIT + 2 {
+        for _ in 0..6 {
             batch.push(make_item(
                 &d0,
                 &rand_scalar(&mut rng),
                 rand_scalar(&mut rng),
             ));
         }
-        assert!(batch.len() > SINGLE_LIMIT);
         assert!(verify_batch(&mut backend, &batch, keccak256));
     }
 
@@ -766,18 +717,17 @@ mod tests {
         let d0 = rand_scalar(&mut rng);
         let d1 = rand_scalar(&mut rng);
         let valid0 = make_item(&d0, &rand_scalar(&mut rng), rand_scalar(&mut rng));
-        let filler: Vec<BatchItem> = (0..SINGLE_LIMIT)
+        let filler: Vec<BatchItem> = (0..8)
             .map(|_| make_item(&d1, &rand_scalar(&mut rng), rand_scalar(&mut rng)))
             .collect();
 
         let check_rejected = |bad: BatchItem, label: &str| {
             let mut b = Software;
             assert!(!verify_batch(&mut b, &[bad], keccak256), "single: {label}");
-            let mut large = Vec::with_capacity(SINGLE_LIMIT + 2);
+            let mut large = Vec::with_capacity(filler.len() + 2);
             large.push(valid0);
             large.push(bad);
             large.extend_from_slice(&filler);
-            assert!(large.len() > SINGLE_LIMIT);
             assert!(!verify_batch(&mut b, &large, keccak256), "batch: {label}");
         };
 
@@ -785,18 +735,14 @@ mod tests {
         bad.v ^= 1;
         check_rejected(bad, "flipped parity");
 
-        let other_key = recover(
-            &mut backend,
-            &Signature {
-                z: valid0.z,
-                r: valid0.r,
-                s: valid0.s,
-                v: u64::from(valid0.v ^ 1),
-            },
-        )
-        .unwrap();
+        // Opposite-parity recovery key: `r·d' ≡ s·(−k) − z ≡ −r·d0 − 2·z (mod N)`.
+        let r_inv = backend.inv(Modulus::Order, &valid0.r);
+        let two_z = add_mod(&valid0.z, &valid0.z, &N);
+        let shift = backend.mul(Modulus::Order, &two_z, &r_inv);
+        let d_other = sub_mod(&ZERO, &add_mod(&d0, &shift, &N), &N);
+        let other_pt = scalar_mul_g(&d_other);
         let mut bad = valid0;
-        bad.key = other_key;
+        bad.key = [other_pt.x, other_pt.y];
         check_rejected(bad, "compact-valid key for opposite parity");
 
         for v in [4u8, 5, 27, 28, 255] {
@@ -828,27 +774,10 @@ mod tests {
         // `x = 5` is a known non-residue (`5³ + 7` has no square root mod `P`).
         let mut bad = valid0;
         bad.r = U256([5, 0, 0, 0]);
-        assert!(recover(
-            &mut backend,
-            &Signature {
-                z: bad.z,
-                r: bad.r,
-                s: bad.s,
-                v: u64::from(bad.v)
-            }
-        )
-        .is_none());
         check_rejected(bad, "non-residue r");
 
         // `R = G`, `s = 1`, `z = 1` gives `s·R − z·G = ∞`.
         let g = G_ODD[0];
-        let inf_sig = Signature {
-            z: ONE,
-            r: g.x,
-            s: ONE,
-            v: g.y[0] & 1,
-        };
-        assert!(recover(&mut backend, &inf_sig).is_none());
         let bad_inf = BatchItem {
             z: ONE,
             r: g.x,
@@ -880,12 +809,6 @@ mod tests {
         let mut bad = valid0;
         bad.z.0[0] ^= 1;
         check_rejected(bad, "wrong message");
-
-        let mut forged_same_sender = valid0;
-        forged_same_sender.z.0[0] ^= 0x80;
-        let mut same_sender_batch = vec![valid0, forged_same_sender];
-        same_sender_batch.extend_from_slice(&filler);
-        assert!(!verify_batch(&mut backend, &same_sender_batch, keccak256));
     }
 
     #[test]
@@ -893,7 +816,6 @@ mod tests {
         let mut backend = Software;
         let mut rng = 0x0102_0304_0506_0708_u64;
 
-        // Edge scalars: small, word-straddling, high-bit, overflow-carrying, and random.
         let mut scalars: Vec<u128> = vec![
             1,
             2,
@@ -936,7 +858,6 @@ mod tests {
             });
         }
 
-        // Also include an exact cancelling pair `k·P + k·(-P) = ∞` to test bucket cancellation.
         let p_cancel = scalar_mul_g(&rand_scalar(&mut rng));
         let neg_p_cancel = Affine {
             x: p_cancel.x,

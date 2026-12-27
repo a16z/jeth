@@ -290,8 +290,7 @@ impl<B: Backend> Ctx<'_, B> {
         wnaf_col(k2, &mut digits, 1);
         wnaf_col(m1, &mut digits, 2);
         wnaf_col(m2, &mut digits, 3);
-        // The accumulator is updated in place: moving a 96-byte `Option<Affine>`
-        // compiles to a `memcpy` call.
+        // The accumulator is updated in place to avoid `memcpy` on `Option<Affine>` moves.
         let mut q = Affine { x: ZERO, y: ZERO };
         let mut finite = false;
         for row in digits.iter().rev() {
