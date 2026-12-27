@@ -36,12 +36,12 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS="$guest_flags" cargo +1.99.1 build \
     -Zbuild-std-features=compiler-builtins-mem
 guest_elf=$CARGO_TARGET_DIR/riscv64imac-unknown-none-elf/release/ethereum-block-guest
 # Jump fusion turns on only where the instruction table and the gate in
-# revm-interpreter's fusion::matches hold the same copy of each of its six
+# revm-interpreter's fusion::matches hold the same copy of each of its nine
 # handlers. Refuse an ELF with a second copy of any of them.
 handlers=$("${NM:-llvm-nm}" --demangle "$guest_elf" |
-    grep -E ' revm_interpreter::instructions::(control::jump|control::jumpi|control::jumpdest|fusion::push2|fusion::test_jump::<false|fusion::test_jump::<true)[:,]' |
+    grep -E ' revm_interpreter::instructions::(control::jump|control::jumpi|control::jumpdest|fusion::push2|fusion::push4|fusion::test_jump::<false|fusion::test_jump::<true|fusion::cmp_jump::<false|fusion::cmp_jump::<true)[:,]' |
     sed -E 's/^[0-9a-f]+ . //; s/::<(false|true),.*/ \1/; s/::<.*//' | sort)
-if [[ $(uniq <<< "$handlers" | wc -l) -ne 6 || -n $(uniq -d <<< "$handlers") ]]; then
+if [[ $(uniq <<< "$handlers" | wc -l) -ne 9 || -n $(uniq -d <<< "$handlers") ]]; then
     printf 'jump fusion needs one copy of each handler; found:\n%s\n' "$handlers" >&2
     exit 1
 fi

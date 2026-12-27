@@ -20,6 +20,25 @@ pub(super) fn add_word(a: U256, b: U256) -> U256 {
 }
 
 #[inline(always)]
+pub(super) fn sub_word(a: U256, b: U256) -> U256 {
+    let x = a.as_limbs();
+    let y = b.as_limbs();
+    if (x[1] | x[2] | x[3] | y[1] | y[2] | y[3]) == 0 && x[0] >= y[0] {
+        U256::from_limbs([x[0] - y[0], 0, 0, 0])
+    } else {
+        let (l0, b0) = x[0].overflowing_sub(y[0]);
+        let (t1, b1a) = x[1].overflowing_sub(y[1]);
+        let (l1, b1b) = t1.overflowing_sub(b0 as u64);
+        let b1 = b1a | b1b;
+        let (t2, b2a) = x[2].overflowing_sub(y[2]);
+        let (l2, b2b) = t2.overflowing_sub(b1 as u64);
+        let b2 = b2a | b2b;
+        let l3 = x[3].wrapping_sub(y[3]).wrapping_sub(b2 as u64);
+        U256::from_limbs([l0, l1, l2, l3])
+    }
+}
+
+#[inline(always)]
 pub(super) fn mul_word(a: U256, b: U256) -> U256 {
     let x = a.as_limbs();
     let y = b.as_limbs();
@@ -68,8 +87,9 @@ pub fn add<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ADD);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, ADD);
+    popn_top!([op1], op2, interpreter);
     *op2 = add_word(op1, *op2);
     ip
 }
@@ -80,8 +100,9 @@ pub fn mul<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MUL);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, MUL);
+    popn_top!([op1], op2, interpreter);
     *op2 = mul_word(op1, *op2);
     ip
 }
@@ -91,9 +112,10 @@ pub fn sub<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SUB);
-    popn_top!([op1], op2, context.interpreter);
-    *op2 = op1.wrapping_sub(*op2);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, SUB);
+    popn_top!([op1], op2, interpreter);
+    *op2 = sub_word(op1, *op2);
     ip
 }
 
@@ -103,8 +125,9 @@ pub fn div<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, DIV);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, DIV);
+    popn_top!([op1], op2, interpreter);
     div_word(op1, op2);
     ip
 }
@@ -116,8 +139,9 @@ pub fn sdiv<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SDIV);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, SDIV);
+    popn_top!([op1], op2, interpreter);
     *op2 = i256_div(op1, *op2);
     ip
 }
@@ -129,8 +153,9 @@ pub fn rem<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MOD);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, MOD);
+    popn_top!([op1], op2, interpreter);
     if !op2.is_zero() {
         *op2 = op1.wrapping_rem(*op2);
     }
@@ -144,8 +169,9 @@ pub fn smod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SMOD);
-    popn_top!([op1], op2, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, SMOD);
+    popn_top!([op1], op2, interpreter);
     *op2 = i256_mod(op1, *op2);
     ip
 }
@@ -157,8 +183,9 @@ pub fn addmod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ADDMOD);
-    popn_top!([op1, op2], op3, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, ADDMOD);
+    popn_top!([op1, op2], op3, interpreter);
     *op3 = op1.add_mod(op2, *op3);
     ip
 }
@@ -170,8 +197,9 @@ pub fn mulmod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MULMOD);
-    popn_top!([op1, op2], op3, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, MULMOD);
+    popn_top!([op1, op2], op3, interpreter);
     mul_mod(&op1, &op2, op3);
     ip
 }
@@ -208,12 +236,10 @@ pub fn exp<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, EXP);
-    popn_top!([op1], op2, context.interpreter);
-    gas!(
-        context.interpreter,
-        context.host.gas_params().exp_cost(*op2)
-    );
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, EXP);
+    popn_top!([op1], op2, interpreter);
+    gas!(interpreter, host.gas_params().exp_cost(*op2));
     *op2 = op1.pow(*op2);
     ip
 }
@@ -252,8 +278,9 @@ pub fn signextend<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SIGNEXTEND);
-    popn_top!([ext], x, context.interpreter);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, SIGNEXTEND);
+    popn_top!([ext], x, interpreter);
     // For 31 we also don't need to do anything.
     if ext < U256::from(31) {
         let ext = ext.as_limbs()[0];
@@ -267,7 +294,7 @@ pub fn signextend<WIRE: InterpreterTypes, H: ?Sized>(
 
 #[cfg(test)]
 mod small_word_tests {
-    use super::{add_word, div_word, mul_word};
+    use super::{add_word, div_word, mul_word, sub_word};
     use primitives::U256;
 
     #[test]
@@ -283,6 +310,7 @@ mod small_word_tests {
         for &a in &values {
             for &b in &values {
                 assert_eq!(add_word(a, b), a.wrapping_add(b));
+                assert_eq!(sub_word(a, b), a.wrapping_sub(b));
                 assert_eq!(mul_word(a, b), a.wrapping_mul(b));
                 assert_eq!(
                     {
@@ -315,6 +343,7 @@ mod small_word_tests {
                 (U256::from(a.as_limbs()[0]), b),
             ] {
                 assert_eq!(add_word(a, b), a.wrapping_add(b));
+                assert_eq!(sub_word(a, b), a.wrapping_sub(b));
                 assert_eq!(mul_word(a, b), a.wrapping_mul(b));
                 assert_eq!(
                     {

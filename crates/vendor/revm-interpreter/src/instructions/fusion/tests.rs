@@ -88,7 +88,9 @@ fn push_jump_boundaries_match_single_step() {
 }
 
 fn custom_halt(_: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
-    context.interpreter.halt(InstructionResult::InvalidFEOpcode)
+    context
+        .into_interpreter()
+        .halt(InstructionResult::InvalidFEOpcode)
 }
 
 #[test]
@@ -268,17 +270,14 @@ fn run<EXT: Default>(
 
 type Observed = EthInterpreter<(usize, u64, usize)>;
 
-fn observe<const OP: u8>(ip: Ip, context: InstructionContext<'_, DummyHost, Observed>) -> Ip {
-    let InstructionContext { interpreter, host } = context;
+fn observe<const OP: u8>(
+    ip: Ip,
+    mut context: InstructionContext<'_, DummyHost, Observed>,
+) -> Ip {
     let default = instruction_table::<Observed, DummyHost>()[OP as usize];
-    let next = default.execute(
-        ip,
-        InstructionContext {
-            interpreter: &mut *interpreter,
-            host,
-        },
-    );
-    interpreter.extend = (
+    let next = default.execute(ip, context.reborrow());
+    let interpreter = context.into_interpreter();
+    *interpreter.extend = (
         interpreter.stack.len(),
         interpreter.gas.remaining(),
         interpreter.bytecode.pc_of(next),
@@ -352,5 +351,192 @@ fn immediate_is_big_endian() {
             (InstructionResult::Stop, gas_used, 0),
             "head={head:x?}"
         );
+    }
+}
+
+#[test]
+fn cmp_and_push4_fusions_match_single_step_across_boundaries() {
+    let table = instruction_table::<EthInterpreter, DummyHost>();
+    assert!(matches(&table));
+
+    for op in [LT, GT] {
+        for target in [0_u16, 7] {
+            let [hi, lo] = target.to_be_bytes();
+            let code = [op, PUSH2, hi, lo, JUMPI, GAS, STOP, JUMPDEST, STOP];
+            for depth in [0, 1, 2, 1023, 1024] {
+                for &a in &[U256::ZERO, U256::from(1), U256::MAX] {
+                    for &b in &[U256::ZERO, U256::from(2), U256::MAX] {
+                        let mut v = vec![a; depth];
+                        if depth >= 2 {
+                            v[depth - 2] = b;
+                        }
+                        for gas in 0..24 {
+                            compare_values(&code, &v, gas, &table, SpecId::AMSTERDAM);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for cmp_op in [EQ, LT, GT] {
+        for target in [0_u16, 12] {
+            let [hi, lo] = target.to_be_bytes();
+            let code = [
+                PUSH4, 0x12, 0x34, 0x56, 0x78, cmp_op, PUSH2, hi, lo, JUMPI, GAS, STOP, JUMPDEST,
+                STOP,
+            ];
+            for depth in [0, 1, 1023, 1024] {
+                for &x in &[
+                    U256::ZERO,
+                    U256::from(0x1234_5678_u64),
+                    U256::from(0x1234_5679_u64),
+                    U256::MAX,
+                ] {
+                    let v = vec![x; depth];
+                    for gas in [0, 2, 3, 5, 6, 9, 18, 19, 20, 25, 40] {
+                        compare_values(&code, &v, gas, &table, SpecId::AMSTERDAM);
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit taken vs fallthrough assertions for PUSH4+EQ at target 12:
+    // taken costs 3+3+3+10+1 = 20 and skips GAS; fallthrough costs 3+3+3+10+2 = 21 and pushes GAS.
+    let push4_eq = [
+        PUSH4, 0x12, 0x34, 0x56, 0x78, EQ, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST, STOP,
+    ];
+    let run_with_gas = |x: U256, gas: u64| {
+        let mut i = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(&push4_eq))),
+            InputsImpl::default(),
+            false,
+            SpecId::AMSTERDAM,
+            gas,
+        );
+        assert!(i.stack.push(x));
+        let action = i.run_plain(&table, &mut DummyHost::default());
+        (action.instruction_result().unwrap(), i)
+    };
+    let taken_val = U256::from(0x1234_5678_u64);
+    let (res, i) = run_with_gas(taken_val, 18);
+    assert_eq!(res, InstructionResult::OutOfGas);
+    assert_eq!(i.stack.len(), 2); // OOG at JUMPI before popping target and condition
+    let (res, i) = run_with_gas(taken_val, 19);
+    assert_eq!(res, InstructionResult::OutOfGas);
+    assert!(i.stack.is_empty()); // JUMPI popped and jumped; JUMPDEST at 12 ran out of its 1 gas
+    let (res, i) = run_with_gas(taken_val, 20);
+    assert_eq!(res, InstructionResult::Stop);
+    assert_eq!(i.gas.remaining(), 0);
+    assert!(i.stack.is_empty());
+    let (res, i) = run_with_gas(taken_val, 25);
+    assert_eq!(res, InstructionResult::Stop);
+    assert_eq!(i.gas.remaining(), 5);
+    assert!(i.stack.is_empty());
+    let (res, i) = run_with_gas(U256::ZERO, 25);
+    assert_eq!(res, InstructionResult::Stop);
+    assert_eq!(i.gas.remaining(), 4);
+    assert_eq!(i.stack.data(), &[U256::from(4)]);
+}
+
+#[test]
+fn custom_push4_lt_gt_handlers_disable_fusion() {
+    let cases: [(u8, &[u8], &[U256]); 5] = [
+        (
+            PUSH4,
+            &[
+                PUSH4, 0, 0, 0, 1, EQ, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST, STOP,
+            ],
+            &[U256::from(1)],
+        ),
+        (
+            LT,
+            &[LT, PUSH2, 0, 7, JUMPI, GAS, STOP, JUMPDEST, STOP],
+            &[U256::from(2), U256::from(1)],
+        ),
+        (
+            LT,
+            &[
+                PUSH4, 0, 0, 0, 1, LT, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST, STOP,
+            ],
+            &[U256::from(2)],
+        ),
+        (
+            GT,
+            &[GT, PUSH2, 0, 7, JUMPI, GAS, STOP, JUMPDEST, STOP],
+            &[U256::from(1), U256::from(2)],
+        ),
+        (
+            GT,
+            &[
+                PUSH4, 0, 0, 0, 2, GT, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST, STOP,
+            ],
+            &[U256::from(1)],
+        ),
+    ];
+
+    for (op, code, values) in cases {
+        let mut custom = instruction_table::<EthInterpreter, DummyHost>();
+        custom[op as usize] = Instruction::new(custom_halt);
+        assert!(!matches(&custom), "custom slot {op:#x} must disable fusion");
+        compare_values(code, values, 100, &custom, SpecId::AMSTERDAM);
+        assert_eq!(
+            run(&custom, code, values).0,
+            InstructionResult::InvalidFEOpcode,
+            "custom slot {op:#x} did not run"
+        );
+    }
+}
+
+#[test]
+fn fused_jump_into_call_forwards_63_64_gas_at_boundaries() {
+    use crate::interpreter_action::{FrameInput, InterpreterAction};
+
+    let table = instruction_table::<EthInterpreter, DummyHost>();
+    assert!(matches(&table));
+
+    // Taken PUSH4+EQ+PUSH2+JUMPI+JUMPDEST costs 20 gas; warm CALL under DummyHost costs 100 gas.
+    let code = [
+        PUSH4, 0x12, 0x34, 0x56, 0x78, EQ, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST, CALL, STOP,
+    ];
+    // Bottom-to-top: CALL args [out_len, out_off, in_len, in_off, value, to, gas_limit=MAX],
+    // topped by the selector word matching PUSH4.
+    let values = [
+        U256::ZERO,
+        U256::ZERO,
+        U256::ZERO,
+        U256::ZERO,
+        U256::ZERO,
+        U256::ZERO,
+        U256::MAX,
+        U256::from(0x1234_5678_u64),
+    ];
+
+    for rem_before_63_64 in [63_u64, 64, 65, 128] {
+        let initial_gas = 120 + rem_before_63_64;
+        compare_values(&code, &values, initial_gas, &table, SpecId::AMSTERDAM);
+
+        let mut i = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(&code))),
+            InputsImpl::default(),
+            false,
+            SpecId::AMSTERDAM,
+            initial_gas,
+        );
+        for &value in &values {
+            assert!(i.stack.push(value));
+        }
+        let action = i.run_plain(&table, &mut DummyHost::default());
+        let expected_forwarded = rem_before_63_64 - rem_before_63_64 / 64;
+        match action {
+            InterpreterAction::NewFrame(FrameInput::Call(call)) => {
+                assert_eq!(call.gas_limit, expected_forwarded);
+                assert_eq!(i.gas.remaining(), rem_before_63_64 / 64);
+            }
+            other => panic!("expected Call frame, got {other:?}"),
+        }
     }
 }

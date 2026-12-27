@@ -11,9 +11,10 @@ pub fn chainid<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CHAINID);
-    check!(context.interpreter, ISTANBUL);
-    push!(context.interpreter, context.host.chain_id());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, CHAINID);
+    check!(interpreter, ISTANBUL);
+    push!(interpreter, host.chain_id());
     ip
 }
 
@@ -24,11 +25,9 @@ pub fn coinbase<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, COINBASE);
-    push!(
-        context.interpreter,
-        context.host.beneficiary().into_word().into()
-    );
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, COINBASE);
+    push!(interpreter, host.beneficiary().into_word().into());
     ip
 }
 
@@ -39,8 +38,9 @@ pub fn timestamp<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, TIMESTAMP);
-    push!(context.interpreter, context.host.timestamp());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, TIMESTAMP);
+    push!(interpreter, host.timestamp());
     ip
 }
 
@@ -51,8 +51,9 @@ pub fn block_number<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, NUMBER);
-    push!(context.interpreter, context.host.block_number());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, NUMBER);
+    push!(interpreter, host.block_number());
     ip
 }
 
@@ -63,17 +64,13 @@ pub fn difficulty<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, DIFFICULTY);
-    if context
-        .interpreter
-        .runtime_flag
-        .spec_id()
-        .is_enabled_in(MERGE)
-    {
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, DIFFICULTY);
+    if interpreter.runtime_flag.spec_id().is_enabled_in(MERGE) {
         // Unwrap is safe as this fields is checked in validation handler.
-        push!(context.interpreter, context.host.prevrandao().unwrap());
+        push!(interpreter, host.prevrandao().unwrap());
     } else {
-        push!(context.interpreter, context.host.difficulty());
+        push!(interpreter, host.difficulty());
     }
     ip
 }
@@ -85,8 +82,9 @@ pub fn gaslimit<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, GASLIMIT);
-    push!(context.interpreter, context.host.gas_limit());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, GASLIMIT);
+    push!(interpreter, host.gas_limit());
     ip
 }
 
@@ -95,9 +93,10 @@ pub fn basefee<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, BASEFEE);
-    check!(context.interpreter, LONDON);
-    push!(context.interpreter, context.host.basefee());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, BASEFEE);
+    check!(interpreter, LONDON);
+    push!(interpreter, host.basefee());
     ip
 }
 
@@ -106,9 +105,10 @@ pub fn blob_basefee<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, BLOBBASEFEE);
-    check!(context.interpreter, CANCUN);
-    push!(context.interpreter, context.host.blob_gasprice());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, BLOBBASEFEE);
+    check!(interpreter, CANCUN);
+    push!(interpreter, host.blob_gasprice());
     ip
 }
 
@@ -117,8 +117,9 @@ pub fn slot_num<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SLOTNUM);
-    check!(context.interpreter, AMSTERDAM);
-    push!(context.interpreter, context.host.slot_num());
+    let (mut interpreter, host) = context.split();
+    static_gas!(interpreter, SLOTNUM);
+    check!(interpreter, AMSTERDAM);
+    push!(interpreter, host.slot_num());
     ip
 }

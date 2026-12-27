@@ -90,41 +90,84 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
     // SAFETY: `offset + 32 <= data.len()` (callers resize / bounds-check first).
     let p = unsafe { data.as_ptr().add(offset) };
     let s = p as usize & 7;
-    if s == 0 {
+    let (l0, l1, l2, l3) = if s == 0 {
         // SAFETY: `p` is 8-aligned and bytes [offset, offset + 32) are in bounds.
-        return unsafe {
+        unsafe {
             let w = p.cast::<u64>();
-            U256::from_limbs([
-                bswap64(*w.add(3)),
-                bswap64(*w.add(2)),
-                bswap64(*w.add(1)),
-                bswap64(*w),
-            ])
+            (*w, *w.add(1), *w.add(2), *w.add(3))
+        }
+    } else {
+        if CHECK_WINDOW && (offset < s || offset + 40 - s > data.len()) {
+            return read_u256_be_bytes(&data[offset..offset + 32]);
+        }
+        let sh = (s * 8) as u32;
+        let inv = 64 - sh;
+        // SAFETY: `a` is the 8-aligned word containing `p`; each of the five words
+        // read holds at least one byte of [offset, offset + 32) (containing-word
+        // rule in module docs); natively the window was checked to lie in `data`.
+        unsafe {
+            let a = (p as usize & !7) as *const u64;
+            let w0 = load_word::<0>(a);
+            let w1 = load_word::<1>(a);
+            let w2 = load_word::<2>(a);
+            let w3 = load_word::<3>(a);
+            let w4 = load_word::<4>(a);
+            // Little-endian target: `l0` is the LE u64 of bytes [p, p + 8), i.e.
+            // the most significant 8 big-endian bytes.
+            (
+                (w0 >> sh) | (w1 << inv),
+                (w1 >> sh) | (w2 << inv),
+                (w2 >> sh) | (w3 << inv),
+                (w3 >> sh) | (w4 << inv),
+            )
+        }
+    };
+    u256_from_be_words(l0, l1, l2, l3)
+}
+
+#[inline(always)]
+fn u256_from_be_words(l0: u64, l1: u64, l2: u64, l3: u64) -> U256 {
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    {
+        if (l0 | l1 | l2) == 0 {
+            let low = if (l3 << 8) == 0 {
+                l3 >> 56
+            } else {
+                bswap64(l3)
+            };
+            return U256::from_limbs([low, 0, 0, 0]);
+        }
+        let (m16, m8) = bswap64_masks();
+        let r0 = if l3 == 0 {
+            0
+        } else {
+            bswap64_with_masks(l3, m16, m8)
         };
+        let r1 = if l2 == 0 {
+            0
+        } else {
+            bswap64_with_masks(l2, m16, m8)
+        };
+        let r2 = if l1 == 0 {
+            0
+        } else {
+            bswap64_with_masks(l1, m16, m8)
+        };
+        let r3 = if l0 == 0 {
+            0
+        } else {
+            bswap64_with_masks(l0, m16, m8)
+        };
+        U256::from_limbs([r0, r1, r2, r3])
     }
-    if CHECK_WINDOW && (offset < s || offset + 40 - s > data.len()) {
-        return read_u256_be_bytes(&data[offset..offset + 32]);
-    }
-    let sh = (s * 8) as u32;
-    let inv = 64 - sh;
-    // SAFETY: `a` is the 8-aligned word containing `p`; each of the five words
-    // read holds at least one byte of [offset, offset + 32) — containing-word
-    // rule (module docs); natively the window was checked to lie in `data`.
-    unsafe {
-        let a = (p as usize & !7) as *const u64;
-        let w0 = load_word::<0>(a);
-        let w1 = load_word::<1>(a);
-        let w2 = load_word::<2>(a);
-        let w3 = load_word::<3>(a);
-        let w4 = load_word::<4>(a);
-        // Little-endian target: `l0` is the LE u64 of bytes [p, p + 8), i.e.
-        // the most significant 8 big-endian bytes.
-        let l0 = (w0 >> sh) | (w1 << inv);
-        let l1 = (w1 >> sh) | (w2 << inv);
-        let l2 = (w2 >> sh) | (w3 << inv);
-        let l3 = (w3 >> sh) | (w4 << inv);
-        U256::from_limbs([bswap64(l3), bswap64(l2), bswap64(l1), bswap64(l0)])
-    }
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    )))]
+    U256::from_limbs([bswap64(l3), bswap64(l2), bswap64(l1), bswap64(l0)])
 }
 
 #[cold]
@@ -145,13 +188,9 @@ pub(crate) fn write_u256_be(data: &mut [u8], offset: usize, value: &U256) {
     // SAFETY: `offset + 32 <= data.len()` (callers resize first).
     let p = unsafe { data.as_mut_ptr().add(offset) };
     let s = p as usize & 7;
-    let limbs = value.as_limbs();
     // `v0` holds the most significant 8 big-endian bytes as the LE u64 to be
     // stored at the lowest address.
-    let v0 = bswap64(limbs[3]);
-    let v1 = bswap64(limbs[2]);
-    let v2 = bswap64(limbs[1]);
-    let v3 = bswap64(limbs[0]);
+    let [v0, v1, v2, v3] = be_words_from_u256(value);
     if s == 0 {
         // SAFETY: `p` is 8-aligned and bytes [offset, offset + 32) are in bounds.
         unsafe {
@@ -182,10 +221,118 @@ pub(crate) fn write_u256_be(data: &mut [u8], offset: usize, value: &U256) {
     }
 }
 
+#[inline(always)]
+fn be_words_from_u256(value: &U256) -> [u64; 4] {
+    let limbs = value.as_limbs();
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    {
+        if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+            let v3 = if (limbs[0] >> 8) == 0 {
+                limbs[0] << 56
+            } else {
+                bswap64(limbs[0])
+            };
+            return [0, 0, 0, v3];
+        }
+        let (m16, m8) = bswap64_masks();
+        let v0 = if limbs[3] == 0 {
+            0
+        } else {
+            bswap64_with_masks(limbs[3], m16, m8)
+        };
+        let v1 = if limbs[2] == 0 {
+            0
+        } else {
+            bswap64_with_masks(limbs[2], m16, m8)
+        };
+        let v2 = if limbs[1] == 0 {
+            0
+        } else {
+            bswap64_with_masks(limbs[1], m16, m8)
+        };
+        let v3 = if limbs[0] == 0 {
+            0
+        } else {
+            bswap64_with_masks(limbs[0], m16, m8)
+        };
+        [v0, v1, v2, v3]
+    }
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    )))]
+    [
+        bswap64(limbs[3]),
+        bswap64(limbs[2]),
+        bswap64(limbs[1]),
+        bswap64(limbs[0]),
+    ]
+}
+
 #[cold]
 #[inline(never)]
 fn write_u256_be_bytes(bytes: &mut [u8], value: &U256) {
     bytes.copy_from_slice(&value.to_be_bytes::<32>());
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    not(all(target_os = "none", feature = "jolt-byte-swap"))
+))]
+#[inline(always)]
+fn bswap64_masks() -> (u64, u64) {
+    let m16: u64 = 0x0000_ffff_0000_ffff;
+    let m8: u64;
+    // SAFETY: register-only arithmetic deriving `0x00ff_00ff_00ff_00ff` from `m16`
+    // in two instructions without LLVM constant-folding it back into a separate literal.
+    unsafe {
+        core::arch::asm!(
+            "slli {m8}, {m16}, 8",
+            "xor  {m8}, {m8}, {m16}",
+            m16 = in(reg) m16,
+            m8 = out(reg) m8,
+            options(pure, nomem, nostack),
+        );
+    }
+    (m16, m8)
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    not(all(target_os = "none", feature = "jolt-byte-swap"))
+))]
+#[inline(always)]
+fn bswap64_with_masks(x: u64, m16: u64, m8: u64) -> u64 {
+    let out: u64;
+    // SAFETY: register-only arithmetic on the named operands; no memory
+    // access, no stack use.
+    unsafe {
+        core::arch::asm!(
+            "srli {t}, {x}, 32",
+            "slli {o}, {x}, 32",
+            "or   {o}, {o}, {t}",
+            "srli {t}, {o}, 16",
+            "and  {t}, {t}, {m16}",
+            "and  {o}, {o}, {m16}",
+            "slli {o}, {o}, 16",
+            "or   {o}, {o}, {t}",
+            "srli {t}, {o}, 8",
+            "and  {t}, {t}, {m8}",
+            "and  {o}, {o}, {m8}",
+            "slli {o}, {o}, 8",
+            "or   {o}, {o}, {t}",
+            x = in(reg) x,
+            m16 = in(reg) m16,
+            m8 = in(reg) m8,
+            o = out(reg) out,
+            t = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
 }
 
 /// Byte-swaps `x`. Jolt's existing `VirtualRev8W` reverses bytes within
@@ -222,33 +369,8 @@ pub(crate) fn bswap64(x: u64) -> u64 {
         not(all(target_os = "none", feature = "jolt-byte-swap"))
     ))]
     {
-        let out: u64;
-        // SAFETY: register-only arithmetic on the named operands; no memory
-        // access, no stack use.
-        unsafe {
-            core::arch::asm!(
-                "srli {t}, {x}, 32",
-                "slli {o}, {x}, 32",
-                "or   {o}, {o}, {t}",
-                "srli {t}, {o}, 16",
-                "and  {t}, {t}, {m16}",
-                "and  {o}, {o}, {m16}",
-                "slli {o}, {o}, 16",
-                "or   {o}, {o}, {t}",
-                "srli {t}, {o}, 8",
-                "and  {t}, {t}, {m8}",
-                "and  {o}, {o}, {m8}",
-                "slli {o}, {o}, 8",
-                "or   {o}, {o}, {t}",
-                x = in(reg) x,
-                m16 = in(reg) 0x0000_ffff_0000_ffffu64,
-                m8 = in(reg) 0x00ff_00ff_00ff_00ffu64,
-                o = out(reg) out,
-                t = out(reg) _,
-                options(pure, nomem, nostack),
-            );
-        }
-        out
+        let (m16, m8) = bswap64_masks();
+        bswap64_with_masks(x, m16, m8)
     }
     #[cfg(not(target_arch = "riscv64"))]
     x.swap_bytes()
@@ -301,6 +423,20 @@ pub(crate) unsafe fn read_be_immediate<const N: usize>(p: *const u8) -> U256 {
     // is `<< (64 - sh)` that is also defined for sh == 0. Swapped, chunk 0 is
     // the most significant limb of the left-aligned value.
     let mut y = [0u64; 4];
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    {
+        let (m16, m8) = bswap64_masks();
+        for m in 0..c {
+            y[3 - m] = bswap64_with_masks((w[m] >> sh) | ((w[m + 1] << (63 - sh)) << 1), m16, m8);
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    )))]
     for m in 0..c {
         y[3 - m] = bswap64((w[m] >> sh) | ((w[m + 1] << (63 - sh)) << 1));
     }
@@ -322,20 +458,28 @@ mod tests {
 
     #[test]
     fn read_write_all_alignments() {
-        let value = U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 7 + 1));
-        for pad in 0..8usize {
-            for (len, off) in [(64usize, pad + 8), (32 + pad, pad), (40, 8 - pad)] {
-                let mut buf = vec![0xAAu8; len];
-                write_u256_be(&mut buf, off, &value);
-                assert_eq!(&buf[off..off + 32], &value.to_be_bytes::<32>());
-                assert!(buf[..off].iter().all(|&b| b == 0xAA), "pad {pad} len {len}");
-                assert!(
-                    buf[off + 32..].iter().all(|&b| b == 0xAA),
-                    "pad {pad} len {len}"
-                );
-                buf.fill(0xAA);
-                buf[off..off + 32].copy_from_slice(&value.to_be_bytes::<32>());
-                assert_eq!(read_u256_be(&buf, off), value, "pad {pad} len {len}");
+        let values = [
+            U256::ZERO,
+            U256::from(0x80u64),
+            U256::from(0x0123_4567_89ab_cdefu64),
+            U256::from_limbs([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 0x1234_5678, 0]),
+            U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 7 + 1)),
+        ];
+        for value in values {
+            for pad in 0..8usize {
+                for (len, off) in [(64usize, pad + 8), (32 + pad, pad), (40, 8 - pad)] {
+                    let mut buf = vec![0xAAu8; len];
+                    write_u256_be(&mut buf, off, &value);
+                    assert_eq!(&buf[off..off + 32], &value.to_be_bytes::<32>());
+                    assert!(buf[..off].iter().all(|&b| b == 0xAA), "pad {pad} len {len}");
+                    assert!(
+                        buf[off + 32..].iter().all(|&b| b == 0xAA),
+                        "pad {pad} len {len}"
+                    );
+                    buf.fill(0xAA);
+                    buf[off..off + 32].copy_from_slice(&value.to_be_bytes::<32>());
+                    assert_eq!(read_u256_be(&buf, off), value, "pad {pad} len {len}");
+                }
             }
         }
     }
@@ -347,6 +491,22 @@ mod tests {
             assert_eq!(bswap64(v), v.swap_bytes());
             v = v.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
         }
+    }
+
+    #[cfg(all(
+        target_arch = "riscv64",
+        not(all(target_os = "none", feature = "jolt-byte-swap"))
+    ))]
+    #[test]
+    fn bswap64_masks_m8_does_not_alias_m16() {
+        #[inline(never)]
+        fn only_m8() -> u64 {
+            bswap64_masks().1
+        }
+        assert_eq!(core::hint::black_box(only_m8()), 0x00ff_00ff_00ff_00ff);
+        let (m16, m8) = bswap64_masks();
+        assert_eq!(core::hint::black_box(m16), 0x0000_ffff_0000_ffff);
+        assert_eq!(core::hint::black_box(m8), 0x00ff_00ff_00ff_00ff);
     }
 
     /// `read_be_immediate::<N>` against `U256::try_from_be_slice` for every

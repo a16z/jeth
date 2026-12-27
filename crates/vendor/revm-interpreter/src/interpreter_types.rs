@@ -134,6 +134,12 @@ pub trait MemoryTr {
         U256::try_from_be_slice(&self.slice_len(offset, 32)).unwrap()
     }
 
+    /// Reads the 32-byte big-endian word at global `offset` (CALLDATALOAD on shared buffer).
+    #[inline]
+    fn get_u256_global(&self, offset: usize) -> U256 {
+        U256::try_from_be_slice(&self.global_slice(offset..offset + 32)).unwrap()
+    }
+
     /// Writes `value` as a 32-byte big-endian word at `offset` (MSTORE).
     ///
     /// # Panics
@@ -174,8 +180,28 @@ pub trait StackTr {
         false
     }
 
+    /// Discards the top `n` items without checking stack depth.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(n)`.
+    #[cfg(feature = "push-jump-fusion")]
+    #[inline]
+    unsafe fn discard_unchecked(&mut self, n: usize) {
+        for _ in 0..n {
+            let _ = self.pop();
+        }
+    }
+
     /// Returns stack length.
     fn len(&self) -> usize;
+
+    /// Returns `true` when at least `n` initialized elements sit on the stack,
+    /// satisfying the depth precondition for unchecked peeks, pops, and discards.
+    #[inline]
+    fn has_items(&self, n: usize) -> bool {
+        self.len() >= n
+    }
 
     /// Returns stack content.
     fn data(&self) -> &[U256];
@@ -220,6 +246,28 @@ pub trait StackTr {
     /// Pop N values from the stack and return top value.
     #[must_use]
     fn popn_top<const POPN: usize>(&mut self) -> Option<([U256; POPN], &mut U256)>;
+
+    /// Pops `POPN` values and returns a mutable reference to the new top without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(POPN + 1)`.
+    #[inline]
+    unsafe fn popn_top_unchecked<const POPN: usize>(&mut self) -> ([U256; POPN], &mut U256) {
+        self.popn_top().expect("stack underflow")
+    }
+
+    /// Peeks the `n`-th item from the top (0 = top) without bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.has_items(n + 1)`.
+    #[inline]
+    unsafe fn peek_unchecked(&self, n: usize) -> &U256 {
+        let data = self.data();
+        let idx = data.len().checked_sub(1 + n).expect("stack underflow");
+        &data[idx]
+    }
 
     /// Returns top value from the stack.
     #[must_use]

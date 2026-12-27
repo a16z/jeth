@@ -13,9 +13,10 @@ pub fn pop<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, POP);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, POP);
     // Can ignore return. as relative N jump is safe operation.
-    popn!([_i], context.interpreter);
+    popn!([_i], interpreter);
     ip
 }
 
@@ -26,9 +27,10 @@ pub fn push0<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, PUSH0);
-    check!(context.interpreter, SHANGHAI);
-    push!(context.interpreter, U256::ZERO);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, PUSH0);
+    check!(interpreter, SHANGHAI);
+    push!(interpreter, U256::ZERO);
     ip
 }
 
@@ -42,12 +44,13 @@ pub fn push<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
+    let mut interpreter = context.into_interpreter();
     // PUSH1..=PUSH32 share one static gas.
-    static_gas!(context.interpreter, PUSH1);
+    static_gas!(interpreter, PUSH1);
     // SAFETY: `ip` points at the N immediate bytes (see `read_be_immediate`).
     let value = unsafe { crate::interpreter::words::read_be_immediate::<N>(ip) };
-    if !context.interpreter.stack.push(value) {
-        return context.interpreter.halt(InstructionResult::StackOverflow);
+    if !interpreter.stack.push(value) {
+        return interpreter.halt(InstructionResult::StackOverflow);
     }
 
     // SAFETY: skips the immediate bytes, which are inside the bytecode (see above).
@@ -61,10 +64,11 @@ pub fn dup<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
+    let mut interpreter = context.into_interpreter();
     // DUP1..=DUP16 share one static gas.
-    static_gas!(context.interpreter, DUP1);
-    if !context.interpreter.stack.dup(N) {
-        return context.interpreter.halt(InstructionResult::StackOverflow);
+    static_gas!(interpreter, DUP1);
+    if !interpreter.stack.dup(N) {
+        return interpreter.halt(InstructionResult::StackOverflow);
     }
     ip
 }
@@ -76,11 +80,12 @@ pub fn swap<const N: usize, WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
+    let mut interpreter = context.into_interpreter();
     // SWAP1..=SWAP16 share one static gas.
-    static_gas!(context.interpreter, SWAP1);
+    static_gas!(interpreter, SWAP1);
     assert!(N != 0);
-    if !context.interpreter.stack.exchange(0, N) {
-        return context.interpreter.halt(InstructionResult::StackUnderflow);
+    if !interpreter.stack.exchange(0, N) {
+        return interpreter.halt(InstructionResult::StackUnderflow);
     }
     ip
 }
@@ -94,20 +99,19 @@ pub fn dupn<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, DUPN);
-    check!(context.interpreter, AMSTERDAM);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, DUPN);
+    check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
     let x: usize = unsafe { *ip }.into();
     if let Some(n) = decode_single(x) {
-        if !context.interpreter.stack.dup(n) {
-            return context.interpreter.halt(InstructionResult::StackOverflow);
+        if !interpreter.stack.dup(n) {
+            return interpreter.halt(InstructionResult::StackOverflow);
         }
         // SAFETY: skips the immediate byte, which is inside the bytecode.
         unsafe { ip.add(1) }
     } else {
-        context
-            .interpreter
-            .halt(InstructionResult::InvalidImmediateEncoding)
+        interpreter.halt(InstructionResult::InvalidImmediateEncoding)
     }
 }
 
@@ -120,20 +124,19 @@ pub fn swapn<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SWAPN);
-    check!(context.interpreter, AMSTERDAM);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, SWAPN);
+    check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
     let x: usize = unsafe { *ip }.into();
     if let Some(n) = decode_single(x) {
-        if !context.interpreter.stack.exchange(0, n) {
-            return context.interpreter.halt(InstructionResult::StackUnderflow);
+        if !interpreter.stack.exchange(0, n) {
+            return interpreter.halt(InstructionResult::StackUnderflow);
         }
         // SAFETY: skips the immediate byte, which is inside the bytecode.
         unsafe { ip.add(1) }
     } else {
-        context
-            .interpreter
-            .halt(InstructionResult::InvalidImmediateEncoding)
+        interpreter.halt(InstructionResult::InvalidImmediateEncoding)
     }
 }
 
@@ -146,20 +149,19 @@ pub fn exchange<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, EXCHANGE);
-    check!(context.interpreter, AMSTERDAM);
+    let mut interpreter = context.into_interpreter();
+    static_gas!(interpreter, EXCHANGE);
+    check!(interpreter, AMSTERDAM);
     // SAFETY: `ip` points at the immediate byte (see `read_be_immediate`).
     let x: usize = unsafe { *ip }.into();
     if let Some((n, m)) = decode_pair(x) {
-        if !context.interpreter.stack.exchange(n, m - n) {
-            return context.interpreter.halt(InstructionResult::StackUnderflow);
+        if !interpreter.stack.exchange(n, m - n) {
+            return interpreter.halt(InstructionResult::StackUnderflow);
         }
         // SAFETY: skips the immediate byte, which is inside the bytecode.
         unsafe { ip.add(1) }
     } else {
-        context
-            .interpreter
-            .halt(InstructionResult::InvalidImmediateEncoding)
+        interpreter.halt(InstructionResult::InvalidImmediateEncoding)
     }
 }
 

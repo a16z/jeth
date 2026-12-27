@@ -325,12 +325,6 @@ const fn instruction_table_impl<WIRE: InterpreterTypes, H: Host>() -> [Instructi
     table[PUSH0 as usize] = Instruction::new(stack::push0);
     table[PUSH1 as usize] = Instruction::new(stack::push::<1, _, _>);
     table[PUSH2 as usize] = Instruction::new(stack::push::<2, _, _>);
-    #[cfg(feature = "push-jump-fusion")]
-    {
-        table[PUSH2 as usize] = Instruction::new(fusion::push2::<_, _>);
-        table[ISZERO as usize] = Instruction::new(fusion::test_jump::<false, _, _>);
-        table[EQ as usize] = Instruction::new(fusion::test_jump::<true, _, _>);
-    }
     table[PUSH3 as usize] = Instruction::new(stack::push::<3, _, _>);
     table[PUSH4 as usize] = Instruction::new(stack::push::<4, _, _>);
     table[PUSH5 as usize] = Instruction::new(stack::push::<5, _, _>);
@@ -417,6 +411,16 @@ const fn instruction_table_impl<WIRE: InterpreterTypes, H: Host>() -> [Instructi
     table[REVERT as usize] = Instruction::new(control::revert);
     table[INVALID as usize] = Instruction::new(control::invalid);
     table[SELFDESTRUCT as usize] = Instruction::new(host::selfdestruct);
+
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        table[PUSH2 as usize] = Instruction::new(fusion::push2::<_, _>);
+        table[PUSH4 as usize] = Instruction::new(fusion::push4::<_, _>);
+        table[ISZERO as usize] = Instruction::new(fusion::test_jump::<false, _, _>);
+        table[EQ as usize] = Instruction::new(fusion::test_jump::<true, _, _>);
+        table[LT as usize] = Instruction::new(fusion::cmp_jump::<false, _, _>);
+        table[GT as usize] = Instruction::new(fusion::cmp_jump::<true, _, _>);
+    }
     table
 }
 

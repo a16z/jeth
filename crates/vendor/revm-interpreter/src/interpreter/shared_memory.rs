@@ -83,6 +83,24 @@ impl MemoryTr for SharedMemory {
     }
 
     #[inline(always)]
+    fn get_u256_global(&self, offset: usize) -> U256 {
+        let buf = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
+        let end = offset
+            .checked_add(32)
+            .expect("global memory offset overflow");
+        assert!(
+            end <= buf.len(),
+            "global memory read out of bounds: {offset}..{end} exceeds {}",
+            buf.len()
+        );
+        super::words::read_u256_be(&buf, offset)
+    }
+
+    #[inline(always)]
     fn set_u256(&mut self, offset: usize, value: U256) {
         self.set_u256(offset, value);
     }
@@ -638,6 +656,41 @@ const fn range_words(offset: usize, len: usize) -> usize {
     }
 }
 
+/// Returns `true` when `[offset, offset + 32)` fits in already-allocated memory
+/// (and below `memory_limit` when enabled).
+#[inline(always)]
+pub(crate) fn memory_fits_word<Memory: MemoryTr>(
+    gas: &crate::Gas,
+    memory: &Memory,
+    offset: usize,
+) -> bool {
+    #[cfg(feature = "memory_limit")]
+    if memory.limit_reached(offset, 32) {
+        return false;
+    }
+    #[cfg(not(feature = "memory_limit"))]
+    let _ = memory;
+    let (end, ovf) = offset.overflowing_add(31);
+    !ovf && (end >> 5) < gas.memory().words_num
+}
+
+/// Returns `true` when `[offset, offset + 1)` fits in already-allocated memory
+/// (and below `memory_limit` when enabled).
+#[inline(always)]
+pub(crate) fn memory_fits_byte<Memory: MemoryTr>(
+    gas: &crate::Gas,
+    memory: &Memory,
+    offset: usize,
+) -> bool {
+    #[cfg(feature = "memory_limit")]
+    if memory.limit_reached(offset, 1) {
+        return false;
+    }
+    #[cfg(not(feature = "memory_limit"))]
+    let _ = memory;
+    (offset >> 5) < gas.memory().words_num
+}
+
 /// Performs EVM memory resize.
 #[inline]
 pub fn resize_memory<Memory: MemoryTr>(
@@ -841,5 +894,48 @@ mod tests {
         assert_eq!(sm1.buffer_ref().len(), 32);
         assert_eq!(sm1.len(), 32);
         assert_eq!(sm1.buffer_ref().get(0..32), Some(&[0_u8; 32] as &[u8]));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn get_u256_global_checks_bounds_and_borrow() {
+        let invalid = SharedMemory::invalid();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&invalid, 0)
+            }))
+            .is_err()
+        );
+
+        let empty = SharedMemory::new();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&empty, 0)
+            }))
+            .is_err()
+        );
+
+        let mut short = SharedMemory::new();
+        short.resize(32);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, 1)
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, usize::MAX)
+            }))
+            .is_err()
+        );
+
+        let _mut_guard = short.buffer_ref_mut();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                MemoryTr::get_u256_global(&short, 0)
+            }))
+            .is_err()
+        );
     }
 }
