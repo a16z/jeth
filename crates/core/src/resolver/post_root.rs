@@ -4133,21 +4133,9 @@ mod tests {
             }
 
             let totals = stats.totals();
-            std::eprintln!(
-                "soundness_fuzz base={} valid={} mutations={} accepted={} rejected={}",
-                stats.base_cases,
-                stats.valid_runs,
-                totals.trials,
-                totals.accepted,
-                totals.rejected,
-            );
             for (name, fam) in stats.families() {
-                std::eprintln!(
-                    "  {name}: trials={} accepted={} rejected={}",
-                    fam.trials,
-                    fam.accepted,
-                    fam.rejected
-                );
+                assert!(fam.trials > 0, "{name} had zero trials");
+                assert_eq!(fam.trials, fam.accepted + fam.rejected, "{name} accounting");
             }
 
             assert_eq!(stats.base_cases, BASE_CASES);
@@ -4155,12 +4143,12 @@ mod tests {
             assert!(totals.trials >= 50_000);
             assert!(totals.accepted >= 10_000);
             assert!(totals.rejected >= 10_000);
-            assert!(stats.wrong_edge_swap_indexed.trials >= 1_000);
-            assert!(stats.wrong_edge_swap_indexed.accepted > 0);
-            assert!(stats.wrong_edge_swap_indexed.rejected > 0);
-            assert!(stats.leaf_256_boundary.trials >= 2_000);
-            assert!(stats.leaf_256_boundary.accepted > 0);
-            assert!(stats.leaf_256_boundary.rejected > 0);
+            assert!(stats.wrong_edge_swap_indexed.trials >= 5_000);
+            assert!(stats.wrong_edge_swap_indexed.accepted >= 500);
+            assert!(stats.wrong_edge_swap_indexed.rejected >= 4_000);
+            assert_eq!(stats.leaf_256_boundary.trials, 5_000);
+            assert!(stats.leaf_256_boundary.accepted >= 3_000);
+            assert!(stats.leaf_256_boundary.rejected >= 1_500);
         }
     }
 }
