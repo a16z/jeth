@@ -337,4 +337,14 @@ mod batch_tests {
         off_curve.key[64] ^= 1;
         assert_rejected(off_curve, "off-curve key");
     }
+
+    #[test]
+    fn tx_batch_rejects_cancelling_message_errors() {
+        let valid = sign_item(5, [0x42; 32]);
+        let mut plus = valid;
+        plus.msg[31] += 1;
+        let mut minus = valid;
+        minus.msg[31] -= 1;
+        assert!(!verify_tx_batch(&[plus, minus]));
+    }
 }
