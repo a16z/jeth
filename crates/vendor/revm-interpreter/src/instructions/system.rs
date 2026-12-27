@@ -137,25 +137,59 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, CALLDATALOAD);
-    popn_top!([], offset_ptr, context.interpreter);
-    let mut word = B256::ZERO;
-    let offset = as_usize_saturated!(*offset_ptr);
-    let input = context.interpreter.input.input();
-    let input_len = input.len();
-    if offset < input_len {
-        let input = &*input.as_bytes_memory(&context.interpreter.memory);
-        if offset + 32 <= input_len {
-            *offset_ptr = crate::interpreter::words::read_u256_be(input, offset);
-            return ip;
+    let data = context.interpreter.stack.data();
+    let Some(offset_word) = data.last() else {
+        return context.interpreter.halt_underflow();
+    };
+    let offset = as_usize_saturated!(*offset_word);
+    let val = match context.interpreter.input.input() {
+        CallInput::Bytes(bytes) => {
+            let len = bytes.len();
+            if offset >= len {
+                U256::ZERO
+            } else if len - offset >= 32 {
+                crate::interpreter::words::read_u256_be(bytes.as_ref(), offset)
+            } else {
+                return calldataload_partial(ip, context.interpreter, offset);
+            }
         }
-        let count = 32.min(input_len - offset);
-        // SAFETY: `count` is bounded by the calldata length.
-        // This is `word[..count].copy_from_slice(input[offset..offset + count])`, written using
-        // raw pointers as apparently the compiler cannot optimize the slice version, and using
-        // `get_unchecked` twice is uglier.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
-    }
-    *offset_ptr = word.into();
+        CallInput::SharedBuffer(range) => {
+            let len = range.len();
+            if offset >= len {
+                U256::ZERO
+            } else if len - offset >= 32 {
+                context
+                    .interpreter
+                    .memory
+                    .get_u256_global(range.start + offset)
+            } else {
+                return calldataload_partial(ip, context.interpreter, offset);
+            }
+        }
+    };
+    // SAFETY: `data.last()` succeeded above and the stack has not been modified.
+    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
+    *top = val;
+    ip
+}
+
+#[cold]
+#[inline(never)]
+fn calldataload_partial<WIRE: InterpreterTypes>(
+    ip: Ip,
+    interpreter: &mut crate::Interpreter<WIRE>,
+    offset: usize,
+) -> Ip {
+    let mut word = B256::ZERO;
+    let input = interpreter.input.input();
+    let input_len = input.len();
+    let input = &*input.as_bytes_memory(&interpreter.memory);
+    let count = 32.min(input_len - offset);
+    // SAFETY: `offset < input_len` was checked by the caller and `count <= 32`.
+    unsafe { ptr::copy_nonoverlapping(input.as_ptr().add(offset), word.as_mut_ptr(), count) };
+    // SAFETY: caller checked stack is non-empty.
+    let top = unsafe { interpreter.stack.top().unwrap_unchecked() };
+    *top = word.into();
     ip
 }
 

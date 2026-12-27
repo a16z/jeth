@@ -14,9 +14,35 @@ pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MLOAD);
-    popn_top!([], top, context.interpreter);
+    let data = context.interpreter.stack.data();
+    let Some(top) = data.last() else {
+        return context.interpreter.halt_underflow();
+    };
     let offset = as_usize_or_fail!(context.interpreter, top);
+    if !crate::interpreter::memory_fits_word(
+        &context.interpreter.gas,
+        &context.interpreter.memory,
+        offset,
+    ) {
+        return mload_resize(ip, context, offset);
+    }
+    let val = context.interpreter.memory.get_u256(offset);
+    // SAFETY: `data.last()` succeeded above and the stack has not been modified.
+    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
+    *top = val;
+    ip
+}
+
+#[cold]
+#[inline(never)]
+fn mload_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, WIRE>,
+    offset: usize,
+) -> Ip {
     resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
+    // SAFETY: caller checked stack is non-empty.
+    let top = unsafe { context.interpreter.stack.top().unwrap_unchecked() };
     *top = context.interpreter.memory.get_u256(offset);
     ip
 }
@@ -30,8 +56,43 @@ pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MSTORE);
-    popn!([offset, value], context.interpreter);
-    let offset = as_usize_or_fail!(context.interpreter, offset);
+    let data = context.interpreter.stack.data();
+    let len = data.len();
+    if len < 2 {
+        return context.interpreter.halt_underflow();
+    }
+    // SAFETY: `len >= 2` checked above.
+    let offset_word = unsafe { data.get_unchecked(len - 1) };
+    let limbs = offset_word.as_limbs();
+    if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
+        let _ = context.interpreter.stack.popn::<2>();
+        return context
+            .interpreter
+            .halt(crate::InstructionResult::InvalidOperandOOG);
+    }
+    let offset = limbs[0] as usize;
+    if !crate::interpreter::memory_fits_word(
+        &context.interpreter.gas,
+        &context.interpreter.memory,
+        offset,
+    ) {
+        return mstore_resize(ip, context, offset);
+    }
+    // SAFETY: `len >= 2` checked above and the stack has not been modified.
+    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
+    context.interpreter.memory.set_u256(offset, value);
+    ip
+}
+
+#[cold]
+#[inline(never)]
+fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, WIRE>,
+    offset: usize,
+) -> Ip {
+    // SAFETY: caller checked `stack.len() >= 2`.
+    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
     resize_memory!(context.interpreter, context.host.gas_params(), offset, 32);
     context.interpreter.memory.set_u256(offset, value);
     ip
@@ -45,8 +106,43 @@ pub fn mstore8<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
     static_gas!(context.interpreter, MSTORE8);
-    popn!([offset, value], context.interpreter);
-    let offset = as_usize_or_fail!(context.interpreter, offset);
+    let data = context.interpreter.stack.data();
+    let len = data.len();
+    if len < 2 {
+        return context.interpreter.halt_underflow();
+    }
+    // SAFETY: `len >= 2` checked above.
+    let offset_word = unsafe { data.get_unchecked(len - 1) };
+    let limbs = offset_word.as_limbs();
+    if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
+        let _ = context.interpreter.stack.popn::<2>();
+        return context
+            .interpreter
+            .halt(crate::InstructionResult::InvalidOperandOOG);
+    }
+    let offset = limbs[0] as usize;
+    if !crate::interpreter::memory_fits_byte(
+        &context.interpreter.gas,
+        &context.interpreter.memory,
+        offset,
+    ) {
+        return mstore8_resize(ip, context, offset);
+    }
+    // SAFETY: `len >= 2` checked above and the stack has not been modified.
+    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
+    context.interpreter.memory.set(offset, &[value.byte(0)]);
+    ip
+}
+
+#[cold]
+#[inline(never)]
+fn mstore8_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    context: InstructionContext<'_, H, WIRE>,
+    offset: usize,
+) -> Ip {
+    // SAFETY: caller checked `stack.len() >= 2`.
+    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
     resize_memory!(context.interpreter, context.host.gas_params(), offset, 1);
     context.interpreter.memory.set(offset, &[value.byte(0)]);
     ip

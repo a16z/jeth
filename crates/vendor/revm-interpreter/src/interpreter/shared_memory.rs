@@ -83,6 +83,16 @@ impl MemoryTr for SharedMemory {
     }
 
     #[inline(always)]
+    fn get_u256_global(&self, offset: usize) -> U256 {
+        // SAFETY: same no-live-RefMut invariant as `context_bytes`; caller ensures
+        // `offset + 32 <= buf.len()`.
+        unsafe {
+            let buf = &*self.buffer().as_ptr();
+            super::words::read_u256_be(buf, offset)
+        }
+    }
+
+    #[inline(always)]
     fn set_u256(&mut self, offset: usize, value: U256) {
         self.set_u256(offset, value);
     }
@@ -636,6 +646,41 @@ const fn range_words(offset: usize, len: usize) -> usize {
     } else {
         offset.saturating_add(len - 1) / 32 + 1
     }
+}
+
+/// Returns `true` when `[offset, offset + 32)` fits in already-allocated memory
+/// (and below `memory_limit` when enabled).
+#[inline(always)]
+pub(crate) fn memory_fits_word<Memory: MemoryTr>(
+    gas: &crate::Gas,
+    memory: &Memory,
+    offset: usize,
+) -> bool {
+    #[cfg(feature = "memory_limit")]
+    if memory.limit_reached(offset, 32) {
+        return false;
+    }
+    #[cfg(not(feature = "memory_limit"))]
+    let _ = memory;
+    let (end, ovf) = offset.overflowing_add(31);
+    !ovf && (end >> 5) < gas.memory().words_num
+}
+
+/// Returns `true` when `[offset, offset + 1)` fits in already-allocated memory
+/// (and below `memory_limit` when enabled).
+#[inline(always)]
+pub(crate) fn memory_fits_byte<Memory: MemoryTr>(
+    gas: &crate::Gas,
+    memory: &Memory,
+    offset: usize,
+) -> bool {
+    #[cfg(feature = "memory_limit")]
+    if memory.limit_reached(offset, 1) {
+        return false;
+    }
+    #[cfg(not(feature = "memory_limit"))]
+    let _ = memory;
+    (offset >> 5) < gas.memory().words_num
 }
 
 /// Performs EVM memory resize.
