@@ -3,25 +3,25 @@
   "block_rlp_bytes": 292676,
   "code_library": {
     "coverage": {
-      "code_bytes_covered": 2993736,
+      "code_bytes_covered": 3301161,
       "code_bytes_total": 4155968,
-      "codes_covered": 332,
+      "codes_covered": 373,
       "codes_total": 462,
-      "keccak_perms_covered": 22188,
+      "keccak_perms_covered": 24467,
       "keccak_perms_total": 30797
     },
-    "library_id": "0x9306c4e333d2ee459ee4129edfd78f7f69aa21ced31f1b4457faab946929b12a",
+    "library_id": "0x56163abbae6bed8fd85f6e282d999e6d6eabed48d7345336ca445d7231dd2587",
     "manifest": "library/production/manifest.json"
   },
   "endpoints": {
     "block": "https://docs-demo.quiknode.pro/",
     "witness": "https://docs-demo.quiknode.pro/"
   },
-  "fetched_at": "unix:1786046849",
+  "fetched_at": "unix:1798350732",
   "format": 2,
   "gas_limit": 60000000,
   "gas_used": 41932456,
-  "input_bin_bytes": 7815236,
+  "input_bin_bytes": 7507916,
   "timestamp": 1786046735,
   "tx_count": 415,
   "tx_type_counts": {
@@ -36,7 +36,7 @@
     "codes": 462,
     "headers": 1,
     "keys": 3379,
-    "state_bytes": 6112280,
-    "state_nodes": 18025
+    "state_bytes": 6112778,
+    "state_nodes": 18031
   }
 }
