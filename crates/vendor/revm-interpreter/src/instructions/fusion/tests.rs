@@ -88,7 +88,9 @@ fn push_jump_boundaries_match_single_step() {
 }
 
 fn custom_halt(_: Ip, context: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
-    context.interpreter.halt(InstructionResult::InvalidFEOpcode)
+    context
+        .into_interpreter()
+        .halt(InstructionResult::InvalidFEOpcode)
 }
 
 #[test]
@@ -274,10 +276,11 @@ fn observe<const OP: u8>(
 ) -> Ip {
     let default = instruction_table::<Observed, DummyHost>()[OP as usize];
     let next = default.execute(ip, context.reborrow());
-    context.interpreter.extend = (
-        context.interpreter.stack.len(),
-        context.interpreter.gas.remaining(),
-        context.interpreter.bytecode.pc_of(next),
+    let interpreter = context.into_interpreter();
+    interpreter.extend = (
+        interpreter.stack.len(),
+        interpreter.gas.remaining(),
+        interpreter.bytecode.pc_of(next),
     );
     next
 }

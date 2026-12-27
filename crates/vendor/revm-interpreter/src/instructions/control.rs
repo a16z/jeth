@@ -15,9 +15,10 @@ pub fn jump<ITy: InterpreterTypes, H: ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, ITy>,
 ) -> Ip {
-    static_gas!(context.interpreter, JUMP);
-    popn!([target], context.interpreter);
-    jump_inner(context.interpreter, target)
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, JUMP);
+    popn!([target], interpreter);
+    jump_inner(interpreter, target)
 }
 
 /// Implements the JUMPI instruction.
@@ -27,10 +28,11 @@ pub fn jumpi<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, JUMPI);
-    popn!([target, cond], context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, JUMPI);
+    popn!([target, cond], interpreter);
     if !cond.is_zero() {
-        return jump_inner(context.interpreter, target);
+        return jump_inner(interpreter, target);
     }
     ip
 }
@@ -55,7 +57,8 @@ pub fn jumpdest<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, JUMPDEST);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, JUMPDEST);
     ip
 }
 
@@ -66,12 +69,10 @@ pub fn pc<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, PC);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, PC);
     // - 1 because `ip` already points past the opcode.
-    push!(
-        context.interpreter,
-        U256::from(context.interpreter.bytecode.pc_of(ip) - 1)
-    );
+    push!(interpreter, U256::from(interpreter.bytecode.pc_of(ip) - 1));
     ip
 }
 
@@ -129,7 +130,7 @@ pub fn stop<WIRE: InterpreterTypes, H: ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    context.interpreter.halt(InstructionResult::Stop)
+    context.into_interpreter().halt(InstructionResult::Stop)
 }
 
 /// Invalid opcode. This opcode halts the execution.
@@ -137,7 +138,9 @@ pub fn invalid<WIRE: InterpreterTypes, H: ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    context.interpreter.halt(InstructionResult::InvalidFEOpcode)
+    context
+        .into_interpreter()
+        .halt(InstructionResult::InvalidFEOpcode)
 }
 
 /// Unknown opcode. This opcode halts the execution.
@@ -145,5 +148,7 @@ pub fn unknown<WIRE: InterpreterTypes, H: ?Sized>(
     _ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    context.interpreter.halt(InstructionResult::OpcodeNotFound)
+    context
+        .into_interpreter()
+        .halt(InstructionResult::OpcodeNotFound)
 }

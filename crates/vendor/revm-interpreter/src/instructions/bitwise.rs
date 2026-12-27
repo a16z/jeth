@@ -79,8 +79,9 @@ pub fn lt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, LT);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, LT);
+    popn_top!([op1], op2, interpreter);
     *op2 = U256::from(less_word(&op1, op2));
     ip
 }
@@ -91,8 +92,9 @@ pub fn gt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, GT);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, GT);
+    popn_top!([op1], op2, interpreter);
     *op2 = U256::from(less_word(op2, &op1));
     ip
 }
@@ -102,9 +104,10 @@ pub fn clz<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CLZ);
-    check!(context.interpreter, OSAKA);
-    popn_top!([], op1, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CLZ);
+    check!(interpreter, OSAKA);
+    popn_top!([], op1, interpreter);
     let leading_zeros = op1.leading_zeros();
     *op1 = U256::from(leading_zeros);
     ip
@@ -118,8 +121,9 @@ pub fn slt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SLT);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SLT);
+    popn_top!([op1], op2, interpreter);
     *op2 = U256::from(i256_cmp(&op1, op2) == Ordering::Less);
     ip
 }
@@ -131,8 +135,9 @@ pub fn sgt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SGT);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SGT);
+    popn_top!([op1], op2, interpreter);
     *op2 = U256::from(i256_cmp(&op1, op2) == Ordering::Greater);
     ip
 }
@@ -144,8 +149,9 @@ pub fn eq<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, EQ);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, EQ);
+    popn_top!([op1], op2, interpreter);
     *op2 = U256::from(equal_word(&op1, op2));
     ip
 }
@@ -157,8 +163,9 @@ pub fn iszero<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ISZERO);
-    popn_top!([], op1, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, ISZERO);
+    popn_top!([], op1, interpreter);
     *op1 = U256::from(op1.is_zero());
     ip
 }
@@ -170,8 +177,9 @@ pub fn bitand<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, AND);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, AND);
+    popn_top!([op1], op2, interpreter);
     *op2 = op1 & *op2;
     ip
 }
@@ -184,8 +192,9 @@ pub fn bitor<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, OR);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, OR);
+    popn_top!([op1], op2, interpreter);
     *op2 = op1 | *op2;
     ip
 }
@@ -197,8 +206,9 @@ pub fn bitxor<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, XOR);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, XOR);
+    popn_top!([op1], op2, interpreter);
     *op2 = op1 ^ *op2;
     ip
 }
@@ -211,8 +221,9 @@ pub fn not<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, NOT);
-    popn_top!([], op1, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, NOT);
+    popn_top!([], op1, interpreter);
     *op1 = !*op1;
     ip
 }
@@ -224,8 +235,9 @@ pub fn byte<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, BYTE);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, BYTE);
+    popn_top!([op1], op2, interpreter);
     let o1 = as_usize_saturated!(op1);
     *op2 = if o1 < 32 {
         // `31 - o1` because `byte` returns LE, while we want BE
@@ -242,9 +254,10 @@ pub fn shl<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SHL);
-    check!(context.interpreter, CONSTANTINOPLE);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SHL);
+    check!(interpreter, CONSTANTINOPLE);
+    popn_top!([op1], op2, interpreter);
     let shift = as_usize_saturated!(op1);
     *op2 = shift_word::<true>(*op2, shift);
     ip
@@ -256,9 +269,10 @@ pub fn shr<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SHR);
-    check!(context.interpreter, CONSTANTINOPLE);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SHR);
+    check!(interpreter, CONSTANTINOPLE);
+    popn_top!([op1], op2, interpreter);
     let shift = as_usize_saturated!(op1);
     *op2 = shift_word::<false>(*op2, shift);
     ip
@@ -269,9 +283,10 @@ pub fn sar<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SAR);
-    check!(context.interpreter, CONSTANTINOPLE);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SAR);
+    check!(interpreter, CONSTANTINOPLE);
+    popn_top!([op1], op2, interpreter);
     let shift = as_usize_saturated!(op1);
     *op2 = if shift < 256 {
         op2.arithmetic_shr(shift)

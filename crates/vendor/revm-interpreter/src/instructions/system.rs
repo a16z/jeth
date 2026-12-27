@@ -41,16 +41,9 @@ pub fn address<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ADDRESS);
-    push!(
-        context.interpreter,
-        context
-            .interpreter
-            .input
-            .target_address()
-            .into_word()
-            .into()
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, ADDRESS);
+    push!(interpreter, interpreter.input.target_address().into_word().into());
     ip
 }
 
@@ -62,16 +55,9 @@ pub fn caller<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLER);
-    push!(
-        context.interpreter,
-        context
-            .interpreter
-            .input
-            .caller_address()
-            .into_word()
-            .into()
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CALLER);
+    push!(interpreter, interpreter.input.caller_address().into_word().into());
     ip
 }
 
@@ -82,11 +68,9 @@ pub fn codesize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CODESIZE);
-    push!(
-        context.interpreter,
-        U256::from(context.interpreter.bytecode.bytecode_len())
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CODESIZE);
+    push!(interpreter, U256::from(interpreter.bytecode.bytecode_len()));
     ip
 }
 
@@ -127,14 +111,15 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLDATALOAD);
-    if !context.interpreter.stack.has_items(1) {
-        return context.interpreter.halt_underflow();
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CALLDATALOAD);
+    if !interpreter.stack.has_items(1) {
+        return interpreter.halt_underflow();
     }
     // SAFETY: `has_items(1)` checked above.
-    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
+    let offset_word = unsafe { interpreter.stack.peek_unchecked(0) };
     let offset = as_usize_saturated!(*offset_word);
-    let val = match context.interpreter.input.input() {
+    let val = match interpreter.input.input() {
         CallInput::Bytes(bytes) => {
             let len = bytes.len();
             if offset >= len {
@@ -142,7 +127,7 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             } else if len - offset >= 32 {
                 crate::interpreter::words::read_u256_be(bytes.as_ref(), offset)
             } else {
-                return calldataload_partial(ip, context.interpreter, offset);
+                return calldataload_partial(ip, interpreter, offset);
             }
         }
         CallInput::SharedBuffer(range) => {
@@ -150,17 +135,14 @@ pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
             if offset >= len {
                 U256::ZERO
             } else if len - offset >= 32 {
-                context
-                    .interpreter
-                    .memory
-                    .get_u256_global(range.start + offset)
+                interpreter.memory.get_u256_global(range.start + offset)
             } else {
-                return calldataload_partial(ip, context.interpreter, offset);
+                return calldataload_partial(ip, interpreter, offset);
             }
         }
     };
     // SAFETY: `has_items(1)` checked above and the stack has not been modified.
-    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
+    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
     *top = val;
     ip
 }
@@ -193,11 +175,9 @@ pub fn calldatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLDATASIZE);
-    push!(
-        context.interpreter,
-        U256::from(context.interpreter.input.input().len())
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CALLDATASIZE);
+    push!(interpreter, U256::from(interpreter.input.input().len()));
     ip
 }
 
@@ -208,8 +188,9 @@ pub fn callvalue<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLVALUE);
-    push!(context.interpreter, context.interpreter.input.call_value());
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, CALLVALUE);
+    push!(interpreter, interpreter.input.call_value());
     ip
 }
 
@@ -253,12 +234,10 @@ pub fn returndatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, RETURNDATASIZE);
-    check!(context.interpreter, BYZANTIUM);
-    push!(
-        context.interpreter,
-        U256::from(context.interpreter.return_data.buffer().len())
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, RETURNDATASIZE);
+    check!(interpreter, BYZANTIUM);
+    push!(interpreter, U256::from(interpreter.return_data.buffer().len()));
     ip
 }
 
@@ -308,8 +287,9 @@ pub fn gas<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, GAS);
-    let gas = &context.interpreter.gas;
-    push!(context.interpreter, U256::from(gas.remaining()));
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, GAS);
+    let remaining = interpreter.gas.remaining();
+    push!(interpreter, U256::from(remaining));
     ip
 }

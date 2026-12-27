@@ -111,17 +111,16 @@ pub fn call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALL);
-    popn!([local_gas_limit, to, value], context.interpreter);
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, CALL);
+    popn!([local_gas_limit, to, value], interpreter);
     let to = to.into_address();
     // Max gas limit is not possible in real ethereum situation.
     let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
     let has_transfer = !value.is_zero();
 
-    if context.interpreter.runtime_flag.is_static() && has_transfer {
-        return context
-            .interpreter
-            .halt(InstructionResult::CallNotAllowedInsideStatic);
+    if interpreter.runtime_flag.is_static() && has_transfer {
+        return interpreter.halt(InstructionResult::CallNotAllowedInsideStatic);
     }
 
     let (interpreter, host) = context.split_mut();
@@ -138,20 +137,21 @@ pub fn call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     };
 
     // Call host to interact with target contract
-    context.interpreter.set_action_at(
+    let interpreter = context.into_interpreter();
+    interpreter.set_action_at(
         ip,
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
             target_address: to,
-            caller: context.interpreter.input.target_address(),
+            caller: interpreter.input.target_address(),
             bytecode_address: to,
             known_bytecode: (bytecode_hash, bytecode),
             value: CallValue::Transfer(value),
             scheme: CallScheme::Call,
-            is_static: context.interpreter.runtime_flag.is_static(),
+            is_static: interpreter.runtime_flag.is_static(),
             return_memory_offset,
-            reservoir: context.interpreter.gas.reservoir(),
+            reservoir: interpreter.gas.reservoir(),
         }))),
     )
 }
@@ -163,8 +163,9 @@ pub fn call_code<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, CALLCODE);
-    popn!([local_gas_limit, to, value], context.interpreter);
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, CALLCODE);
+    popn!([local_gas_limit, to, value], interpreter);
     let to = Address::from_word(B256::from(to));
     // Max gas limit is not possible in real ethereum situation.
     let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
@@ -184,20 +185,21 @@ pub fn call_code<WIRE: InterpreterTypes, H: Host + ?Sized>(
     };
 
     // Call host to interact with target contract
-    context.interpreter.set_action_at(
+    let interpreter = context.into_interpreter();
+    interpreter.set_action_at(
         ip,
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: context.interpreter.input.target_address(),
-            caller: context.interpreter.input.target_address(),
+            target_address: interpreter.input.target_address(),
+            caller: interpreter.input.target_address(),
             bytecode_address: to,
             known_bytecode: (bytecode_hash, bytecode),
             value: CallValue::Transfer(value),
             scheme: CallScheme::CallCode,
-            is_static: context.interpreter.runtime_flag.is_static(),
+            is_static: interpreter.runtime_flag.is_static(),
             return_memory_offset,
-            reservoir: context.interpreter.gas.reservoir(),
+            reservoir: interpreter.gas.reservoir(),
         }))),
     )
 }
@@ -209,9 +211,10 @@ pub fn delegate_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, DELEGATECALL);
-    check!(context.interpreter, HOMESTEAD);
-    popn!([local_gas_limit, to], context.interpreter);
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, DELEGATECALL);
+    check!(interpreter, HOMESTEAD);
+    popn!([local_gas_limit, to], interpreter);
     let to = Address::from_word(B256::from(to));
     // Max gas limit is not possible in real ethereum situation.
     let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
@@ -230,20 +233,21 @@ pub fn delegate_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     };
 
     // Call host to interact with target contract
-    context.interpreter.set_action_at(
+    let interpreter = context.into_interpreter();
+    interpreter.set_action_at(
         ip,
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
-            target_address: context.interpreter.input.target_address(),
-            caller: context.interpreter.input.caller_address(),
+            target_address: interpreter.input.target_address(),
+            caller: interpreter.input.caller_address(),
             bytecode_address: to,
             known_bytecode: (bytecode_hash, bytecode),
-            value: CallValue::Apparent(context.interpreter.input.call_value()),
+            value: CallValue::Apparent(interpreter.input.call_value()),
             scheme: CallScheme::DelegateCall,
-            is_static: context.interpreter.runtime_flag.is_static(),
+            is_static: interpreter.runtime_flag.is_static(),
             return_memory_offset,
-            reservoir: context.interpreter.gas.reservoir(),
+            reservoir: interpreter.gas.reservoir(),
         }))),
     )
 }
@@ -255,9 +259,10 @@ pub fn static_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, STATICCALL);
-    check!(context.interpreter, BYZANTIUM);
-    popn!([local_gas_limit, to], context.interpreter);
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, STATICCALL);
+    check!(interpreter, BYZANTIUM);
+    popn!([local_gas_limit, to], interpreter);
     let to = Address::from_word(B256::from(to));
     // Max gas limit is not possible in real ethereum situation.
     let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
@@ -276,20 +281,21 @@ pub fn static_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
     };
 
     // Call host to interact with target contract
-    context.interpreter.set_action_at(
+    let interpreter = context.into_interpreter();
+    interpreter.set_action_at(
         ip,
         InterpreterAction::NewFrame(FrameInput::Call(Box::new(CallInputs {
             input: CallInput::SharedBuffer(input),
             gas_limit,
             target_address: to,
-            caller: context.interpreter.input.target_address(),
+            caller: interpreter.input.target_address(),
             bytecode_address: to,
             known_bytecode: (bytecode_hash, bytecode),
             value: CallValue::Transfer(U256::ZERO),
             scheme: CallScheme::StaticCall,
             is_static: true,
             return_memory_offset,
-            reservoir: context.interpreter.gas.reservoir(),
+            reservoir: interpreter.gas.reservoir(),
         }))),
     )
 }

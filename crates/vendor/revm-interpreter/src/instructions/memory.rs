@@ -11,25 +11,22 @@ use crate::{InstructionContext, Ip};
 #[inline(always)]
 pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
+    mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MLOAD);
-    if !context.interpreter.stack.has_items(1) {
-        return context.interpreter.halt_underflow();
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, MLOAD);
+    if !interpreter.stack.has_items(1) {
+        return interpreter.halt_underflow();
     }
     // SAFETY: `has_items(1)` checked above.
-    let top = unsafe { context.interpreter.stack.peek_unchecked(0) };
-    let offset = as_usize_or_fail!(context.interpreter, top);
-    if !crate::interpreter::memory_fits_word(
-        &context.interpreter.gas,
-        &context.interpreter.memory,
-        offset,
-    ) {
+    let top = unsafe { interpreter.stack.peek_unchecked(0) };
+    let offset = as_usize_or_fail!(interpreter, top);
+    if !crate::interpreter::memory_fits_word(&interpreter.gas, &interpreter.memory, offset) {
         return mload_resize(ip, context, offset);
     }
-    let val = context.interpreter.memory.get_u256(offset);
+    let val = interpreter.memory.get_u256(offset);
     // SAFETY: `has_items(1)` checked above and the stack has not been modified.
-    let ([], top) = unsafe { context.interpreter.stack.popn_top_unchecked::<0>() };
+    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
     *top = val;
     ip
 }
@@ -55,32 +52,27 @@ fn mload_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
 #[inline(always)]
 pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
+    mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MSTORE);
-    if !context.interpreter.stack.has_items(2) {
-        return context.interpreter.halt_underflow();
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, MSTORE);
+    if !interpreter.stack.has_items(2) {
+        return interpreter.halt_underflow();
     }
     // SAFETY: `has_items(2)` checked above.
-    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
+    let offset_word = unsafe { interpreter.stack.peek_unchecked(0) };
     let limbs = offset_word.as_limbs();
     if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
-        let _ = context.interpreter.stack.popn::<2>();
-        return context
-            .interpreter
-            .halt(crate::InstructionResult::InvalidOperandOOG);
+        let _ = interpreter.stack.popn::<2>();
+        return interpreter.halt(crate::InstructionResult::InvalidOperandOOG);
     }
     let offset = limbs[0] as usize;
-    if !crate::interpreter::memory_fits_word(
-        &context.interpreter.gas,
-        &context.interpreter.memory,
-        offset,
-    ) {
+    if !crate::interpreter::memory_fits_word(&interpreter.gas, &interpreter.memory, offset) {
         return mstore_resize(ip, context, offset);
     }
     // SAFETY: `has_items(2)` checked above and the stack has not been modified.
-    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
-    context.interpreter.memory.set_u256(offset, value);
+    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    interpreter.memory.set_u256(offset, value);
     ip
 }
 
@@ -104,32 +96,27 @@ fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
 /// Stores a single byte to memory.
 pub fn mstore8<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
+    mut context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MSTORE8);
-    if !context.interpreter.stack.has_items(2) {
-        return context.interpreter.halt_underflow();
+    let interpreter = context.interpreter();
+    static_gas!(interpreter, MSTORE8);
+    if !interpreter.stack.has_items(2) {
+        return interpreter.halt_underflow();
     }
     // SAFETY: `has_items(2)` checked above.
-    let offset_word = unsafe { context.interpreter.stack.peek_unchecked(0) };
+    let offset_word = unsafe { interpreter.stack.peek_unchecked(0) };
     let limbs = offset_word.as_limbs();
     if (limbs[0] > usize::MAX as u64) | (limbs[1] != 0) | (limbs[2] != 0) | (limbs[3] != 0) {
-        let _ = context.interpreter.stack.popn::<2>();
-        return context
-            .interpreter
-            .halt(crate::InstructionResult::InvalidOperandOOG);
+        let _ = interpreter.stack.popn::<2>();
+        return interpreter.halt(crate::InstructionResult::InvalidOperandOOG);
     }
     let offset = limbs[0] as usize;
-    if !crate::interpreter::memory_fits_byte(
-        &context.interpreter.gas,
-        &context.interpreter.memory,
-        offset,
-    ) {
+    if !crate::interpreter::memory_fits_byte(&interpreter.gas, &interpreter.memory, offset) {
         return mstore8_resize(ip, context, offset);
     }
     // SAFETY: `has_items(2)` checked above and the stack has not been modified.
-    let [_, value] = unsafe { context.interpreter.stack.popn::<2>().unwrap_unchecked() };
-    context.interpreter.memory.set(offset, &[value.byte(0)]);
+    let [_, value] = unsafe { interpreter.stack.popn::<2>().unwrap_unchecked() };
+    interpreter.memory.set(offset, &[value.byte(0)]);
     ip
 }
 
@@ -155,11 +142,9 @@ pub fn msize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MSIZE);
-    push!(
-        context.interpreter,
-        U256::from(context.interpreter.memory.size())
-    );
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, MSIZE);
+    push!(interpreter, U256::from(interpreter.memory.size()));
     ip
 }
 

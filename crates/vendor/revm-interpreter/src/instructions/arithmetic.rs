@@ -87,8 +87,9 @@ pub fn add<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ADD);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, ADD);
+    popn_top!([op1], op2, interpreter);
     *op2 = add_word(op1, *op2);
     ip
 }
@@ -99,8 +100,9 @@ pub fn mul<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MUL);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, MUL);
+    popn_top!([op1], op2, interpreter);
     *op2 = mul_word(op1, *op2);
     ip
 }
@@ -110,8 +112,9 @@ pub fn sub<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SUB);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SUB);
+    popn_top!([op1], op2, interpreter);
     *op2 = sub_word(op1, *op2);
     ip
 }
@@ -122,8 +125,9 @@ pub fn div<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, DIV);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, DIV);
+    popn_top!([op1], op2, interpreter);
     div_word(op1, op2);
     ip
 }
@@ -135,8 +139,9 @@ pub fn sdiv<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SDIV);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SDIV);
+    popn_top!([op1], op2, interpreter);
     *op2 = i256_div(op1, *op2);
     ip
 }
@@ -148,8 +153,9 @@ pub fn rem<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MOD);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, MOD);
+    popn_top!([op1], op2, interpreter);
     if !op2.is_zero() {
         *op2 = op1.wrapping_rem(*op2);
     }
@@ -163,8 +169,9 @@ pub fn smod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SMOD);
-    popn_top!([op1], op2, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SMOD);
+    popn_top!([op1], op2, interpreter);
     *op2 = i256_mod(op1, *op2);
     ip
 }
@@ -176,8 +183,9 @@ pub fn addmod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, ADDMOD);
-    popn_top!([op1, op2], op3, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, ADDMOD);
+    popn_top!([op1, op2], op3, interpreter);
     *op3 = op1.add_mod(op2, *op3);
     ip
 }
@@ -189,8 +197,9 @@ pub fn mulmod<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, MULMOD);
-    popn_top!([op1, op2], op3, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, MULMOD);
+    popn_top!([op1, op2], op3, interpreter);
     mul_mod(&op1, &op2, op3);
     ip
 }
@@ -269,8 +278,9 @@ pub fn signextend<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
 ) -> Ip {
-    static_gas!(context.interpreter, SIGNEXTEND);
-    popn_top!([ext], x, context.interpreter);
+    let interpreter = context.into_interpreter();
+    static_gas!(interpreter, SIGNEXTEND);
+    popn_top!([ext], x, interpreter);
     // For 31 we also don't need to do anything.
     if ext < U256::from(31) {
         let ext = ext.as_limbs()[0];

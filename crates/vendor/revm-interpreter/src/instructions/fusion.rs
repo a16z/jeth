@@ -107,7 +107,7 @@ fn finish_cond_jump<
 
 pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, W>,
+    mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
     #[inline(always)]
     fn fallback<const EQ: bool, W: InterpreterTypes, H: Host + ?Sized>(
@@ -120,40 +120,38 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
             bitwise::iszero(ip, context)
         }
     }
-    if context.interpreter.fuse_push_jumps == 0
-        || !context.interpreter.stack.can_elide_test_result()
+    let interpreter = context.interpreter();
+    if interpreter.fuse_push_jumps == 0
+        || !interpreter.stack.can_elide_test_result()
         // SAFETY: ISZERO and EQ are not STOP, so the byte at `ip` is in the buffer. `ip.add(3)` is
         // read only when that byte is PUSH2, whose two immediates and following byte are too.
         || unsafe { *ip != PUSH2 || *ip.add(3) != JUMPI }
-        || !context.interpreter.stack.can_elide_push_pop()
+        || !interpreter.stack.can_elide_push_pop()
     {
         return fallback::<EQUAL, _, _>(ip, context);
     }
     let pops = if EQUAL { 2 } else { 1 };
-    if !context.interpreter.stack.has_items(pops) {
+    if !interpreter.stack.has_items(pops) {
         return fallback::<EQUAL, _, _>(ip, context);
     }
     // SAFETY: `has_items(pops)` checked above.
     let taken = unsafe {
-        let top = context.interpreter.stack.peek_unchecked(0);
+        let top = interpreter.stack.peek_unchecked(0);
         if EQUAL {
-            bitwise::equal_word(top, context.interpreter.stack.peek_unchecked(1))
+            bitwise::equal_word(top, interpreter.stack.peek_unchecked(1))
         } else {
             top.is_zero()
         }
     };
-    // SAFETY: `ip` points to PUSH2 (immediates at `ip.add(1)`), `ip.add(3)` is JUMPI.
+    // SAFETY: `ip` points to PUSH2 (immediates at `ip+1..ip+3`) and `ip+3` is JUMPI. Analysed
+    // bytecode is padded with trailing STOP and JUMPI is not STOP, so `ip+4` is in bounds.
+    let (push2_imm_ip, fallthrough_ip) = unsafe { (ip.add(1), ip.add(4)) };
     if let Some(next) = finish_cond_jump::<
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(
-        context.interpreter,
-        unsafe { ip.add(1) },
-        unsafe { ip.add(4) },
-        taken,
-        pops,
-    ) {
+    >(interpreter, push2_imm_ip, fallthrough_ip, taken, pops)
+    {
         next
     } else {
         fallback::<EQUAL, _, _>(ip, context)
@@ -162,7 +160,7 @@ pub(crate) fn test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized
 
 pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, W>,
+    mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
     #[inline(always)]
     fn fallback<const GT: bool, W: InterpreterTypes, H: Host + ?Sized>(
@@ -175,37 +173,35 @@ pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Size
             bitwise::lt(ip, context)
         }
     }
-    if context.interpreter.fuse_push_jumps == 0
-        || !context.interpreter.stack.can_elide_test_result()
+    let interpreter = context.interpreter();
+    if interpreter.fuse_push_jumps == 0
+        || !interpreter.stack.can_elide_test_result()
         // SAFETY: LT and GT are not STOP; if `*ip == PUSH2`, `ip.add(3)` is in bounds.
         || unsafe { *ip != PUSH2 || *ip.add(3) != JUMPI }
-        || !context.interpreter.stack.can_elide_push_pop()
-        || !context.interpreter.stack.has_items(2)
+        || !interpreter.stack.can_elide_push_pop()
+        || !interpreter.stack.has_items(2)
     {
         return fallback::<GREATER, _, _>(ip, context);
     }
     // SAFETY: `has_items(2)` checked above.
     let taken = unsafe {
-        let top = context.interpreter.stack.peek_unchecked(0);
-        let second = context.interpreter.stack.peek_unchecked(1);
+        let top = interpreter.stack.peek_unchecked(0);
+        let second = interpreter.stack.peek_unchecked(1);
         if GREATER {
             bitwise::less_word(second, top)
         } else {
             bitwise::less_word(top, second)
         }
     };
-    // SAFETY: `ip` points to PUSH2 (immediates at `ip.add(1)`), `ip.add(3)` is JUMPI.
+    // SAFETY: `ip` points to PUSH2 (immediates at `ip+1..ip+3`) and `ip+3` is JUMPI. Analysed
+    // bytecode is padded with trailing STOP and JUMPI is not STOP, so `ip+4` is in bounds.
+    let (push2_imm_ip, fallthrough_ip) = unsafe { (ip.add(1), ip.add(4)) };
     if let Some(next) = finish_cond_jump::<
         { TEST_COST + PUSH_COST + JUMPI_COST },
         { TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(
-        context.interpreter,
-        unsafe { ip.add(1) },
-        unsafe { ip.add(4) },
-        taken,
-        2,
-    ) {
+    >(interpreter, push2_imm_ip, fallthrough_ip, taken, 2)
+    {
         next
     } else {
         fallback::<GREATER, _, _>(ip, context)
@@ -214,50 +210,48 @@ pub(crate) fn cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Size
 
 pub(crate) fn push2<W: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, W>,
+    mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
-    if context.interpreter.fuse_push_jumps == 0 {
+    let interpreter = context.interpreter();
+    if interpreter.fuse_push_jumps == 0 {
         return stack::push::<2, _, _>(ip, context);
     }
     // SAFETY: `ip` points at the two immediates of PUSH2, and one more byte follows them.
     let opcode = unsafe { *ip.add(2) };
-    if (opcode != JUMP && opcode != JUMPI) || !context.interpreter.stack.can_elide_push_pop() {
+    if (opcode != JUMP && opcode != JUMPI) || !interpreter.stack.can_elide_push_pop() {
         return stack::push::<2, _, _>(ip, context);
     }
     let taken = if opcode == JUMPI {
-        if !context.interpreter.stack.has_items(1) {
+        if !interpreter.stack.has_items(1) {
             return stack::push::<2, _, _>(ip, context);
         }
         // SAFETY: `has_items(1)` checked above.
-        !unsafe { context.interpreter.stack.peek_unchecked(0) }.is_zero()
+        !unsafe { interpreter.stack.peek_unchecked(0) }.is_zero()
     } else {
         true
     };
     let target = if taken {
         // SAFETY: the two immediates of this PUSH2.
         let offset = unsafe { ((*ip as usize) << 8) | (*ip.add(1) as usize) };
-        if !context.interpreter.bytecode.is_valid_legacy_jump(offset) {
+        if !interpreter.bytecode.is_valid_legacy_jump(offset) {
             return stack::push::<2, _, _>(ip, context);
         }
-        Some(context.interpreter.bytecode.jump_target(offset))
+        Some(interpreter.bytecode.jump_target(offset))
     } else {
         None
     };
     // Failed charges leave gas unchanged. The original PUSH and jump handlers
     // then produce the original error, gas and stack state in their usual order.
     let failed = if opcode == JUMP {
-        context
-            .interpreter
+        interpreter
             .gas
             .record_static_cost::<{ PUSH_COST + JUMP_COST + DEST_COST }>()
     } else if taken {
-        context
-            .interpreter
+        interpreter
             .gas
             .record_static_cost::<{ PUSH_COST + JUMPI_COST + DEST_COST }>()
     } else {
-        context
-            .interpreter
+        interpreter
             .gas
             .record_static_cost::<{ PUSH_COST + JUMPI_COST }>()
     };
@@ -266,7 +260,7 @@ pub(crate) fn push2<W: InterpreterTypes, H: Host + ?Sized>(
     }
     if opcode == JUMPI {
         // SAFETY: `has_items(1)` checked above.
-        unsafe { context.interpreter.stack.discard_unchecked(1) };
+        unsafe { interpreter.stack.discard_unchecked(1) };
     }
     if let Some(target) = target {
         // SAFETY: `target` is a JUMPDEST the jump table accepted, so one more byte follows it.
@@ -279,9 +273,10 @@ pub(crate) fn push2<W: InterpreterTypes, H: Host + ?Sized>(
 
 pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
-    context: InstructionContext<'_, H, W>,
+    mut context: InstructionContext<'_, H, W>,
 ) -> Ip {
-    if context.interpreter.fuse_push_jumps == 0 {
+    let interpreter = context.interpreter();
+    if interpreter.fuse_push_jumps == 0 {
         return stack::push::<4, _, _>(ip, context);
     }
     // SAFETY: `ip..ip+4` are the four immediates of PUSH4 and `ip+4` is the following byte.
@@ -289,9 +284,9 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
     if (cmp_op != EQ && cmp_op != LT && cmp_op != GT)
         // SAFETY: `cmp_op` is not STOP, so `ip+5` is in bounds; if it is PUSH2, `ip+8` is too.
         || unsafe { *ip.add(5) != PUSH2 || *ip.add(8) != JUMPI }
-        || !context.interpreter.stack.can_elide_test_result()
-        || !context.interpreter.stack.can_elide_push_pop()
-        || !context.interpreter.stack.has_items(1)
+        || !interpreter.stack.can_elide_test_result()
+        || !interpreter.stack.can_elide_push_pop()
+        || !interpreter.stack.has_items(1)
     {
         return stack::push::<4, _, _>(ip, context);
     }
@@ -303,7 +298,7 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
             | (*ip.add(3) as u64)
     };
     // SAFETY: `has_items(1)` checked above.
-    let l = unsafe { context.interpreter.stack.peek_unchecked(0) }.as_limbs();
+    let l = unsafe { interpreter.stack.peek_unchecked(0) }.as_limbs();
     let hi_zero = (l[1] | l[2] | l[3]) == 0;
     let taken = if cmp_op == EQ {
         hi_zero && l[0] == sel
@@ -312,18 +307,15 @@ pub(crate) fn push4<W: InterpreterTypes, H: Host + ?Sized>(
     } else {
         hi_zero && sel > l[0]
     };
-    // SAFETY: `ip+5` is PUSH2 (immediates at `ip+6`), `ip+8` is JUMPI.
+    // SAFETY: `ip+5` is PUSH2 (immediates at `ip+6..ip+8`) and `ip+8` is JUMPI. Analysed
+    // bytecode is padded with trailing STOP and JUMPI is not STOP, so `ip+9` is in bounds.
+    let (push2_imm_ip, fallthrough_ip) = unsafe { (ip.add(6), ip.add(9)) };
     if let Some(next) = finish_cond_jump::<
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST },
         { PUSH_COST + TEST_COST + PUSH_COST + JUMPI_COST + DEST_COST },
         _,
-    >(
-        context.interpreter,
-        unsafe { ip.add(6) },
-        unsafe { ip.add(9) },
-        taken,
-        1,
-    ) {
+    >(interpreter, push2_imm_ip, fallthrough_ip, taken, 1)
+    {
         next
     } else {
         stack::push::<4, _, _>(ip, context)
