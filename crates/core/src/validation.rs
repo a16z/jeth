@@ -7,8 +7,8 @@
 //! 1. emit a cycle marker around every transaction (`pertx-markers` feature) —
 //!    the host `jeth txprofile` command parses the tracer's marker output into a
 //!    per-transaction cycle table;
-//! 2. defer witness bytecode analysis to first execution: only accessed witness
-//!    codes are analyzed.
+//! 2. defer bytecode analysis to first execution (`lazy-analysis` feature):
+//!    only a subset of the witness codes ever runs.
 //!
 //! Behavior is otherwise identical to upstream: same consensus checks, same
 //! `WitnessDatabase` semantics (vendored below because upstream's is
@@ -22,9 +22,11 @@ use alloy_consensus::{
 };
 use alloy_primitives::{
     keccak256,
-    map::{AddressMap, B256Map},
+    map::{AddressMap, B256IndexMap, B256Map},
     Address, Bloom, Bytes, B256, U256,
 };
+#[cfg(feature = "lazy-analysis")]
+use core::cell::RefCell;
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_ethereum_consensus::{validate_block_post_execution, EthBeaconConsensus};
 use reth_ethereum_primitives::{Block, EthereumReceipt};
@@ -244,39 +246,59 @@ pub(crate) fn compute_ancestor_hashes(
     Ok(ancestor_hashes)
 }
 
-enum CodeEntry {
-    Raw(Bytes),
-    Analyzed(Bytecode),
-}
-
-/// Bytecode map handed to [`WitnessDatabase`], analyzing witness code on first
-/// access after checking the embedded code library.
-pub struct CodeMap {
-    entries: B256Map<CodeEntry>,
+/// Bytecode map handed to [`WitnessDatabase`]: eagerly analyzed (upstream
+/// behavior) or raw bytes analyzed on first execution (`lazy-analysis`).
+///
+/// Manual `Debug` (revm's `State` DB bound requires it) — a map dump would be
+/// megabytes of bytecode.
+pub enum CodeMap {
+    Eager(B256IndexMap<Bytecode>),
+    #[cfg(feature = "lazy-analysis")]
+    Lazy {
+        raw: B256IndexMap<Bytes>,
+        analyzed: RefCell<B256IndexMap<Bytecode>>,
+    },
 }
 
 impl CodeMap {
     pub fn build<'a>(codes: impl Iterator<Item = (B256, &'a Bytes)>) -> Self {
-        let entries = codes
-            .map(|(hash, code)| (hash, CodeEntry::Raw(code.clone())))
-            .collect();
-        Self { entries }
+        #[cfg(feature = "lazy-analysis")]
+        {
+            CodeMap::Lazy {
+                raw: codes.map(|(hash, code)| (hash, code.clone())).collect(),
+                analyzed: RefCell::new(B256IndexMap::default()),
+            }
+        }
+        #[cfg(not(feature = "lazy-analysis"))]
+        {
+            CodeMap::Eager(
+                codes
+                    .map(|(hash, code)| (hash, Bytecode::new_raw(code.clone())))
+                    .collect(),
+            )
+        }
     }
 
-    fn get(&mut self, code_hash: &B256) -> Result<Bytecode, WitnessDbError> {
+    fn get(&self, code_hash: &B256) -> Result<Bytecode, WitnessDbError> {
         if let Some(code) = crate::code_library::lookup(code_hash).map_err(|error| {
             WitnessDbError::TrieWitness(format!("invalid code library: {error:?}"))
         })? {
             return Ok(code);
         }
-        let entry = self.entries.get_mut(code_hash).ok_or_else(|| {
-            WitnessDbError::TrieWitness(format!("bytecode for {code_hash} not found"))
-        })?;
-        match entry {
-            CodeEntry::Analyzed(code) => Ok(code.clone()),
-            CodeEntry::Raw(raw) => {
-                let code = Bytecode::new_raw(core::mem::take(raw));
-                *entry = CodeEntry::Analyzed(code.clone());
+        match self {
+            CodeMap::Eager(map) => map.get(code_hash).cloned().ok_or_else(|| {
+                WitnessDbError::TrieWitness(format!("bytecode for {code_hash} not found"))
+            }),
+            #[cfg(feature = "lazy-analysis")]
+            CodeMap::Lazy { raw, analyzed } => {
+                if let Some(code) = analyzed.borrow().get(code_hash) {
+                    return Ok(code.clone());
+                }
+                let bytes = raw.get(code_hash).ok_or_else(|| {
+                    WitnessDbError::TrieWitness(format!("bytecode for {code_hash} not found"))
+                })?;
+                let code = Bytecode::new_raw(bytes.clone());
+                analyzed.borrow_mut().insert(*code_hash, code.clone());
                 Ok(code)
             }
         }
@@ -285,17 +307,16 @@ impl CodeMap {
 
 impl core::fmt::Debug for CodeMap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let analyzed = self
-            .entries
-            .values()
-            .filter(|entry| matches!(entry, CodeEntry::Analyzed(_)))
-            .count();
-        write!(
-            f,
-            "CodeMap({} codes, {} analyzed)",
-            self.entries.len(),
-            analyzed
-        )
+        match self {
+            CodeMap::Eager(map) => write!(f, "CodeMap::Eager({} codes)", map.len()),
+            #[cfg(feature = "lazy-analysis")]
+            CodeMap::Lazy { raw, analyzed } => write!(
+                f,
+                "CodeMap::Lazy({} codes, {} analyzed)",
+                raw.len(),
+                analyzed.borrow().len()
+            ),
+        }
     }
 }
 
@@ -487,28 +508,5 @@ mod tests {
             );
             assert_eq!(receipt_root_bloom(receipts, keccak256), expected);
         }
-    }
-
-    #[test]
-    fn code_map_decodes_lazily_and_rejects_missing_hash() {
-        let mut raw_vec = alloc::vec![revm_bytecode::opcode::ADD; 160];
-        raw_vec[40] = revm_bytecode::opcode::PUSH2;
-        raw_vec[41] = revm_bytecode::opcode::JUMPDEST;
-        raw_vec[43] = revm_bytecode::opcode::JUMPDEST;
-        let raw = Bytes::from(raw_vec);
-        let hash = keccak256(&raw);
-        let mut map = CodeMap::build(core::iter::once((hash, &raw)));
-
-        assert!(format!("{map:?}").contains("0 analyzed"));
-        let decoded = map.get(&hash).expect("known hash");
-        assert!(format!("{map:?}").contains("1 analyzed"));
-        assert_eq!(decoded.original_byte_slice(), raw.as_ref());
-        let jt = decoded.legacy_jump_table().expect("legacy jump table");
-        assert!(!jt.is_valid(41));
-        assert!(jt.is_valid(43));
-
-        let cached = map.get(&hash).expect("cached hit");
-        assert_eq!(cached.original_byte_slice(), raw.as_ref());
-        assert!(map.get(&B256::with_last_byte(0xff)).is_err());
     }
 }

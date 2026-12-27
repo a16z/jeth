@@ -549,4 +549,51 @@ mod tests {
         assert!(merged.hashes.contains(&keccak256(&code_a)));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn build_rejects_base_library_entry_hash_mismatch() {
+        let root = std::env::temp_dir().join(format!("jeth-lib-tamper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let b1 = root.join("b1");
+        let base_out = root.join("base");
+        let rebuilt_out = root.join("rebuilt");
+
+        let code_a = Bytes::from_static(&[0x60, 0x01, 0x00]);
+        write_block_witness_dir(&b1, 100, vec![code_a]);
+        build(
+            &[b1.to_string_lossy().into_owned()],
+            None,
+            &base_out.to_string_lossy(),
+        )
+        .unwrap();
+
+        let index = std::fs::read(base_out.join("index.bin")).unwrap();
+        let mut codes = std::fs::read(base_out.join("codes.bin")).unwrap();
+        let jump_tables = std::fs::read(base_out.join("jt.bin")).unwrap();
+        assert_eq!(codes[1], 0x01);
+        codes[1] = 0x02;
+        std::fs::write(base_out.join("codes.bin"), &codes).unwrap();
+
+        let manifest_bytes = std::fs::read(base_out.join("manifest.json")).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        let tampered_id = format!(
+            "0x{}",
+            alloy_primitives::hex::encode(artifact_id(&index, &codes, &jump_tables))
+        );
+        manifest["library_id"] = serde_json::Value::String(tampered_id);
+        std::fs::write(
+            base_out.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        LoadedLibrary::load(&base_out.to_string_lossy()).unwrap();
+        assert!(build(
+            &[base_out.to_string_lossy().into_owned()],
+            None,
+            &rebuilt_out.to_string_lossy(),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
