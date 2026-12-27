@@ -117,12 +117,14 @@ fn converts_multiblock_eest_fixture_and_reproduces_post_state_root() {
     .unwrap();
     assert_eq!(validated.gas_used, decoded.block.header.gas_used);
 
-    #[cfg(feature = "code-library")]
-    {
-        crate::repack::run(out.to_str().unwrap(), crate::library::DEFAULT_MANIFEST).unwrap();
-        let repacked = crate::trace::decode_input(&std::fs::read(&input_path).unwrap()).unwrap();
-        validate_osaka(repacked.block, repacked.signers, repacked.witness).unwrap();
-    }
+    let raw_block: Block =
+        alloy_rlp::decode_exact(std::fs::read(out.join("block.rlp")).unwrap()).unwrap();
+    let raw_witness: ExecutionWitness =
+        serde_json::from_slice(&std::fs::read(out.join("witness.json")).unwrap()).unwrap();
+    let raw_signers = crate::fetch::recover_signers(&raw_block.body.transactions).unwrap();
+    assert_eq!(raw_block.header.state_root, SAMPLE_BLOCK2_STATE_ROOT);
+    assert!(raw_witness.codes.len() >= decoded.witness.codes.len());
+    validate_osaka(raw_block, raw_signers, raw_witness).unwrap();
 
     // Run negative checks in isolated threads so deferred secp-inline batches cannot leak.
     let mainnet_input = decoded.clone();
