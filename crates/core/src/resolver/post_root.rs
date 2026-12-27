@@ -2406,7 +2406,7 @@ mod tests {
             let stock_muts = BTreeMap::from([(k_b, Some(val_small.clone()))]);
             let stock_res = run_old_zeth_mpt(pre_root, &witness, &[k_b, k_a], &stock_muts);
 
-            for mode_idx in [None, Some(idx)] {
+            for mode_idx in [None, Some(idx.clone())] {
                 let mut resolver = match mode_idx {
                     Some(i) => WitnessResolver::new_with_index(&witness, i),
                     None => WitnessResolver::new(&witness, None),
@@ -2432,6 +2432,41 @@ mod tests {
                 } else {
                     assert_eq!(got, Err(alloy_rlp::Error::UnexpectedLength));
                     assert!(stock_res.is_err());
+                }
+            }
+
+            let delete_miss_updates = [Update {
+                key: k_b,
+                value: None,
+            }];
+            let (stock_miss_reads, stock_miss_root) =
+                run_old_zeth_mpt(pre_root, &witness, &[k_b], &BTreeMap::from([(k_b, None)]))
+                    .expect("stock retains root on deletion miss at 255B and 256B");
+            assert_eq!(stock_miss_reads, vec![None]);
+            assert_eq!(stock_miss_root, pre_root);
+
+            for mode_idx in [None, Some(idx)] {
+                let mut resolver = match mode_idx {
+                    Some(i) => WitnessResolver::new_with_index(&witness, i),
+                    None => WitnessResolver::new(&witness, None),
+                };
+                let AccountRoot::Resolved(root_slot) =
+                    resolver.authenticate_account_root(pre_root).unwrap()
+                else {
+                    panic!("expected resolved root");
+                };
+                assert_eq!(resolver.walk_from_slot(root_slot, &k_b), Ok(None));
+
+                let got = resolver.compute_post_root(
+                    Some(root_slot),
+                    &delete_miss_updates,
+                    &[],
+                    &mut scratch,
+                );
+                if val_len < MAX_STR_ITEM_LEN {
+                    assert_eq!(got, Ok(pre_root));
+                } else {
+                    assert_eq!(got, Err(alloy_rlp::Error::UnexpectedLength));
                 }
             }
 
