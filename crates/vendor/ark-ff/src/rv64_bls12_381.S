@@ -148,7 +148,6 @@
 .type jeth_bls12_381_mul6x6, @function
 .p2align 2
 jeth_bls12_381_mul6x6:
-    // i = 0
     ld        t0, 0(a0)
     MAC_FIRST s0, s6,  t0, t1
     MAC_ZERO  s1, s7,  t0, t1, t6
@@ -157,7 +156,6 @@ jeth_bls12_381_mul6x6:
     MAC_ZERO  s4, s10, t0, t1, t6
     MAC_ZERO  s5, s11, t0, t1, t6
     mv        a2, t1
-    // i = 1
     ld          t0, 8(a0)
     MAC_NOCARRY s1, s6,  t0, t1, t5
     MAC_CARRY   s2, s2, s7,  t0, t1, t5, t6
@@ -166,7 +164,6 @@ jeth_bls12_381_mul6x6:
     MAC_CARRY   s5, s5, s10, t0, t1, t5, t6
     MAC_CARRY   a2, a2, s11, t0, t1, t5, t6
     mv          a3, t1
-    // i = 2
     ld          t0, 16(a0)
     MAC_NOCARRY s2, s6,  t0, t1, t5
     MAC_CARRY   s3, s3, s7,  t0, t1, t5, t6
@@ -175,7 +172,6 @@ jeth_bls12_381_mul6x6:
     MAC_CARRY   a2, a2, s10, t0, t1, t5, t6
     MAC_CARRY   a3, a3, s11, t0, t1, t5, t6
     mv          a4, t1
-    // i = 3
     ld          t0, 24(a0)
     MAC_NOCARRY s3, s6,  t0, t1, t5
     MAC_CARRY   s4, s4, s7,  t0, t1, t5, t6
@@ -184,7 +180,6 @@ jeth_bls12_381_mul6x6:
     MAC_CARRY   a3, a3, s10, t0, t1, t5, t6
     MAC_CARRY   a4, a4, s11, t0, t1, t5, t6
     mv          a5, t1
-    // i = 4
     ld          t0, 32(a0)
     MAC_NOCARRY s4, s6,  t0, t1, t5
     MAC_CARRY   s5, s5, s7,  t0, t1, t5, t6
@@ -193,7 +188,6 @@ jeth_bls12_381_mul6x6:
     MAC_CARRY   a4, a4, s10, t0, t1, t5, t6
     MAC_CARRY   a5, a5, s11, t0, t1, t5, t6
     mv          a6, t1
-    // i = 5
     ld          t0, 40(a0)
     MAC_NOCARRY s5, s6,  t0, t1, t5
     MAC_CARRY   a2, a2, s7,  t0, t1, t5, t6
@@ -212,7 +206,6 @@ jeth_bls12_381_mul6x6:
 .type jeth_bls12_381_mul6x6_add, @function
 .p2align 2
 jeth_bls12_381_mul6x6_add:
-    // i = 0
     ld          t0, 0(a0)
     MAC_NOCARRY s0, s6,  t0, t1, t5
     MAC_CARRY   s1, s1, s7,  t0, t1, t5, t6
@@ -222,7 +215,6 @@ jeth_bls12_381_mul6x6_add:
     MAC_CARRY   s5, s5, s11, t0, t1, t5, t6
     add         a2, a2, t1
     sltu        t3, a2, t1
-    // i = 1
     ld          t0, 8(a0)
     MAC_NOCARRY s1, s6,  t0, t1, t5
     MAC_CARRY   s2, s2, s7,  t0, t1, t5, t6
@@ -233,7 +225,6 @@ jeth_bls12_381_mul6x6_add:
     add         t1, t1, t3
     add         a3, a3, t1
     sltu        t3, a3, t1
-    // i = 2
     ld          t0, 16(a0)
     MAC_NOCARRY s2, s6,  t0, t1, t5
     MAC_CARRY   s3, s3, s7,  t0, t1, t5, t6
@@ -244,7 +235,6 @@ jeth_bls12_381_mul6x6_add:
     add         t1, t1, t3
     add         a4, a4, t1
     sltu        t3, a4, t1
-    // i = 3
     ld          t0, 24(a0)
     MAC_NOCARRY s3, s6,  t0, t1, t5
     MAC_CARRY   s4, s4, s7,  t0, t1, t5, t6
@@ -255,7 +245,6 @@ jeth_bls12_381_mul6x6_add:
     add         t1, t1, t3
     add         a5, a5, t1
     sltu        t3, a5, t1
-    // i = 4
     ld          t0, 32(a0)
     MAC_NOCARRY s4, s6,  t0, t1, t5
     MAC_CARRY   s5, s5, s7,  t0, t1, t5, t6
@@ -266,7 +255,6 @@ jeth_bls12_381_mul6x6_add:
     add         t1, t1, t3
     add         a6, a6, t1
     sltu        t3, a6, t1
-    // i = 5
     ld          t0, 40(a0)
     MAC_NOCARRY s5, s6,  t0, t1, t5
     MAC_CARRY   a2, a2, s7,  t0, t1, t5, t6
@@ -295,7 +283,6 @@ jeth_bls12_381_mont_red6:
     ld  s11, 40(t0)
     ld  t3,  48(t0)
 
-    // Round 0: eliminate s0
     mul       t0, s0, t3
     mulhu     t4, t0, s6
     snez      t5, s0
@@ -322,7 +309,6 @@ jeth_bls12_381_mont_red6:
     add       a3, a3, t4
     sltu      t1, a3, t4
 
-    // Round 2: eliminate s2
     mul       t0, s2, t3
     mulhu     t4, t0, s6
     snez      t5, s2
@@ -336,7 +322,6 @@ jeth_bls12_381_mont_red6:
     add       a4, a4, t4
     sltu      t1, a4, t4
 
-    // Round 3: eliminate s3
     mul       t0, s3, t3
     mulhu     t4, t0, s6
     snez      t5, s3
@@ -350,7 +335,6 @@ jeth_bls12_381_mont_red6:
     add       a5, a5, t4
     sltu      t1, a5, t4
 
-    // Round 4: eliminate s4
     mul       t0, s4, t3
     mulhu     t4, t0, s6
     snez      t5, s4
@@ -1001,8 +985,8 @@ jeth_bls12_381_fq_from_mont:
     ret
 .size jeth_bls12_381_fq_from_mont, . - jeth_bls12_381_fq_from_mont
 
-// void jeth_bls12_381_fq_sop2(u64 *out, const u64 *a_pair, const u64 *b_pair)
-// out = (a[0]*b[0] + a[1]*b[1]) * R^-1 mod p.
+// void jeth_bls12_381_fq_sop2(u64 *out, const u64 *a0, const u64 *a1, const u64 *b0, const u64 *b1)
+// out = (a0*b0 + a1*b1) * R^-1 mod p. Reads all inputs before writing out.
 .globl jeth_bls12_381_fq_sop2
 .type  jeth_bls12_381_fq_sop2, @function
 .p2align 2
@@ -1010,8 +994,8 @@ jeth_bls12_381_fq_sop2:
     addi sp, sp, -128
     SAVE_S_REGS
     sd   a0, 96(sp)
-    sd   a1, 104(sp)
-    sd   a2, 112(sp)
+    sd   a2, 104(sp)
+    sd   a4, 112(sp)
 
     // Pass 1: r[0..11] = a0 * b0
     ld   s6,  0(a1)
@@ -1020,19 +1004,18 @@ jeth_bls12_381_fq_sop2:
     ld   s9,  24(a1)
     ld   s10, 32(a1)
     ld   s11, 40(a1)
-    mv   a0,  a2
+    mv   a0,  a3
     jal  t2, jeth_bls12_381_mul6x6
 
     // Pass 2: r[0..11] += a1 * b1
     ld   t0,  104(sp)
-    ld   s6,  48(t0)
-    ld   s7,  56(t0)
-    ld   s8,  64(t0)
-    ld   s9,  72(t0)
-    ld   s10, 80(t0)
-    ld   s11, 88(t0)
+    ld   s6,  0(t0)
+    ld   s7,  8(t0)
+    ld   s8,  16(t0)
+    ld   s9,  24(t0)
+    ld   s10, 32(t0)
+    ld   s11, 40(t0)
     ld   a0,  112(sp)
-    addi a0,  a0, 48
     jal  t2, jeth_bls12_381_mul6x6_add
 
     // Pass 3: Mont-reduce r[0..11] -> a2..a7
@@ -1051,12 +1034,14 @@ jeth_bls12_381_fq_sop2:
     ret
 .size jeth_bls12_381_fq_sop2, . - jeth_bls12_381_fq_sop2
 
-// void jeth_bls12_381_fq2_mul(u64 *out, const u64 *a, const u64 *b)
+// void jeth_bls12_381_fq2_mul(
+//     u64 *out_c0, u64 *out_c1,
+//     const u64 *a0, const u64 *a1, const u64 *b0, const u64 *b1)
 // Fused 3-mul Karatsuba over Fq[u]/(u^2 + 1) with lazy 12-limb reduction:
 //   P0 = a0*b0, P1 = a1*b1, P2 = (a0+a1)*(b0+b1)  (a0+a1, b0+b1 < 2p fit in 6 limbs)
-//   out.c0 = MontRed(P0 - P1 (+ p*2^384 if < 0))
-//   out.c1 = MontRed(P2 - (P0 + P1))
-// Handles arbitrary aliasing (out == a, out == b, a == b).
+//   out_c0 = MontRed(P0 - P1 (+ p*2^384 if < 0))
+//   out_c1 = MontRed(P2 - (P0 + P1))
+// Reads all inputs before writing out_c0/out_c1 (requires out_c0 != out_c1).
 .globl jeth_bls12_381_fq2_mul
 .type  jeth_bls12_381_fq2_mul, @function
 .p2align 2
@@ -1065,17 +1050,18 @@ jeth_bls12_381_fq2_mul:
     SAVE_S_REGS
     sd   a0, 288(sp)
     sd   a1, 296(sp)
-    sd   a2, 304(sp)
+    sd   a3, 304(sp)
+    sd   a5, 312(sp)
 
     // Load a0 into s6..s11 and compute s_a = a0 + a1 (< 2p) into 192(sp)
-    ld   s6,  0(a1)
-    ld   t1,  48(a1)
+    ld   s6,  0(a2)
+    ld   t1,  0(a3)
     add  t3,  s6, t1
     sltu t0,  t3, t1
     sd   t3,  192(sp)
 
-    ld   s7,  8(a1)
-    ld   t1,  56(a1)
+    ld   s7,  8(a2)
+    ld   t1,  8(a3)
     add  t3,  s7, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1083,8 +1069,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  200(sp)
 
-    ld   s8,  16(a1)
-    ld   t1,  64(a1)
+    ld   s8,  16(a2)
+    ld   t1,  16(a3)
     add  t3,  s8, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1092,8 +1078,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  208(sp)
 
-    ld   s9,  24(a1)
-    ld   t1,  72(a1)
+    ld   s9,  24(a2)
+    ld   t1,  24(a3)
     add  t3,  s9, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1101,8 +1087,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  216(sp)
 
-    ld   s10, 32(a1)
-    ld   t1,  80(a1)
+    ld   s10, 32(a2)
+    ld   t1,  32(a3)
     add  t3,  s10, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1110,21 +1096,21 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  224(sp)
 
-    ld   s11, 40(a1)
-    ld   t1,  88(a1)
+    ld   s11, 40(a2)
+    ld   t1,  40(a3)
     add  t3,  s11, t0
     add  t3,  t3, t1
     sd   t3,  232(sp)
 
     // Compute s_b = b0 + b1 (< 2p) into 240(sp)
-    ld   t5,  0(a2)
-    ld   t1,  48(a2)
+    ld   t5,  0(a4)
+    ld   t1,  0(a5)
     add  t3,  t5, t1
     sltu t0,  t3, t1
     sd   t3,  240(sp)
 
-    ld   t5,  8(a2)
-    ld   t1,  56(a2)
+    ld   t5,  8(a4)
+    ld   t1,  8(a5)
     add  t3,  t5, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1132,8 +1118,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  248(sp)
 
-    ld   t5,  16(a2)
-    ld   t1,  64(a2)
+    ld   t5,  16(a4)
+    ld   t1,  16(a5)
     add  t3,  t5, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1141,8 +1127,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  256(sp)
 
-    ld   t5,  24(a2)
-    ld   t1,  72(a2)
+    ld   t5,  24(a4)
+    ld   t1,  24(a5)
     add  t3,  t5, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1150,8 +1136,8 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  264(sp)
 
-    ld   t5,  32(a2)
-    ld   t1,  80(a2)
+    ld   t5,  32(a4)
+    ld   t1,  32(a5)
     add  t3,  t5, t1
     sltu t4,  t3, t1
     add  t3,  t3, t0
@@ -1159,14 +1145,14 @@ jeth_bls12_381_fq2_mul:
     or   t0,  t0, t4
     sd   t3,  272(sp)
 
-    ld   t5,  40(a2)
-    ld   t1,  88(a2)
+    ld   t5,  40(a4)
+    ld   t1,  40(a5)
     add  t3,  t5, t0
     add  t3,  t3, t1
     sd   t3,  280(sp)
 
     // P0 = a0 * b0 (s6..s11 already holds a0) -> store P0[0..11] at 96(sp)
-    mv   a0, a2
+    mv   a0, a4
     jal  t2, jeth_bls12_381_mul6x6
     sd   s0, 96(sp)
     sd   s1, 104(sp)
@@ -1182,15 +1168,14 @@ jeth_bls12_381_fq2_mul:
     sd   a7, 184(sp)
 
     // P1 = a1 * b1 -> s0..s5, a2..a7
-    ld   t0,  296(sp)
-    ld   s6,  48(t0)
-    ld   s7,  56(t0)
-    ld   s8,  64(t0)
-    ld   s9,  72(t0)
-    ld   s10, 80(t0)
-    ld   s11, 88(t0)
-    ld   a0,  304(sp)
-    addi a0,  a0, 48
+    ld   t0,  304(sp)
+    ld   s6,  0(t0)
+    ld   s7,  8(t0)
+    ld   s8,  16(t0)
+    ld   s9,  24(t0)
+    ld   s10, 32(t0)
+    ld   s11, 40(t0)
+    ld   a0,  312(sp)
     jal  t2, jeth_bls12_381_mul6x6
 
     // Single pass over P0 at 96(sp) and P1 in s0..s5, a2..a7:
@@ -1325,15 +1310,15 @@ jeth_bls12_381_fq2_mul:
     sub  a7, a7, t1
     sub  a7, a7, t3
 
-    // Mont-reduce C1 -> out.c1
+    // Mont-reduce C1 -> out_c1
     jal  t2, jeth_bls12_381_mont_red6
-    ld   t0, 288(sp)
-    sd   a2, 48(t0)
-    sd   a3, 56(t0)
-    sd   a4, 64(t0)
-    sd   a5, 72(t0)
-    sd   a6, 80(t0)
-    sd   a7, 88(t0)
+    ld   t0, 296(sp)
+    sd   a2, 0(t0)
+    sd   a3, 8(t0)
+    sd   a4, 16(t0)
+    sd   a5, 24(t0)
+    sd   a6, 32(t0)
+    sd   a7, 40(t0)
 
     RESTORE_S_REGS
     addi sp, sp, 320
@@ -1376,10 +1361,11 @@ jeth_bls12_381_cios6:
     ret
 .size jeth_bls12_381_cios6, . - jeth_bls12_381_cios6
 
-// void jeth_bls12_381_fq2_square(u64 *out, const u64 *a)
-// Squaring over Fq[u]/(u^2 + 1) with single s-reg save and single p/INV load; supports out == a:
-//   c1' = c0 * (2 * c1)
-//   c0' = (c0 + c1) * (c0 - c1)
+// void jeth_bls12_381_fq2_square(u64 *out_c0, u64 *out_c1, const u64 *a0, const u64 *a1)
+// Squaring over Fq[u]/(u^2 + 1) with single s-reg save and single p/INV load:
+//   out_c1 = c0 * (2 * c1)
+//   out_c0 = (c0 + c1) * (c0 - c1)
+// Reads both inputs before writing out_c0/out_c1 (requires out_c0 != out_c1).
 .globl jeth_bls12_381_fq2_square
 .type  jeth_bls12_381_fq2_square, @function
 .p2align 2
@@ -1387,20 +1373,22 @@ jeth_bls12_381_fq2_square:
     addi sp, sp, -256
     SAVE_S_REGS
     sd   ra, 240(sp)
+    sd   a1, 248(sp)
+    mv   t6, a3
 
-    // Load c0 into s6..s11 (reused directly for c1' = c0 * two_c1).
-    ld   s6,  0(a1)
-    ld   s7,  8(a1)
-    ld   s8,  16(a1)
-    ld   s9,  24(a1)
-    ld   s10, 32(a1)
-    ld   s11, 40(a1)
+    // Load c0 into s6..s11 (reused directly for out_c1 = c0 * two_c1).
+    ld   s6,  0(a2)
+    ld   s7,  8(a2)
+    ld   s8,  16(a2)
+    ld   s9,  24(a2)
+    ld   s10, 32(a2)
+    ld   s11, 40(a2)
 
     // Single pass over c1:
     //   96(sp)..136(sp)  <- s = c0 + c1 (< 2p)
     //   a2..a7           <- d = c0 - c1
     //   192(sp)..232(sp) <- two_c1 = 2 * c1 (< 2p)
-    ld   t1, 48(a1)
+    ld   t1, 0(t6)
     slli t3, t1, 1
     srli t5, t1, 63
     sd   t3, 192(sp)
@@ -1411,7 +1399,7 @@ jeth_bls12_381_fq2_square:
     sub  a2, s6, t1
 
 .macro FQ2_SQ_STEP c0_reg, d_reg, c1_off, s_off, two_off
-    ld   t1, \c1_off(a1)
+    ld   t1, \c1_off(t6)
     slli t3, t1, 1
     or   t3, t3, t5
     srli t5, t1, 63
@@ -1428,12 +1416,12 @@ jeth_bls12_381_fq2_square:
     sub  \d_reg, \d_reg, t1
     or   t2, t2, t4
 .endm
-    FQ2_SQ_STEP s7,  a3, 56, 104, 200
-    FQ2_SQ_STEP s8,  a4, 64, 112, 208
-    FQ2_SQ_STEP s9,  a5, 72, 120, 216
-    FQ2_SQ_STEP s10, a6, 80, 128, 224
+    FQ2_SQ_STEP s7,  a3, 8,  104, 200
+    FQ2_SQ_STEP s8,  a4, 16, 112, 208
+    FQ2_SQ_STEP s9,  a5, 24, 120, 216
+    FQ2_SQ_STEP s10, a6, 32, 128, 224
 
-    ld   t1, 88(a1)
+    ld   t1, 40(t6)
     slli t3, t1, 1
     or   t3, t3, t5
     sd   t3, 232(sp)
@@ -1493,17 +1481,18 @@ jeth_bls12_381_fq2_square:
     ld   t0, 40(t5)
     ld   a1, 48(t5)
 
-    // out->c1 = c0 * two_c1 (s6..s11 already holds c0; a0 preserved by cios6).
+    // out_c1 = c0 * two_c1 (s6..s11 already holds c0; a0 preserved by cios6).
     addi a2, sp, 192
     jal  ra, jeth_bls12_381_cios6
-    sd   s0, 48(a0)
-    sd   s1, 56(a0)
-    sd   s2, 64(a0)
-    sd   s3, 72(a0)
-    sd   s4, 80(a0)
-    sd   s5, 88(a0)
+    ld   t5, 248(sp)
+    sd   s0, 0(t5)
+    sd   s1, 8(t5)
+    sd   s2, 16(t5)
+    sd   s3, 24(t5)
+    sd   s4, 32(t5)
+    sd   s5, 40(t5)
 
-    // out->c0 = s * d (p[0..5] and INV still resident in a3..a7, t0, a1).
+    // out_c0 = s * d (p[0..5] and INV still resident in a3..a7, t0, a1).
     ld   s6,  96(sp)
     ld   s7,  104(sp)
     ld   s8,  112(sp)
@@ -2000,7 +1989,6 @@ jeth_bls12_381_fq_inv_mont:
     jal  ra, jeth_bls12_381_inv_ab_step
     sd   a0, 408(sp)        // neg_b
 
-    // a = tmp
     ld   t0, 304(sp)
     ld   t1, 312(sp)
     ld   t2, 320(sp)
@@ -2050,7 +2038,6 @@ jeth_bls12_381_fq_inv_mont:
 .Linv_nv_call:
     jal  ra, jeth_bls12_381_inv_uv_step
 
-    // u = tmp
     ld   t0, 304(sp)
     ld   t1, 312(sp)
     ld   t2, 320(sp)

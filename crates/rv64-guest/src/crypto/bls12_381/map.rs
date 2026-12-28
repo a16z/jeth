@@ -51,8 +51,6 @@ fn fq_sqrt_ratio_neg1(u: &Fq, v: &Fq) -> (bool, Fq) {
 /// RFC 9380 `sqrt_ratio_3mod4(u, v)` for G1 SWU (`Z = 11`): returns `(true, sqrt(u/v))`
 /// when `u/v` is a square, else `(false, sqrt(11 * u / v))`, in one `(p - 3) / 4`
 /// exponentiation and zero inversions.
-///
-/// Single Phase 2 replacement hook for G1 SWU square-root-or-Z witness verification.
 #[inline(never)]
 pub(crate) fn fq_sqrt_ratio_swu(u: &Fq, v: &Fq) -> (bool, Fq) {
     let (is_qr, y) = fq_sqrt_ratio_neg1(u, v);
@@ -66,8 +64,6 @@ pub(crate) fn fq_sqrt_ratio_swu(u: &Fq, v: &Fq) -> (bool, Fq) {
 /// Returns `(true, sqrt(u/v))` when `u/v` is a square in `Fq2`, else
 /// `(false, sqrt(Z * u / v))` for `Z = -(2 + u)`, in at most two `Fq` `(p - 3) / 4`
 /// exponentiations and one `Fq` inverse.
-///
-/// Single Phase 2 replacement hook for G2 SWU square-root-or-Z witness verification.
 #[inline(never)]
 pub(crate) fn fq2_sqrt_ratio_swu(u: &Fq2, v: &Fq2) -> (bool, Fq2) {
     let mut v_conj = *v;

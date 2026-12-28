@@ -283,7 +283,6 @@ fn fq_and_fq2_hooks_match_reference() {
         edges.push(rand_fq(&mut state));
     }
 
-    // (p - 3) / 4 in little-endian u64 limbs for independent pow comparison.
     let mut pm3d4 = Fq::MODULUS.0;
     pm3d4[0] -= 3;
     for i in 0..5 {
@@ -300,7 +299,6 @@ fn fq_and_fq2_hooks_match_reference() {
 
     assert!(fq_inv_mont(&[0; 6]).is_none());
     for &a in &edges {
-        // Inversion against algebraic identity and Fermat's little theorem.
         let inv = a.inverse();
         if a.is_zero() {
             assert!(inv.is_none());
@@ -312,7 +310,6 @@ fn fq_and_fq2_hooks_match_reference() {
             assert_eq!(inv, a.pow(pm2));
         }
 
-        // Sliding-window (p - 3) / 4 exponentiation and Fq::sqrt.
         assert_eq!(fq_pow_p_minus_3_div_4(&a), a.pow(pm3d4));
         match fq_sqrt(&a) {
             Some(r) => assert_eq!(r.square(), a),
@@ -323,7 +320,6 @@ fn fq_and_fq2_hooks_match_reference() {
         assert!(root == a || root == -a);
     }
 
-    // Fq2 inversion, square root, and Fp6::mul_by_1.
     assert!(fq2_inv(&Fq2::ZERO).is_none());
     let mut fq2_cases = vec![
         Fq2::ZERO,
@@ -356,7 +352,6 @@ fn fq_and_fq2_hooks_match_reference() {
         let root = fq2_sqrt(&sq).unwrap();
         assert!(root == a || root == -a);
 
-        // SWU sqrt_ratio hooks for G1 and G2.
         let v = rand_fq2(&mut state);
         if !v.is_zero() {
             let (is_qr, y) = fq2_sqrt_ratio_swu(&a, &v);
@@ -383,7 +378,6 @@ fn fq_and_fq2_hooks_match_reference() {
         }
     }
 
-    // Fp6::mul_by_1 vs full Fq6 multiplication.
     for _ in 0..16 {
         let a = Fq6::new(
             rand_fq2(&mut state),
@@ -450,7 +444,6 @@ fn g1_and_g2_msm_match_stock_across_wnaf_and_pippenger_sizes() {
     let g1_gen = G1Projective::generator();
     let g2_gen = G2Projective::generator();
 
-    // Verify GLV/GLS scalar decompositions and endomorphisms.
     let q_sample = (g2_gen * rand_fr(&mut state)).into_affine();
     assert_eq!(
         psi_g2_affine(&psi_g2_affine(&q_sample)),
@@ -481,7 +474,6 @@ fn g1_and_g2_msm_match_stock_across_wnaf_and_pippenger_sizes() {
         );
     }
 
-    // Exercise empty, k=1, k=2, small wNAF, wNAF/Pippenger crossover, and Pippenger sizes.
     for &k in &[0usize, 1, 2, 5, 16, 67, 72] {
         let mut g1_pairs = Vec::with_capacity(k);
         for i in 0..k {
@@ -491,9 +483,9 @@ fn g1_and_g2_msm_match_stock_across_wnaf_and_pippenger_sizes() {
                 (g1_gen * rand_fr(&mut state)).into_affine()
             };
             let sc = match i {
-                0 => [0xff; 32], // > 2*r
-                1 => r_bytes,    // == r (0 mod r)
-                2 => [0; 32],    // == 0
+                0 => [0xff; 32],
+                1 => r_bytes,
+                2 => [0; 32],
                 _ => rand_scalar_bytes(&mut state),
             };
             g1_pairs.push((g1_to_tuple(&p), sc));
@@ -531,6 +523,59 @@ fn g1_and_g2_msm_match_stock_across_wnaf_and_pippenger_sizes() {
             "g2_msm mismatch for k={k}"
         );
     }
+
+    // 7-bit and 8-bit signed-digit Pippenger top-window carry cases.
+    let u128_be32 = |v: u128| {
+        let mut out = [0u8; 32];
+        out[16..].copy_from_slice(&v.to_be_bytes());
+        out
+    };
+    let u64_be32 = |v: u64| u128_be32(u128::from(v));
+    let one_be32 = u64_be32(1);
+
+    let g1_aff = G1Affine::generator();
+    let g1_neg = -g1_aff;
+    for (cancelling_pairs, scalar) in [
+        (256usize, u128_be32((0x81u128 << 120) + 0x81)),
+        (96usize, u64_be32((65u64 << 7) + 64)),
+    ] {
+        let mut pairs = Vec::with_capacity(2 * cancelling_pairs + 1);
+        let pos = g1_to_tuple(&g1_aff);
+        let neg = g1_to_tuple(&g1_neg);
+        for _ in 0..cancelling_pairs {
+            pairs.push((pos, one_be32));
+            pairs.push((neg, one_be32));
+        }
+        pairs.push((pos, scalar));
+        let mut iter_guest = pairs.iter().copied().map(Ok);
+        let mut iter_stock = pairs.iter().copied().map(Ok);
+        let got = GuestCrypto.bls12_381_g1_msm(&mut iter_guest).unwrap();
+        let expected = Stock.bls12_381_g1_msm(&mut iter_stock).unwrap();
+        assert_eq!(got, expected);
+        assert_ne!(got, [0u8; 96]);
+    }
+
+    let g2_aff = G2Affine::generator();
+    let g2_neg = -g2_aff;
+    for (cancelling_pairs, scalar) in [
+        (256usize, u64_be32((0x81u64 << 56) + 0x81)),
+        (80usize, u64_be32((65u64 << 7) + 64)),
+    ] {
+        let mut pairs = Vec::with_capacity(2 * cancelling_pairs + 1);
+        let pos = g2_to_tuple(&g2_aff);
+        let neg = g2_to_tuple(&g2_neg);
+        for _ in 0..cancelling_pairs {
+            pairs.push((pos, one_be32));
+            pairs.push((neg, one_be32));
+        }
+        pairs.push((pos, scalar));
+        let mut iter_guest = pairs.iter().copied().map(Ok);
+        let mut iter_stock = pairs.iter().copied().map(Ok);
+        let got = GuestCrypto.bls12_381_g2_msm(&mut iter_guest).unwrap();
+        let expected = Stock.bls12_381_g2_msm(&mut iter_stock).unwrap();
+        assert_eq!(got, expected);
+        assert_ne!(got, [0u8; 192]);
+    }
 }
 
 #[test]
@@ -539,7 +584,6 @@ fn pairing_matches_stock_and_handles_karabina_edge_cases() {
     let g1_gen = G1Projective::generator();
     let g2_gen = G2Projective::generator();
 
-    // Direct Miller loop and final_exponentiation equality against ark-bls12-381.
     for n in [1usize, 2, 5, 24] {
         let mut g1s = Vec::with_capacity(n);
         let mut g2s = Vec::with_capacity(n);
@@ -560,12 +604,21 @@ fn pairing_matches_stock_and_handles_karabina_edge_cases() {
     // Degenerate Karabina case: f == 1 (g2 == g3 == 0).
     assert_eq!(final_exponentiation(Fq12::ONE), Some(Fq12::ONE));
 
-    // Precompile pairing_check: empty, all-infinity, valid bilinear identity, invalid, mixed infinity.
     assert_eq!(GuestCrypto.bls12_381_pairing_check(&[]), Ok(true));
     let inf1 = g1_to_tuple(&G1Affine::zero());
     let inf2 = g2_to_tuple(&G2Affine::zero());
     let p1 = (g1_gen * rand_fr(&mut state)).into_affine();
     let q1 = (g2_gen * rand_fr(&mut state)).into_affine();
+    let all_inf = [
+        (inf1, inf2),
+        (inf1, g2_to_tuple(&q1)),
+        (g1_to_tuple(&p1), inf2),
+    ];
+    assert_eq!(
+        GuestCrypto.bls12_381_pairing_check(&all_inf),
+        Stock.bls12_381_pairing_check(&all_inf)
+    );
+    assert_eq!(GuestCrypto.bls12_381_pairing_check(&all_inf), Ok(true));
     let a = rand_fr(&mut state);
     let b = rand_fr(&mut state);
     let valid_pairs = [
@@ -603,7 +656,6 @@ fn pairing_matches_stock_and_handles_karabina_edge_cases() {
 #[test]
 fn map_to_curve_matches_stock_on_edge_and_random_inputs() {
     let mut state = 0x1357_9bdf_2468_ace0u64;
-    // Exceptional SWU inputs: u = 0, u = 1, u = p - 1, and u with Z * u^2 == -1 if any.
     let mut fq_inputs = vec![Fq::ZERO, Fq::ONE, -Fq::ONE, Fq::from(2u64), Fq::from(11u64)];
     // For G1, Z = 11; -1/11 is a QR in Fq so sqrt(-1/11) hits ta == 0!
     if let Some(u_exc) = (-Fq::from(11u64).inverse().unwrap()).sqrt() {
@@ -658,7 +710,6 @@ fn rejects_non_canonical_off_curve_non_subgroup_padding_and_bad_lengths() {
     let g1_inf = g1_to_tuple(&G1Affine::zero());
     let g2_inf = g2_to_tuple(&G2Affine::zero());
 
-    // 1. Non-canonical Fp rejected across all 7 precompiles.
     for bad_fp in [p_be, p_plus_1, [0xff; 48]] {
         assert_eq!(
             GuestCrypto.bls12_381_fp_to_g1(&bad_fp),
@@ -700,7 +751,6 @@ fn rejects_non_canonical_off_curve_non_subgroup_padding_and_bad_lengths() {
         );
     }
 
-    // 2. Off-curve G1 and G2 points rejected (including EIP-2537 vector with zero scalar).
     let off_g1 = (encode_fq(&Fq::ONE), encode_fq(&Fq::ONE));
     let off_g2 = (
         encode_fq(&Fq::ONE),
@@ -768,9 +818,11 @@ fn rejects_non_canonical_off_curve_non_subgroup_padding_and_bad_lengths() {
         GuestCrypto.bls12_381_pairing_check(&[(g1_inf, bad_sub_g2_t)]),
         Err(PrecompileHalt::Bls12381G2NotInSubgroup)
     );
+    assert_eq!(
+        GuestCrypto.bls12_381_pairing_check(&[(g1_gen, g2_gen), (g1_gen, bad_sub_g2_t)]),
+        Err(PrecompileHalt::Bls12381G2NotInSubgroup)
+    );
 
-    // 4. EIP-2537 precompile entry points: wrong input lengths, non-zero padding, and
-    //    REVM's off-curve G1MSM vector.
     assert_eq!(
         g1_add::g1_add(&[0u8; 255], G1_ADD_BASE_GAS_FEE),
         Err(PrecompileHalt::Bls12381G1AddInputLength)
@@ -804,20 +856,6 @@ fn rejects_non_canonical_off_curve_non_subgroup_padding_and_bad_lengths() {
     assert_eq!(
         map_fp_to_g1::map_fp_to_g1(&bad_pad, MAP_FP_TO_G1_BASE_GAS_FEE),
         Err(PrecompileHalt::Bls12381FpPaddingInvalid)
-    );
-    let revm_off_curve = hex!(
-        "000000000000000000000000000000000a2833e497b38ee3ca5c62828bf4887a9f940c9e426c7890a759c20f248c23a7210d2432f4c98a514e524b5184a0ddac00000000000000000000000000000000150772d56bf9509469f9ebcd6e47570429fd31b0e262b66d512e245c38ec37255529f2271fd70066473e393a8bead0c30000000000000000000000000000000000000000000000000000000000000000"
-    );
-    assert_eq!(
-        g1_msm::g1_msm(&revm_off_curve, G1_MSM_BASE_GAS_FEE),
-        Err(PrecompileHalt::Bls12381G1NotOnCurve)
-    );
-    let revm_non_canon = hex!(
-        "000000000000000000000000000000006900000000000000636f6e7472616374595a603f343061cd305a03f40239f5ffff31818185c136bc2595f2aa18e08f17"
-    );
-    assert_eq!(
-        map_fp_to_g1::map_fp_to_g1(&revm_non_canon, MAP_FP_TO_G1_BASE_GAS_FEE),
-        Err(PrecompileHalt::NonCanonicalFp)
     );
 }
 
@@ -904,19 +942,62 @@ fn bls12_381_revm_dispatch_matches_stock() {
     fp2_in.extend_from_slice(&pad_fp(encode_fq(&Fq::from(42u64))));
     fp2_in.extend_from_slice(&pad_fp(encode_fq(&Fq::from(99u64))));
 
-    let results = (
+    let mut g1_msm_bad_pad = Vec::with_capacity(320);
+    g1_msm_bad_pad.extend_from_slice(&pad_g1(&g1_gen));
+    g1_msm_bad_pad.extend_from_slice(&[0u8; 31]);
+    g1_msm_bad_pad.push(1);
+    g1_msm_bad_pad.resize(320, 0);
+    g1_msm_bad_pad[160] = 1;
+
+    let mut g2_msm_bad_pad = Vec::with_capacity(576);
+    g2_msm_bad_pad.extend_from_slice(&pad_g2(&g2_gen));
+    g2_msm_bad_pad.extend_from_slice(&[0u8; 31]);
+    g2_msm_bad_pad.push(1);
+    g2_msm_bad_pad.resize(576, 0);
+    g2_msm_bad_pad[288] = 1;
+
+    let revm_off_curve = hex!(
+        "000000000000000000000000000000000a2833e497b38ee3ca5c62828bf4887a9f940c9e426c7890a759c20f248c23a7210d2432f4c98a514e524b5184a0ddac00000000000000000000000000000000150772d56bf9509469f9ebcd6e47570429fd31b0e262b66d512e245c38ec37255529f2271fd70066473e393a8bead0c30000000000000000000000000000000000000000000000000000000000000000"
+    );
+    let revm_non_canon = hex!(
+        "000000000000000000000000000000006900000000000000636f6e7472616374595a603f343061cd305a03f40239f5ffff31818185c136bc2595f2aa18e08f17"
+    );
+
+    let g1_msm_bad_pad_res = g1_msm::g1_msm(&g1_msm_bad_pad, u64::MAX);
+    let g2_msm_bad_pad_res = g2_msm::g2_msm(&g2_msm_bad_pad, u64::MAX);
+    assert_eq!(
+        g1_msm_bad_pad_res,
+        Err(PrecompileHalt::Bls12381FpPaddingInvalid)
+    );
+    assert_eq!(
+        g2_msm_bad_pad_res,
+        Err(PrecompileHalt::Bls12381FpPaddingInvalid)
+    );
+    let revm_off_curve_res = g1_msm::g1_msm(&revm_off_curve, G1_MSM_BASE_GAS_FEE);
+    let revm_non_canon_res = map_fp_to_g1::map_fp_to_g1(&revm_non_canon, MAP_FP_TO_G1_BASE_GAS_FEE);
+    assert_eq!(
+        revm_off_curve_res,
+        Err(PrecompileHalt::Bls12381G1NotOnCurve)
+    );
+    assert_eq!(revm_non_canon_res, Err(PrecompileHalt::NonCanonicalFp));
+
+    let results = [
         g1_add::g1_add(&g1_add_in, u64::MAX),
         g1_add::g1_add(&[0u8; 255], u64::MAX),
         g2_add::g2_add(&g2_add_in, u64::MAX),
         g1_msm::g1_msm(&g1_msm_in, u64::MAX),
         g1_msm::g1_msm(&g1_msm_bad, u64::MAX),
+        g1_msm_bad_pad_res,
+        revm_off_curve_res,
         g2_msm::g2_msm(&g2_msm_in, u64::MAX),
         g2_msm::g2_msm(&g2_msm_bad, u64::MAX),
+        g2_msm_bad_pad_res,
         pairing::pairing(&pair_ok, u64::MAX),
         pairing::pairing(&pair_bad, u64::MAX),
         map_fp_to_g1::map_fp_to_g1(&fp_in, u64::MAX),
+        revm_non_canon_res,
         map_fp2_to_g2::map_fp2_to_g2(&fp2_in, u64::MAX),
-    );
+    ];
     let receipt = format!("BLS12_381_DISPATCH_RESULTS: {results:?}");
     if child {
         println!("{receipt}");
@@ -942,4 +1023,81 @@ fn bls12_381_revm_dispatch_matches_stock() {
             .unwrap();
         assert_eq!(receipt, actual);
     }
+}
+
+#[test]
+fn rv64_bls12_381_selftest_runs_in_emulator() {
+    let explicit_scout = std::env::var_os("JETH_RV64_SCOUT").map(std::path::PathBuf::from);
+    let scout = match explicit_scout.clone() {
+        Some(path) => path,
+        None => {
+            let Some(home) = std::env::var_os("HOME") else {
+                return;
+            };
+            std::path::PathBuf::from(home).join("gpu-floor/bin/segment_scout-591b5a83")
+        }
+    };
+    if !scout.is_file() {
+        assert!(
+            explicit_scout.is_none(),
+            "JETH_RV64_SCOUT does not exist: {}",
+            scout.display()
+        );
+        return;
+    }
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()?
+                .parent()?
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("locate target directory");
+    let elf = target_dir.join("riscv64imac-unknown-none-elf/release/bls12_381_selftest");
+    if !elf.is_file() {
+        assert!(
+            explicit_scout.is_none(),
+            "RV64 selftest ELF missing at {}; run `just rv64-bls12-381-selftest`",
+            elf.display()
+        );
+        return;
+    }
+
+    let empty = std::env::temp_dir().join(format!(
+        "jeth-bls12-381-selftest-{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&empty, []).expect("create empty advice file");
+    let output = std::process::Command::new(&scout)
+        .arg(&elf)
+        .args([
+            "--producer",
+            "interpreter",
+            "--log-t",
+            "26",
+            "--profile-mask",
+            "63",
+            "--jeth",
+        ])
+        .arg(&empty)
+        .output()
+        .expect("run RV64 BLS12-381 selftest in emulator");
+    let _ = std::fs::remove_file(&empty);
+
+    assert!(
+        output.status.success(),
+        "RV64 BLS12-381 selftest failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 emulator output");
+    assert!(
+        stdout.contains("\"rows\":") && stdout.contains("\"chunks\":"),
+        "unexpected emulator output: {stdout}"
+    );
 }

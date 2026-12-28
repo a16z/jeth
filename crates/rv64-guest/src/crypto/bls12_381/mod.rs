@@ -1,14 +1,8 @@
 //! Software BLS12-381 precompiles (EIP-2537, addresses `0x0b`..=`0x11`).
 //!
-//! Uses hand-written RV64IM `Fq`/`Fq2` assembly and Pornin binary GCD in `ark-ff`,
-//! direct affine chord addition, GLV/GLS multi-stream wNAF + signed-digit Pippenger
-//! MSM, single-pass on-the-fly multi-Miller loop with Karabina compressed cyclotomic
-//! squaring, and projective SWU/isogeny/cofactor-clearing map-to-curve.
-//!
 //! All `Fq`/`Fq2` inversions and square roots route through single `#[inline(never)]`
 //! hooks (`ark_ff::bls12_381_sw::{fq_inv_mont, fq2_inv, fq_sqrt, fq2_sqrt}` and
-//! `map::{fq_sqrt_ratio_swu, fq2_sqrt_ratio_swu}`) so Phase 2 can replace them with
-//! host-supplied witness checks without touching precompile logic.
+//! `map::{fq_sqrt_ratio_swu, fq2_sqrt_ratio_swu}`).
 
 mod add;
 mod codec;

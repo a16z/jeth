@@ -1,10 +1,9 @@
 //! Software BLS12-381 Fq and Fq2 acceleration:
 //! - Hand-written RV64IM assembly (`rv64_bls12_381.S`) on `riscv64` for Fq
-//!   add/sub/double/neg/mul/square/sum_of_products::<2>/from_mont and Fq2 mul/square.
-//! - Portable Pornin 62-bit binary GCD for Fq inverse (`fq_inv_mont`), structured as
-//!   one replaceable hook for Phase 2 witness verification.
-//! - Portable 5-bit sliding-window `(p - 3) / 4` exponentiation for Fq and Fq2 square
-//!   roots (`fq_sqrt`, `fq2_sqrt`), structured as single replaceable hooks.
+//!   add/sub/double/neg/mul/square/sum_of_products::<2>/from_mont/inverse and Fq2 mul/square.
+//! - Shared `#[inline(never)]` inversion and square-root hooks (`fq_inv_mont`, `fq2_inv`,
+//!   `fq_sqrt`, `fq2_sqrt`) using Pornin 62-bit binary GCD and a 5-bit sliding-window
+//!   `(p - 3) / 4` chain.
 
 use crate::fields::models::fp::{Fp, FpConfig};
 use crate::fields::models::quadratic_extension::{QuadExtConfig, QuadExtField};
@@ -71,10 +70,13 @@ pub(crate) const fn is_modulus(limbs: &[u64]) -> bool {
     true
 }
 
-const fn same(a: &[u64; LIMBS], b: &[u64; LIMBS]) -> bool {
+pub(crate) const fn is_minus_one(limbs: &[u64]) -> bool {
+    if limbs.len() != LIMBS {
+        return false;
+    }
     let mut i = 0;
     while i < LIMBS {
-        if a[i] != b[i] {
+        if limbs[i] != MINUS_ONE[i] {
             return false;
         }
         i += 1;
@@ -82,56 +84,38 @@ const fn same(a: &[u64; LIMBS], b: &[u64; LIMBS]) -> bool {
     true
 }
 
-#[allow(unsafe_code)]
-mod fq2_detect {
-    use super::{is_modulus, same, LIMBS, MINUS_ONE};
-    use crate::fields::models::quadratic_extension::{QuadExtConfig, QuadExtField};
-    use crate::{Field, PrimeField};
-    use core::mem::{align_of, offset_of, size_of};
-
-    /// Six limbs read from a 48-byte constant (`BigInt<6>` or `Fp<MontBackend<_, 6>, 6>`).
-    ///
-    /// # Safety
-    /// `T` must be exactly six initialized `u64` words.
-    const unsafe fn limbs<T>(value: &T) -> [u64; LIMBS] {
-        *(value as *const T as *const [u64; LIMBS])
-    }
-
-    pub(crate) const fn is_fq2<P: QuadExtConfig>() -> bool {
-        if size_of::<P::BaseField>() != 8 * LIMBS
-            || align_of::<P::BaseField>() != 8
-            || size_of::<QuadExtField<P>>() != 16 * LIMBS
-            || offset_of!(QuadExtField<P>, c0) != 0
-            || offset_of!(QuadExtField<P>, c1) != 8 * LIMBS
-            || size_of::<<<P::BaseField as Field>::BasePrimeField as PrimeField>::BigInt>()
-                != 8 * LIMBS
-        {
-            return false;
-        }
-        // SAFETY: both constants are 48 initialized bytes (sizes checked above).
-        let (modulus, nonresidue) = unsafe {
-            (
-                limbs(&<<P::BaseField as Field>::BasePrimeField as PrimeField>::MODULUS),
-                limbs(&P::NONRESIDUE),
-            )
-        };
-        is_modulus(&modulus) && same(&nonresidue, &MINUS_ONE)
-    }
-}
-
-impl<P: QuadExtConfig> QuadExtField<P> {
-    pub(crate) const BLS12_381_FQ2_SW: bool = fq2_detect::is_fq2::<P>();
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn limbs6<const N: usize>(limbs: &[u64; N]) -> Option<&[u64; LIMBS]> {
+    limbs.as_slice().try_into().ok()
 }
 
 #[cfg(target_arch = "riscv64")]
-#[allow(unsafe_code)]
-pub(crate) mod rv64 {
-    use crate::fields::models::fp::{Fp, FpConfig};
-    use crate::fields::models::quadratic_extension::{QuadExtConfig, QuadExtField};
-    use crate::BigInt;
+#[inline(always)]
+fn limbs6_mut<const N: usize>(limbs: &mut [u64; N]) -> Option<&mut [u64; LIMBS]> {
+    limbs.as_mut_slice().try_into().ok()
+}
+
+#[inline(always)]
+fn bigint_from_limbs6<const N: usize>(limbs: [u64; LIMBS]) -> BigInt<N> {
+    let mut out = [0u64; N];
+    if let Some(dst) = out.get_mut(..LIMBS) {
+        dst.copy_from_slice(&limbs);
+    }
+    BigInt(out)
+}
+
+#[cfg(target_arch = "riscv64")]
+pub mod rv64 {
     use core::mem::MaybeUninit;
 
-    core::arch::global_asm!(include_str!("rv64_bls12_381.S"));
+    #[expect(
+        unsafe_code,
+        reason = "embed RV64IM BLS12-381 Fq and Fq2 assembly kernels"
+    )]
+    mod asm {
+        core::arch::global_asm!(include_str!("rv64_bls12_381.S"));
+    }
 
     extern "C" {
         fn jeth_bls12_381_fq_add(out: *mut u64, a: *const u64, b: *const u64);
@@ -141,270 +125,469 @@ pub(crate) mod rv64 {
         fn jeth_bls12_381_fq_mul(out: *mut u64, a: *const u64, b: *const u64);
         fn jeth_bls12_381_fq_square(out: *mut u64, a: *const u64);
         fn jeth_bls12_381_fq_from_mont(out: *mut u64, a: *const u64);
-        fn jeth_bls12_381_fq_sop2(out: *mut u64, a_pair: *const u64, b_pair: *const u64);
-        fn jeth_bls12_381_fq2_mul(out: *mut u64, a: *const u64, b: *const u64);
-        fn jeth_bls12_381_fq2_square(out: *mut u64, a: *const u64);
+        fn jeth_bls12_381_fq_sop2(
+            out: *mut u64,
+            a0: *const u64,
+            a1: *const u64,
+            b0: *const u64,
+            b1: *const u64,
+        );
+        fn jeth_bls12_381_fq2_mul(
+            out_c0: *mut u64,
+            out_c1: *mut u64,
+            a0: *const u64,
+            a1: *const u64,
+            b0: *const u64,
+            b1: *const u64,
+        );
+        fn jeth_bls12_381_fq2_square(
+            out_c0: *mut u64,
+            out_c1: *mut u64,
+            a0: *const u64,
+            a1: *const u64,
+        );
         fn jeth_bls12_381_fq_inv_mont(out: *mut u64, a: *const u64) -> u64;
     }
 
     #[inline(always)]
-    pub(crate) fn add_assign<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>, b: &Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 initialized `u64` limbs at offset 0;
-        // assembly reads `a` and `b` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_add(out, out, b as *const Fp<P, N> as *const u64) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn add<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>, b: &Fp<P, N>) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs; assembly writes all 6 limbs of `out`.
+    pub fn fq_add_assign(a: &mut [u64; 6], b: &[u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel reads both before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq add kernel")]
         unsafe {
-            jeth_bls12_381_fq_add(
-                out.as_mut_ptr() as *mut u64,
-                a as *const Fp<P, N> as *const u64,
-                b as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
+            jeth_bls12_381_fq_add(out, out, b.as_ptr());
         }
     }
 
     #[inline(always)]
-    pub(crate) fn sub_assign<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>, b: &Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 initialized `u64` limbs at offset 0;
-        // assembly reads `a` and `b` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_sub(out, out, b as *const Fp<P, N> as *const u64) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn sub<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>, b: &Fp<P, N>) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_sub(
-                out.as_mut_ptr() as *mut u64,
-                a as *const Fp<P, N> as *const u64,
-                b as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn double_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 initialized `u64` limbs at offset 0;
-        // assembly reads `a` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_double(out, out) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn double<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_double(
-                out.as_mut_ptr() as *mut u64,
-                a as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn neg_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 initialized `u64` limbs at offset 0;
-        // assembly reads `a` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_neg(out, out) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn mul_assign<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>, b: &Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs at offset 0; the assembly
-        // reads `a` and `b` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_mul(out, out, b as *const Fp<P, N> as *const u64) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn mul<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>, b: &Fp<P, N>) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_mul(
-                out.as_mut_ptr() as *mut u64,
-                a as *const Fp<P, N> as *const u64,
-                b as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn square_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) {
-        let out = a as *mut Fp<P, N> as *mut u64;
-        // SAFETY: `BLS12_381_FQ` guarantees 6 initialized `u64` limbs at offset 0;
-        // assembly reads `a` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq_square(out, out) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn square<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees 6 `u64` limbs; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_square(
-                out.as_mut_ptr() as *mut u64,
-                a as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn into_bigint<P: FpConfig<N>, const N: usize>(a: Fp<P, N>) -> BigInt<N> {
-        let mut out = MaybeUninit::<BigInt<N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` guarantees `N == 6`; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_from_mont(
-                out.as_mut_ptr() as *mut u64,
-                &a as *const Fp<P, N> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn sum_of_products_2<P: FpConfig<N>, const N: usize, const M: usize>(
-        a: &[Fp<P, N>; M],
-        b: &[Fp<P, N>; M],
-    ) -> Fp<P, N> {
-        let mut out = MaybeUninit::<Fp<P, N>>::uninit();
-        // SAFETY: `BLS12_381_FQ` and `M == 2` guarantee 12 contiguous `u64` limbs
-        // in `a` and `b`; assembly writes all 6 limbs of `out`.
-        unsafe {
-            jeth_bls12_381_fq_sop2(
-                out.as_mut_ptr() as *mut u64,
-                a.as_ptr() as *const u64,
-                b.as_ptr() as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_add<P: QuadExtConfig>(
-        a: &QuadExtField<P>,
-        b: &QuadExtField<P>,
-    ) -> QuadExtField<P> {
-        let mut out = MaybeUninit::<QuadExtField<P>>::uninit();
-        let dst = out.as_mut_ptr() as *mut u64;
-        let ap = a as *const QuadExtField<P> as *const u64;
-        let bp = b as *const QuadExtField<P> as *const u64;
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees `c0` at offset 0 and `c1` at offset 48 (6 u64s each).
-        unsafe {
-            jeth_bls12_381_fq_add(dst, ap, bp);
-            jeth_bls12_381_fq_add(dst.add(6), ap.add(6), bp.add(6));
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_sub<P: QuadExtConfig>(
-        a: &QuadExtField<P>,
-        b: &QuadExtField<P>,
-    ) -> QuadExtField<P> {
-        let mut out = MaybeUninit::<QuadExtField<P>>::uninit();
-        let dst = out.as_mut_ptr() as *mut u64;
-        let ap = a as *const QuadExtField<P> as *const u64;
-        let bp = b as *const QuadExtField<P> as *const u64;
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees `c0` at offset 0 and `c1` at offset 48 (6 u64s each).
-        unsafe {
-            jeth_bls12_381_fq_sub(dst, ap, bp);
-            jeth_bls12_381_fq_sub(dst.add(6), ap.add(6), bp.add(6));
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_double<P: QuadExtConfig>(a: &QuadExtField<P>) -> QuadExtField<P> {
-        let mut out = MaybeUninit::<QuadExtField<P>>::uninit();
-        let dst = out.as_mut_ptr() as *mut u64;
-        let ap = a as *const QuadExtField<P> as *const u64;
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees `c0` at offset 0 and `c1` at offset 48 (6 u64s each).
-        unsafe {
-            jeth_bls12_381_fq_double(dst, ap);
-            jeth_bls12_381_fq_double(dst.add(6), ap.add(6));
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_mul_assign<P: QuadExtConfig>(
-        a: &mut QuadExtField<P>,
-        b: &QuadExtField<P>,
-    ) {
-        let out = a as *mut QuadExtField<P> as *mut u64;
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees `c0` at offset 0 and `c1` at offset 48;
-        // the assembly reads `a` and `b` completely before writing `out`.
-        unsafe {
-            jeth_bls12_381_fq2_mul(out, out, b as *const QuadExtField<P> as *const u64)
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_mul<P: QuadExtConfig>(
-        a: &QuadExtField<P>,
-        b: &QuadExtField<P>,
-    ) -> QuadExtField<P> {
-        let mut out = MaybeUninit::<QuadExtField<P>>::uninit();
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees 12 contiguous `u64` limbs; assembly writes all 12.
-        unsafe {
-            jeth_bls12_381_fq2_mul(
-                out.as_mut_ptr() as *mut u64,
-                a as *const QuadExtField<P> as *const u64,
-                b as *const QuadExtField<P> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_square_in_place<P: QuadExtConfig>(a: &mut QuadExtField<P>) {
-        let out = a as *mut QuadExtField<P> as *mut u64;
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees `c0` at offset 0 and `c1` at offset 48;
-        // assembly reads `a` completely before writing `out`.
-        unsafe { jeth_bls12_381_fq2_square(out, out) }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq2_square<P: QuadExtConfig>(a: &QuadExtField<P>) -> QuadExtField<P> {
-        let mut out = MaybeUninit::<QuadExtField<P>>::uninit();
-        // SAFETY: `BLS12_381_FQ2_SW` guarantees 12 contiguous `u64` limbs; assembly writes all 12.
-        unsafe {
-            jeth_bls12_381_fq2_square(
-                out.as_mut_ptr() as *mut u64,
-                a as *const QuadExtField<P> as *const u64,
-            );
-            out.assume_init()
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn fq_inv_mont(a: &[u64; 6]) -> Option<[u64; 6]> {
+    pub fn fq_add(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
         let mut out = MaybeUninit::<[u64; 6]>::uninit();
-        // SAFETY: `a` has 6 initialized `u64` limbs; assembly writes all 6 limbs
-        // of `out` whenever it returns nonzero.
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq add kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_add(out.as_mut_ptr().cast(), a.as_ptr(), b.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_sub_assign(a: &mut [u64; 6], b: &[u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel reads both before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq sub kernel")]
         unsafe {
-            if jeth_bls12_381_fq_inv_mont(out.as_mut_ptr() as *mut u64, a.as_ptr()) != 0 {
+            jeth_bls12_381_fq_sub(out, out, b.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq_sub(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq sub kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_sub(out.as_mut_ptr().cast(), a.as_ptr(), b.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_double_in_place(a: &mut [u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` is a 6-limb array; kernel reads `a` completely before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq double kernel")]
+        unsafe {
+            jeth_bls12_381_fq_double(out, out);
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq_double(a: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` is a 6-limb array; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq double kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_double(out.as_mut_ptr().cast(), a.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_neg_in_place(a: &mut [u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` is a 6-limb array; kernel reads `a` completely before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq neg kernel")]
+        unsafe {
+            jeth_bls12_381_fq_neg(out, out);
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq_neg(a: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` is a 6-limb array; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq neg kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_neg(out.as_mut_ptr().cast(), a.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_mul_assign(a: &mut [u64; 6], b: &[u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel reads both before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq mul kernel")]
+        unsafe {
+            jeth_bls12_381_fq_mul(out, out, b.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq_mul(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` and `b` are 6-limb arrays; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq mul kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_mul(out.as_mut_ptr().cast(), a.as_ptr(), b.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_square_in_place(a: &mut [u64; 6]) {
+        let out = a.as_mut_ptr();
+        // SAFETY: `a` is a 6-limb array; kernel reads `a` completely before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq square kernel")]
+        unsafe {
+            jeth_bls12_381_fq_square(out, out);
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq_square(a: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` is a 6-limb array; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq square kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_square(out.as_mut_ptr().cast(), a.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_from_mont(a: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` is a 6-limb array; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq from_mont kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_from_mont(out.as_mut_ptr().cast(), a.as_ptr());
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_sop2(a0: &[u64; 6], a1: &[u64; 6], b0: &[u64; 6], b1: &[u64; 6]) -> [u64; 6] {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: all four inputs are 6-limb arrays; kernel initializes all 6 limbs of `out`.
+        #[expect(unsafe_code, reason = "call RV64IM Fq sum-of-products kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq_sop2(
+                out.as_mut_ptr().cast(),
+                a0.as_ptr(),
+                a1.as_ptr(),
+                b0.as_ptr(),
+                b1.as_ptr(),
+            );
+            out.assume_init()
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq2_mul_assign(a0: &mut [u64; 6], a1: &mut [u64; 6], b0: &[u64; 6], b1: &[u64; 6]) {
+        let p0 = a0.as_mut_ptr();
+        let p1 = a1.as_mut_ptr();
+        // SAFETY: `a0`/`a1` are disjoint 6-limb arrays; kernel reads all inputs before writing.
+        #[expect(unsafe_code, reason = "call RV64IM Fq2 mul kernel")]
+        unsafe {
+            jeth_bls12_381_fq2_mul(p0, p1, p0, p1, b0.as_ptr(), b1.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq2_mul(
+        a0: &[u64; 6],
+        a1: &[u64; 6],
+        b0: &[u64; 6],
+        b1: &[u64; 6],
+    ) -> ([u64; 6], [u64; 6]) {
+        let mut out_c0 = MaybeUninit::<[u64; 6]>::uninit();
+        let mut out_c1 = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: all four inputs are 6-limb arrays; kernel initializes both 6-limb outputs.
+        #[expect(unsafe_code, reason = "call RV64IM Fq2 mul kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq2_mul(
+                out_c0.as_mut_ptr().cast(),
+                out_c1.as_mut_ptr().cast(),
+                a0.as_ptr(),
+                a1.as_ptr(),
+                b0.as_ptr(),
+                b1.as_ptr(),
+            );
+            (out_c0.assume_init(), out_c1.assume_init())
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq2_square_in_place(a0: &mut [u64; 6], a1: &mut [u64; 6]) {
+        let p0 = a0.as_mut_ptr();
+        let p1 = a1.as_mut_ptr();
+        // SAFETY: `a0`/`a1` are disjoint 6-limb arrays; kernel reads both before writing.
+        #[expect(unsafe_code, reason = "call RV64IM Fq2 square kernel")]
+        unsafe {
+            jeth_bls12_381_fq2_square(p0, p1, p0, p1);
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq2_square(a0: &[u64; 6], a1: &[u64; 6]) -> ([u64; 6], [u64; 6]) {
+        let mut out_c0 = MaybeUninit::<[u64; 6]>::uninit();
+        let mut out_c1 = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a0` and `a1` are 6-limb arrays; kernel initializes both 6-limb outputs.
+        #[expect(unsafe_code, reason = "call RV64IM Fq2 square kernel")]
+        let res = unsafe {
+            jeth_bls12_381_fq2_square(
+                out_c0.as_mut_ptr().cast(),
+                out_c1.as_mut_ptr().cast(),
+                a0.as_ptr(),
+                a1.as_ptr(),
+            );
+            (out_c0.assume_init(), out_c1.assume_init())
+        };
+        res
+    }
+
+    #[inline(always)]
+    pub fn fq_inv_mont(a: &[u64; 6]) -> Option<[u64; 6]> {
+        let mut out = MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: `a` is a 6-limb array; kernel initializes `out` whenever it returns nonzero.
+        #[expect(unsafe_code, reason = "call RV64IM Fq inverse kernel")]
+        let res = unsafe {
+            if jeth_bls12_381_fq_inv_mont(out.as_mut_ptr().cast(), a.as_ptr()) != 0 {
                 Some(out.assume_init())
             } else {
                 None
             }
-        }
+        };
+        res
     }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_add_assign<P: FpConfig<N>, const N: usize>(
+    a: &mut Fp<P, N>,
+    b: &Fp<P, N>,
+) -> bool {
+    let (Some(a6), Some(b6)) = (limbs6_mut(&mut a.0 .0), limbs6(&b.0 .0)) else {
+        return false;
+    };
+    rv64::fq_add_assign(a6, b6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_add<P: FpConfig<N>, const N: usize>(
+    a: &Fp<P, N>,
+    b: &Fp<P, N>,
+) -> Option<Fp<P, N>> {
+    let res = rv64::fq_add(limbs6(&a.0 .0)?, limbs6(&b.0 .0)?);
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_sub_assign<P: FpConfig<N>, const N: usize>(
+    a: &mut Fp<P, N>,
+    b: &Fp<P, N>,
+) -> bool {
+    let (Some(a6), Some(b6)) = (limbs6_mut(&mut a.0 .0), limbs6(&b.0 .0)) else {
+        return false;
+    };
+    rv64::fq_sub_assign(a6, b6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_sub<P: FpConfig<N>, const N: usize>(
+    a: &Fp<P, N>,
+    b: &Fp<P, N>,
+) -> Option<Fp<P, N>> {
+    let res = rv64::fq_sub(limbs6(&a.0 .0)?, limbs6(&b.0 .0)?);
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_double_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) -> bool {
+    let Some(a6) = limbs6_mut(&mut a.0 .0) else {
+        return false;
+    };
+    rv64::fq_double_in_place(a6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_double<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>) -> Option<Fp<P, N>> {
+    let res = rv64::fq_double(limbs6(&a.0 .0)?);
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_neg_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) -> bool {
+    let Some(a6) = limbs6_mut(&mut a.0 .0) else {
+        return false;
+    };
+    rv64::fq_neg_in_place(a6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_mul_assign<P: FpConfig<N>, const N: usize>(
+    a: &mut Fp<P, N>,
+    b: &Fp<P, N>,
+) -> bool {
+    let (Some(a6), Some(b6)) = (limbs6_mut(&mut a.0 .0), limbs6(&b.0 .0)) else {
+        return false;
+    };
+    rv64::fq_mul_assign(a6, b6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_mul<P: FpConfig<N>, const N: usize>(
+    a: &Fp<P, N>,
+    b: &Fp<P, N>,
+) -> Option<Fp<P, N>> {
+    let res = rv64::fq_mul(limbs6(&a.0 .0)?, limbs6(&b.0 .0)?);
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_square_in_place<P: FpConfig<N>, const N: usize>(a: &mut Fp<P, N>) -> bool {
+    let Some(a6) = limbs6_mut(&mut a.0 .0) else {
+        return false;
+    };
+    rv64::fq_square_in_place(a6);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_square<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>) -> Option<Fp<P, N>> {
+    let res = rv64::fq_square(limbs6(&a.0 .0)?);
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_into_bigint<P: FpConfig<N>, const N: usize>(a: Fp<P, N>) -> Option<BigInt<N>> {
+    let res = rv64::fq_from_mont(limbs6(&a.0 .0)?);
+    Some(bigint_from_limbs6(res))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_sum_of_products_2<P: FpConfig<N>, const N: usize, const M: usize>(
+    a: &[Fp<P, N>; M],
+    b: &[Fp<P, N>; M],
+) -> Option<Fp<P, N>> {
+    if M != 2 {
+        return None;
+    }
+    let res = rv64::fq_sop2(
+        limbs6(&a[0].0 .0)?,
+        limbs6(&a[1].0 .0)?,
+        limbs6(&b[0].0 .0)?,
+        limbs6(&b[1].0 .0)?,
+    );
+    Some(Fp(bigint_from_limbs6(res), PhantomData))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_fq2_mul_assign<P: FpConfig<N>, const N: usize>(
+    a: (&mut Fp<P, N>, &mut Fp<P, N>),
+    b: (&Fp<P, N>, &Fp<P, N>),
+) -> bool {
+    let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
+        limbs6_mut(&mut a.0 .0 .0),
+        limbs6_mut(&mut a.1 .0 .0),
+        limbs6(&b.0 .0 .0),
+        limbs6(&b.1 .0 .0),
+    ) else {
+        return false;
+    };
+    rv64::fq2_mul_assign(a0, a1, b0, b1);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_fq2_mul<P: FpConfig<N>, const N: usize>(
+    a: (&Fp<P, N>, &Fp<P, N>),
+    b: (&Fp<P, N>, &Fp<P, N>),
+) -> Option<(Fp<P, N>, Fp<P, N>)> {
+    let (c0, c1) = rv64::fq2_mul(
+        limbs6(&a.0 .0 .0)?,
+        limbs6(&a.1 .0 .0)?,
+        limbs6(&b.0 .0 .0)?,
+        limbs6(&b.1 .0 .0)?,
+    );
+    Some((
+        Fp(bigint_from_limbs6(c0), PhantomData),
+        Fp(bigint_from_limbs6(c1), PhantomData),
+    ))
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_fq2_square_in_place<P: FpConfig<N>, const N: usize>(
+    a: (&mut Fp<P, N>, &mut Fp<P, N>),
+) -> bool {
+    let (Some(a0), Some(a1)) = (limbs6_mut(&mut a.0 .0 .0), limbs6_mut(&mut a.1 .0 .0)) else {
+        return false;
+    };
+    rv64::fq2_square_in_place(a0, a1);
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(crate) fn fp_fq2_square<P: FpConfig<N>, const N: usize>(
+    a: (&Fp<P, N>, &Fp<P, N>),
+) -> Option<(Fp<P, N>, Fp<P, N>)> {
+    let (c0, c1) = rv64::fq2_square(limbs6(&a.0 .0 .0)?, limbs6(&a.1 .0 .0)?);
+    Some((
+        Fp(bigint_from_limbs6(c0), PhantomData),
+        Fp(bigint_from_limbs6(c1), PhantomData),
+    ))
 }
 
 #[cfg(not(target_arch = "riscv64"))]
@@ -625,8 +808,6 @@ fn mod_lincomb_div2k(
 
 /// Pornin 62-bit binary GCD modular inversion for BLS12-381 Fq in Montgomery form
 /// (ePrint 2020/972). Given `a_mont = x * R mod p`, returns `x^{-1} * R mod p`.
-///
-/// Single Phase 2 replacement hook for Fq inversion.
 #[inline(never)]
 pub fn fq_inv_mont(a_mont: &[u64; LIMBS]) -> Option<[u64; LIMBS]> {
     #[cfg(target_arch = "riscv64")]
@@ -753,13 +934,10 @@ fn fq_inv_mont_portable(a_mont: &[u64; LIMBS]) -> Option<[u64; LIMBS]> {
 pub(crate) fn inverse<P: FpConfig<N>, const N: usize>(a: &Fp<P, N>) -> Option<Fp<P, N>> {
     let limbs: &[u64; LIMBS] = a.0 .0.as_slice().try_into().ok()?;
     let inv = fq_inv_mont(limbs)?;
-    let mut out = [0u64; N];
-    out.copy_from_slice(&inv);
-    Some(Fp(BigInt(out), PhantomData))
+    Some(Fp(bigint_from_limbs6(inv), PhantomData))
 }
 
 /// Inversion in BLS12-381 Fq2 (`Fq[u]/(u^2 + 1)`).
-/// Single Phase 2 replacement hook for Fq2 inversion.
 #[inline(never)]
 pub fn fq2_inv<P: QuadExtConfig>(a: &QuadExtField<P>) -> Option<QuadExtField<P>> {
     if a.is_zero() {
@@ -870,7 +1048,6 @@ pub fn fq_pow_p_minus_3_div_4<F: Field>(a: &F) -> F {
 }
 
 /// Square root in BLS12-381 Fq (`p = 3 mod 4`).
-/// Single Phase 2 replacement hook for Fq square root.
 #[inline(never)]
 pub fn fq_sqrt<F: Field>(a: &F) -> Option<F> {
     if a.is_zero() {
@@ -882,7 +1059,6 @@ pub fn fq_sqrt<F: Field>(a: &F) -> Option<F> {
 
 /// Square root in BLS12-381 Fq2 (`Fq[u]/(u^2 + 1)`, `p = 3 mod 4`) in at most
 /// two Fq `(p - 3) / 4` exponentiations and one Fq inverse (no Legendre symbol calls).
-/// Single Phase 2 replacement hook for Fq2 square root.
 #[inline(never)]
 pub fn fq2_sqrt<P: QuadExtConfig>(a: &QuadExtField<P>) -> Option<QuadExtField<P>> {
     if a.c1.is_zero() {

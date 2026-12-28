@@ -160,29 +160,37 @@ impl<P: QuadExtConfig> QuadExtField<P> {
         self.c1 *= element;
     }
 
+    #[cfg(not(feature = "jolt-bls12-381-inline"))]
+    #[inline(always)]
+    fn is_bls12_381_fq2_sw() -> bool {
+        P::BaseField::IS_BLS12_381_FQ_SW && P::NONRESIDUE.is_bls12_381_neg_one()
+    }
+
     #[inline(always)]
     pub(crate) fn add_ref(&self, other: &Self) -> Self {
-        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_add(self, other);
-        }
-        Self::new(self.c0 + &other.c0, self.c1 + &other.c1)
+        Self::new(
+            self.c0.add_by_ref(&other.c0),
+            self.c1.add_by_ref(&other.c1),
+        )
     }
 
     #[inline(always)]
     pub(crate) fn sub_ref(&self, other: &Self) -> Self {
-        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_sub(self, other);
-        }
-        Self::new(self.c0 - &other.c0, self.c1 - &other.c1)
+        Self::new(
+            self.c0.sub_by_ref(&other.c0),
+            self.c1.sub_by_ref(&other.c1),
+        )
     }
 
     #[inline(always)]
     pub(crate) fn mul_ref(&self, other: &Self) -> Self {
         #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_mul(self, other);
+        if Self::is_bls12_381_fq2_sw() {
+            if let Some((c0, c1)) =
+                P::BaseField::bls12_381_fq2_mul((&self.c0, &self.c1), (&other.c0, &other.c1))
+            {
+                return Self::new(c0, c1);
+            }
         }
         if Self::extension_degree() == 2 {
             let mut result = *self;
@@ -230,10 +238,6 @@ impl<P: QuadExtConfig> AdditiveGroup for QuadExtField<P> {
 
     #[inline(always)]
     fn double(&self) -> Self {
-        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_double(self);
-        }
         Self::new(self.c0.double(), self.c1.double())
     }
 
@@ -292,8 +296,10 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
     #[inline(always)]
     fn square(&self) -> Self {
         #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_square(self);
+        if Self::is_bls12_381_fq2_sw() {
+            if let Some((c0, c1)) = P::BaseField::bls12_381_fq2_square((&self.c0, &self.c1)) {
+                return Self::new(c0, c1);
+            }
         }
         let mut result = *self;
         result.square_in_place();
@@ -320,8 +326,9 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
 
     fn square_in_place(&mut self) -> &mut Self {
         #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            crate::bls12_381_sw::rv64::fq2_square_in_place(self);
+        if Self::is_bls12_381_fq2_sw()
+            && P::BaseField::bls12_381_fq2_square_in_place((&mut self.c0, &mut self.c1))
+        {
             return self;
         }
         // (c0, c1)^2 = (c0 + x*c1)^2
@@ -370,7 +377,7 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
 
     fn inverse(&self) -> Option<Self> {
         #[cfg(not(feature = "jolt-bls12-381-inline"))]
-        if Self::BLS12_381_FQ2_SW {
+        if Self::is_bls12_381_fq2_sw() {
             return crate::bls12_381_sw::fq2_inv(self);
         }
         if self.is_zero() {
@@ -422,7 +429,7 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
 
     fn sqrt(&self) -> Option<Self> {
         #[cfg(not(feature = "jolt-bls12-381-inline"))]
-        if Self::BLS12_381_FQ2_SW {
+        if Self::is_bls12_381_fq2_sw() {
             return crate::bls12_381_sw::fq2_sqrt(self);
         }
         // Square root based on the complex method. See
@@ -496,6 +503,16 @@ impl<P: QuadExtConfig> Field for QuadExtField<P> {
         result.c0 = result.c0.mul_by_base_prime_field(elem);
         result.c1 = result.c1.mul_by_base_prime_field(elem);
         result
+    }
+
+    #[inline(always)]
+    fn add_by_ref(&self, other: &Self) -> Self {
+        self.add_ref(other)
+    }
+
+    #[inline(always)]
+    fn sub_by_ref(&self, other: &Self) -> Self {
+        self.sub_ref(other)
     }
 }
 
@@ -709,8 +726,13 @@ impl<'a, P: QuadExtConfig> MulAssign<&'a Self> for QuadExtField<P> {
             return crate::jolt_bls12_381::fp2_mul_assign(self, other);
         }
         #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
-        if Self::BLS12_381_FQ2_SW {
-            return crate::bls12_381_sw::rv64::fq2_mul_assign(self, other);
+        if Self::is_bls12_381_fq2_sw()
+            && P::BaseField::bls12_381_fq2_mul_assign(
+                (&mut self.c0, &mut self.c1),
+                (&other.c0, &other.c1),
+            )
+        {
+            return;
         }
         if Self::extension_degree() == 2 {
             let c1_input = [self.c0, self.c1];

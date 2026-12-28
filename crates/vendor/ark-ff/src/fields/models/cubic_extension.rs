@@ -135,18 +135,18 @@ impl<P: CubicExtConfig> CubicExtField<P> {
     #[inline(always)]
     pub(crate) fn add_ref(&self, other: &Self) -> Self {
         Self::new(
-            self.c0 + &other.c0,
-            self.c1 + &other.c1,
-            self.c2 + &other.c2,
+            self.c0.add_by_ref(&other.c0),
+            self.c1.add_by_ref(&other.c1),
+            self.c2.add_by_ref(&other.c2),
         )
     }
 
     #[inline(always)]
     pub(crate) fn sub_ref(&self, other: &Self) -> Self {
         Self::new(
-            self.c0 - &other.c0,
-            self.c1 - &other.c1,
-            self.c2 - &other.c2,
+            self.c0.sub_by_ref(&other.c0),
+            self.c1.sub_by_ref(&other.c1),
+            self.c2.sub_by_ref(&other.c2),
         )
     }
 
@@ -386,6 +386,16 @@ impl<P: CubicExtConfig> Field for CubicExtField<P> {
         result.c1 = result.c1.mul_by_base_prime_field(elem);
         result.c2 = result.c2.mul_by_base_prime_field(elem);
         result
+    }
+
+    #[inline(always)]
+    fn add_by_ref(&self, other: &Self) -> Self {
+        self.add_ref(other)
+    }
+
+    #[inline(always)]
+    fn sub_by_ref(&self, other: &Self) -> Self {
+        self.sub_ref(other)
     }
 }
 
