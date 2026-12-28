@@ -955,7 +955,7 @@ mod tests {
         ));
         assert!(!check_non_residue(&mut backend, &P, &root_y));
 
-        // Generator `G.x` is a quadratic residue (`G.y^2 = G.x^3 + 7`); no `root_y` works.
+        // `G.x^3 + 7 = G.y^2` is a square mod `P`, so no `root_y` works.
         let g = G_ODD[0];
         assert!(!check_non_residue(&mut backend, &g.x, &g.y));
         assert!(!check_non_residue(&mut backend, &g.x, &root_y));

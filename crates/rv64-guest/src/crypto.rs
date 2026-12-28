@@ -78,6 +78,10 @@ impl Crypto for GuestCrypto {
         }
         #[cfg(not(all(target_arch = "riscv64", feature = "xbigint")))]
         {
+            #[cfg(all(test, feature = "xbigint"))]
+            if USE_HINTED_ECRECOVER.get() {
+                return ecrecover_hinted(signature, recid, msg);
+            }
             let key = secp256k1::recover(signature, msg, recid)
                 .ok_or(PrecompileHalt::Secp256k1RecoverFailed)?;
             let mut hash = hash_key(&key);
@@ -122,8 +126,8 @@ fn hash_key(key: &[u8; 65]) -> B256 {
 }
 
 // The vendored EIP-7702 hook expects the same padded address as ECRECOVER.
-#[cfg(target_arch = "riscv64")]
-#[no_mangle]
+#[cfg(any(target_arch = "riscv64", all(test, feature = "xbigint")))]
+#[cfg_attr(target_arch = "riscv64", no_mangle)]
 unsafe extern "C" fn jeth_ecrecover_prehash(
     sig: *const [u8; 64],
     recid: u8,
@@ -172,6 +176,11 @@ std::thread_local! {
         const { core::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(all(not(target_arch = "riscv64"), test, feature = "xbigint"))]
+std::thread_local! {
+    static USE_HINTED_ECRECOVER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 #[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
 fn with_secp_batch<T>(f: impl FnOnce(&mut Vec<secp256k1_xbigint::VerifiedBatchItem>) -> T) -> T {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
@@ -185,11 +194,11 @@ fn with_secp_batch<T>(f: impl FnOnce(&mut Vec<secp256k1_xbigint::VerifiedBatchIt
     }
 }
 
-/// Verifies cheap recovery range bounds, consumes one `EcrecoverHint`, checks
-/// `NonResidue` immediately, or validates `R.y` and optional `Q` on-curve and
-/// appends to the block-wide batch finalized by [`finish_secp_batch`].
-///
-/// Any missing or malformed hint panics immediately with zero silent fallback.
+/// Provisional recovery using one `EcrecoverHint`. Missing hints, bad
+/// `NonResidue` witnesses, and non-canonical or off-curve coordinates panic
+/// immediately; false `Infinity` claims and wrong on-curve keys fail only when
+/// [`finish_secp_batch`] finalizes the batch, so callers must finalize before
+/// trusting any result.
 #[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
 fn ecrecover_hinted(
     signature: &[u8; 64],
@@ -531,15 +540,19 @@ mod batch_tests {
 
     #[cfg(feature = "xbigint")]
     mod hinted_tests {
-        use super::super::{ecrecover_hinted, finish_secp_batch, verify_tx_batch, TxSignature};
+        use super::super::{
+            ecrecover_hinted, finish_secp_batch, jeth_ecrecover_prehash, verify_tx_batch,
+            GuestCrypto, TxSignature, USE_HINTED_ECRECOVER,
+        };
         use super::{reset_secp_state, sign_item};
-        use alloy_primitives::{keccak256, U256};
+        use alloy_eip7702::{Authorization, SignedAuthorization};
+        use alloy_primitives::{keccak256, Address, U256};
         use jeth_core::container::secp_hints::{
             compute_ecrecover_hint, compute_nonce_y, EcrecoverHint, SecpHints,
         };
         use k256::ecdsa::{RecoveryId, Signature as K256Sig, SigningKey, VerifyingKey};
         use k256::elliptic_curve::PrimeField;
-        use revm_precompile::PrecompileHalt;
+        use revm_precompile::{Crypto, PrecompileHalt};
 
         const SECP_P: U256 = U256::from_limbs([
             0xffff_fffe_ffff_fc2f,
@@ -792,38 +805,129 @@ mod batch_tests {
             assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
         }
 
+        struct HintedDispatchGuard(bool);
+
+        impl HintedDispatchGuard {
+            fn enable() -> Self {
+                Self(USE_HINTED_ECRECOVER.replace(true))
+            }
+        }
+
+        impl Drop for HintedDispatchGuard {
+            fn drop(&mut self) {
+                USE_HINTED_ECRECOVER.set(self.0);
+            }
+        }
+
+        fn call_eip7702_hook(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Option<[u8; 32]> {
+            let mut out = [0u8; 32];
+            // SAFETY: `sig`, `msg`, and `out` are distinct live stack arrays of the exact sizes.
+            let ok = unsafe { jeth_ecrecover_prehash(sig, recid, msg, &mut out) };
+            (ok == 1).then_some(out)
+        }
+
         #[test]
-        fn unified_batch_rejects_cancelling_errors_across_tx_ecrecover_and_eip7702() {
-            let base = sign_item(11, [0x55; 32]);
-            let other = sign_item(17, [0x66; 32]);
-            let base_r_y = compute_nonce_y(U256::from_limbs(base.r), base.recid).unwrap();
-            let base_hint = compute_ecrecover_hint(
-                &base.msg,
-                U256::from_limbs(base.r),
-                U256::from_limbs(base.s),
-                base.recid,
+        fn unified_batch_exercises_eip7702_hook_forged_key_and_cancelling_errors() {
+            let tx = sign_item(11, [0x55; 32]);
+            let precompile = sign_item(17, [0x66; 32]);
+            let alt_key = sign_item(29, [0x77; 32]);
+
+            let auth = (0u64..)
+                .map(|nonce| Authorization {
+                    chain_id: U256::from(1u64),
+                    address: Address::repeat_byte(0x42),
+                    nonce,
+                })
+                .find(|candidate| (1..=254).contains(&candidate.signature_hash().0[31]))
+                .unwrap();
+            let auth_msg = auth.signature_hash().0;
+            let auth_item = sign_item(13, auth_msg);
+            let signed_auth = SignedAuthorization::new_unchecked(
+                auth,
+                auth_item.recid,
+                U256::from_limbs(auth_item.r),
+                U256::from_limbs(auth_item.s),
+            );
+            let auth_sig = compact_of(signed_auth.r(), signed_auth.s());
+            let pc_sig = tx_compact(&precompile);
+
+            let tx_r_y = compute_nonce_y(U256::from_limbs(tx.r), tx.recid).unwrap();
+            let auth_hint = compute_ecrecover_hint(
+                &auth_msg,
+                signed_auth.r(),
+                signed_auth.s(),
+                signed_auth.y_parity(),
             )
             .unwrap();
-            let other_hint = compute_ecrecover_hint(
-                &other.msg,
-                U256::from_limbs(other.r),
-                U256::from_limbs(other.s),
-                other.recid,
+            let pc_hint = compute_ecrecover_hint(
+                &precompile.msg,
+                U256::from_limbs(precompile.r),
+                U256::from_limbs(precompile.s),
+                precompile.recid,
             )
             .unwrap();
 
-            let mut tx_plus = base;
-            tx_plus.msg[31] += 1;
-            let mut ec_minus_msg = base.msg;
-            ec_minus_msg[31] -= 1;
+            let _guard = HintedDispatchGuard::enable();
 
             reset_secp_state(SecpHints {
-                tx_r_y: vec![base_r_y],
-                ecrecover: vec![base_hint, other_hint],
+                tx_r_y: vec![tx_r_y],
+                ecrecover: vec![auth_hint, pc_hint],
+            });
+            assert!(verify_tx_batch(&[tx]));
+            assert_eq!(
+                call_eip7702_hook(&auth_sig, signed_auth.y_parity(), &auth_msg),
+                Some(padded_address(&auth_item.key))
+            );
+            assert_eq!(
+                GuestCrypto.secp256k1_ecrecover(&pc_sig, precompile.recid, &precompile.msg),
+                Ok(padded_address(&precompile.key))
+            );
+            assert!(jeth_core::container::secp_hints::is_exhausted());
+            finish_secp_batch();
+
+            let EcrecoverHint::Valid { r_y: auth_r_y, .. } = auth_hint else {
+                panic!("expected Valid authorization hint");
+            };
+            let forged_auth_hint = EcrecoverHint::Valid {
+                r_y: auth_r_y,
+                q_x: *U256::from_be_slice(&alt_key.key[1..33]).as_limbs(),
+                q_y: *U256::from_be_slice(&alt_key.key[33..65]).as_limbs(),
+            };
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![tx_r_y],
+                ecrecover: vec![forged_auth_hint, pc_hint],
+            });
+            assert!(verify_tx_batch(&[tx]));
+            assert_eq!(
+                call_eip7702_hook(&auth_sig, signed_auth.y_parity(), &auth_msg),
+                Some(padded_address(&alt_key.key))
+            );
+            assert_eq!(
+                GuestCrypto.secp256k1_ecrecover(&pc_sig, precompile.recid, &precompile.msg),
+                Ok(padded_address(&precompile.key))
+            );
+            assert!(jeth_core::container::secp_hints::is_exhausted());
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+
+            let mut tx_plus = auth_item;
+            tx_plus.msg[31] += 1;
+            let mut auth_minus_msg = auth_msg;
+            auth_minus_msg[31] -= 1;
+
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![auth_r_y],
+                ecrecover: vec![auth_hint, pc_hint],
             });
             assert!(verify_tx_batch(&[tx_plus]));
-            assert!(ecrecover_hinted(&tx_compact(&base), base.recid, &ec_minus_msg).is_ok());
-            assert!(ecrecover_hinted(&tx_compact(&other), other.recid, &other.msg).is_ok());
+            assert_eq!(
+                call_eip7702_hook(&auth_sig, signed_auth.y_parity(), &auth_minus_msg),
+                Some(padded_address(&auth_item.key))
+            );
+            assert_eq!(
+                GuestCrypto.secp256k1_ecrecover(&pc_sig, precompile.recid, &precompile.msg),
+                Ok(padded_address(&precompile.key))
+            );
+            assert!(jeth_core::container::secp_hints::is_exhausted());
             assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
         }
 
