@@ -4657,7 +4657,9 @@ mod tests {
 
     #[test]
     fn threaded_and_plain_memory_sign_bit_guard_rejects_usize_max() {
-        let sentinel = U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 11 + 5));
+        let sentinel = U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+            (i as u8).wrapping_mul(11).wrapping_add(5)
+        }));
         let sentinel_bytes = sentinel.to_be_bytes::<32>();
         let overwrite = U256::from(0xdead_beef_u64);
         let table = instruction_table::<EthInterpreter, DummyHost>();
@@ -4720,7 +4722,9 @@ mod tests {
 
     #[test]
     fn threaded_and_plain_mstore_first_quadratic_memory_gas_word() {
-        let value = U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 13 + 7));
+        let value = U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+            (i as u8).wrapping_mul(13).wrapping_add(7)
+        }));
         let value_bytes = value.to_be_bytes::<32>();
         let offset = U256::from(704u64);
         const CODE: &[u8] = &[MSTORE, STOP];
