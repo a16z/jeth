@@ -34,38 +34,32 @@ fn as_xbig(limbs: &[u64; 4]) -> &XbigU256 {
 #[inline(always)]
 fn verify_div_rem_in_place<const RETURN_Q: bool>(a: &[u64; 4], b: &mut [u64; 4]) {
     let k = top_limb(b);
-    with_popped_slice::<4, ()>(4 - k, |w| {
-        let wp = w.as_ptr();
-        // SAFETY: `with_popped_slice` yields `4 - k` readable `u64` words.
-        let (q, p, p4) = unsafe {
-            match k {
-                0 => {
-                    let q = [*wp, *wp.add(1), *wp.add(2), *wp.add(3)];
-                    let (p, p4) = mul_4x1(&q, b[0]);
-                    (q, p, p4)
-                }
-                1 => {
-                    let q = [*wp, *wp.add(1), *wp.add(2), 0];
-                    let (p, p4) = mul_3x2([q[0], q[1], q[2]], [b[0], b[1]]);
-                    (q, p, p4)
-                }
-                2 => {
-                    let q = [*wp, *wp.add(1), 0, 0];
-                    let (p, p4) = mul_3x2([b[0], b[1], b[2]], [q[0], q[1]]);
-                    (q, p, p4)
-                }
-                _ => {
-                    let q = [*wp, 0, 0, 0];
-                    let (p, p4) = mul_4x1(b, q[0]);
-                    (q, p, p4)
-                }
-            }
-        };
-        assert!(p4 == 0, "div hint overflow");
-        let (r, borrow) = sub4(a, &p);
-        assert!(!borrow && lt_limbs(&r, b), "invalid div hint");
-        *b = if RETURN_Q { q } else { r };
-    });
+    let (q, p, p4) = match k {
+        0 => with_popped_slice::<4, _>(4, |w| {
+            let q = [w[0], w[1], w[2], w[3]];
+            let (p, p4) = mul_4x1(&q, b[0]);
+            (q, p, p4)
+        }),
+        1 => with_popped_slice::<3, _>(3, |w| {
+            let q = [w[0], w[1], w[2], 0];
+            let (p, p4) = mul_3x2([q[0], q[1], q[2]], [b[0], b[1]]);
+            (q, p, p4)
+        }),
+        2 => with_popped_slice::<2, _>(2, |w| {
+            let q = [w[0], w[1], 0, 0];
+            let (p, p4) = mul_3x2([b[0], b[1], b[2]], [q[0], q[1]]);
+            (q, p, p4)
+        }),
+        _ => with_popped_slice::<1, _>(1, |w| {
+            let q = [w[0], 0, 0, 0];
+            let (p, p4) = mul_4x1(b, q[0]);
+            (q, p, p4)
+        }),
+    };
+    assert!(p4 == 0, "div hint overflow");
+    let (r, borrow) = sub4(a, &p);
+    assert!(!borrow && lt_limbs(&r, b), "invalid div hint");
+    *b = if RETURN_Q { q } else { r };
 }
 
 #[inline(always)]
@@ -337,19 +331,87 @@ fn lt3(a0: u64, a1: u64, a2: u64, b: &[u64; 4]) -> bool {
 }
 
 #[inline(always)]
+fn verify_mul_mod_crt(
+    a_eff: &[u64; 4],
+    b: &[u64; 4],
+    m: &mut [u64; 4],
+    k: usize,
+    q_limbs: &[u64; 4],
+    r_slice: &[u64],
+) {
+    // P, N, and 2 are pairwise coprime and 2 * P * N > 2^512 > max(a_eff * b, q * m + r),
+    // so congruence modulo 2, P, and N forces a_eff * b == q * m + r in Z.
+    let mut backend = Native::default();
+    let a_x = as_xbig(a_eff);
+    let b_x = as_xbig(b);
+    let q_x = as_xbig(q_limbs);
+    let m_x = as_xbig(m);
+    let mut lhs_slot = MaybeUninit::<XbigU256>::uninit();
+    let mut qm_slot = MaybeUninit::<XbigU256>::uninit();
+    let rp = r_slice.as_ptr();
+
+    if k <= 2 {
+        // SAFETY: callers pass `r_slice` of length `k + 1`.
+        let (r0, r1, r2) = unsafe {
+            match k {
+                0 => (*rp, 0, 0),
+                1 => (*rp, *rp.add(1), 0),
+                _ => (*rp, *rp.add(1), *rp.add(2)),
+            }
+        };
+        assert!(lt3(r0, r1, r2, m), "mulmod hint r >= m");
+        assert!(
+            (((a_eff[0] & b[0]) ^ (q_limbs[0] & m[0]) ^ r0) & 1) == 0,
+            "mulmod hint parity mismatch"
+        );
+
+        let lhs_p = backend.mul_into(Modulus::Base, a_x, b_x, &mut lhs_slot);
+        let qm_p = backend.mul_into(Modulus::Base, q_x, m_x, &mut qm_slot);
+        verify_mod_short_r::<true>(&lhs_p.0, &qm_p.0, r0, r1, r2);
+
+        backend.mul_into_slot(Modulus::Order, a_x, b_x, lhs_p);
+        backend.mul_into_slot(Modulus::Order, q_x, m_x, qm_p);
+        verify_mod_short_r::<false>(&lhs_p.0, &qm_p.0, r0, r1, r2);
+
+        m[0] = r0;
+        m[1] = r1;
+        m[2] = r2;
+        m[3] = 0;
+    } else {
+        // SAFETY: callers pass `r_slice` of length 4 when `k == 3`.
+        let (r0, r1, r2, r3) = unsafe { (*rp, *rp.add(1), *rp.add(2), *rp.add(3)) };
+        assert!(lt_limbs(&[r0, r1, r2, r3], m), "mulmod hint r >= m");
+        assert!(
+            (((a_eff[0] & b[0]) ^ (q_limbs[0] & m[0]) ^ r0) & 1) == 0,
+            "mulmod hint parity mismatch"
+        );
+
+        let lhs_p = backend.mul_into(Modulus::Base, a_x, b_x, &mut lhs_slot);
+        let qm_p = backend.mul_into(Modulus::Base, q_x, m_x, &mut qm_slot);
+        verify_mod_full_r::<true>(&lhs_p.0, &qm_p.0, r0, r1, r2, r3);
+
+        backend.mul_into_slot(Modulus::Order, a_x, b_x, lhs_p);
+        backend.mul_into_slot(Modulus::Order, q_x, m_x, qm_p);
+        verify_mod_full_r::<false>(&lhs_p.0, &qm_p.0, r0, r1, r2, r3);
+
+        m[0] = r0;
+        m[1] = r1;
+        m[2] = r2;
+        m[3] = r3;
+    }
+}
+
+#[inline(always)]
 pub(crate) fn mul_mod_in_place(a: &[u64; 4], b: &[u64; 4], m: &mut [u64; 4]) {
     if let Some(r) = mulmod_fast(a, b, m) {
         *m = r;
         return;
     }
     let k = top_limb(m);
-    let needs_pre_reduce = !lt_limbs(a, m) && !lt_limbs(b, m);
-    let total_words = if needs_pre_reduce { 9 } else { 5 + k };
-    with_popped_slice::<9, ()>(total_words, |w| {
-        let wp = w.as_ptr();
-        let mut a_red_buf = MaybeUninit::<[u64; 4]>::uninit();
-        let (a_eff, q_off): (&[u64; 4], usize) = if needs_pre_reduce {
-            // SAFETY: `total_words == 9` and `4 - k <= 4 < 9` for all `k in 0..=3`.
+    if !lt_limbs(a, m) && !lt_limbs(b, m) {
+        with_popped_slice::<9, ()>(9, |w| {
+            let wp = w.as_ptr();
+            // SAFETY: `w.len() == 9` and `4 - k <= 4 < 9` for all `k in 0..=3`.
             let (p, p4) = unsafe {
                 match k {
                     0 => mul_4x1(&[*wp, *wp.add(1), *wp.add(2), *wp.add(3)], m[0]),
@@ -364,75 +426,29 @@ pub(crate) fn mul_mod_in_place(a: &[u64; 4], b: &[u64; 4], m: &mut [u64; 4]) {
                 !borrow && lt_limbs(&a_red, m),
                 "invalid mulmod pre-reduce hint"
             );
-            (&*a_red_buf.write(a_red), 4 - k)
-        } else {
-            (a, 0)
-        };
-
-        // SAFETY: `q_off + 4 + (k + 1) == total_words == w.len()` for both branches.
-        let q_limbs: &[u64; 4] = unsafe { &*wp.add(q_off).cast::<[u64; 4]>() };
-        let rp = unsafe { wp.add(q_off + 4) };
-
-        // P, N, and 2 are pairwise coprime and 2 * P * N > 2^512 > max(a_eff * b, q * m + r),
-        // so congruence modulo 2, P, and N forces a_eff * b == q * m + r in Z.
-        let mut backend = Native::default();
-        let a_x = as_xbig(a_eff);
-        let b_x = as_xbig(b);
-        let q_x = as_xbig(q_limbs);
-        let m_x = as_xbig(m);
-        let mut lhs_slot = MaybeUninit::<XbigU256>::uninit();
-        let mut qm_slot = MaybeUninit::<XbigU256>::uninit();
-
-        if k <= 2 {
-            // SAFETY: `rp` has `k + 1` readable words (`total_words == q_off + 4 + k + 1`).
-            let (r0, r1, r2) = unsafe {
-                match k {
-                    0 => (*rp, 0, 0),
-                    1 => (*rp, *rp.add(1), 0),
-                    _ => (*rp, *rp.add(1), *rp.add(2)),
-                }
+            let q_off = 4 - k;
+            // SAFETY: `q_off + 4 + (k + 1) == 9 == w.len()`.
+            let (q_limbs, r_slice) = unsafe {
+                (
+                    &*wp.add(q_off).cast::<[u64; 4]>(),
+                    core::slice::from_raw_parts(wp.add(q_off + 4), k + 1),
+                )
             };
-            assert!(lt3(r0, r1, r2, m), "mulmod hint r >= m");
-            assert!(
-                (((a_eff[0] & b[0]) ^ (q_limbs[0] & m[0]) ^ r0) & 1) == 0,
-                "mulmod hint parity mismatch"
-            );
-
-            let lhs_p = backend.mul_into(Modulus::Base, a_x, b_x, &mut lhs_slot);
-            let qm_p = backend.mul_into(Modulus::Base, q_x, m_x, &mut qm_slot);
-            verify_mod_short_r::<true>(&lhs_p.0, &qm_p.0, r0, r1, r2);
-
-            backend.mul_into_slot(Modulus::Order, a_x, b_x, lhs_p);
-            backend.mul_into_slot(Modulus::Order, q_x, m_x, qm_p);
-            verify_mod_short_r::<false>(&lhs_p.0, &qm_p.0, r0, r1, r2);
-
-            m[0] = r0;
-            m[1] = r1;
-            m[2] = r2;
-            m[3] = 0;
-        } else {
-            // SAFETY: `rp` has 4 readable words when `k == 3`.
-            let (r0, r1, r2, r3) = unsafe { (*rp, *rp.add(1), *rp.add(2), *rp.add(3)) };
-            assert!(lt_limbs(&[r0, r1, r2, r3], m), "mulmod hint r >= m");
-            assert!(
-                (((a_eff[0] & b[0]) ^ (q_limbs[0] & m[0]) ^ r0) & 1) == 0,
-                "mulmod hint parity mismatch"
-            );
-
-            let lhs_p = backend.mul_into(Modulus::Base, a_x, b_x, &mut lhs_slot);
-            let qm_p = backend.mul_into(Modulus::Base, q_x, m_x, &mut qm_slot);
-            verify_mod_full_r::<true>(&lhs_p.0, &qm_p.0, r0, r1, r2, r3);
-
-            backend.mul_into_slot(Modulus::Order, a_x, b_x, lhs_p);
-            backend.mul_into_slot(Modulus::Order, q_x, m_x, qm_p);
-            verify_mod_full_r::<false>(&lhs_p.0, &qm_p.0, r0, r1, r2, r3);
-
-            m[0] = r0;
-            m[1] = r1;
-            m[2] = r2;
-            m[3] = r3;
-        }
-    });
+            verify_mul_mod_crt(&a_red, b, m, k, q_limbs, r_slice);
+        });
+    } else {
+        with_popped_slice::<8, ()>(5 + k, |w| {
+            let wp = w.as_ptr();
+            // SAFETY: `4 + (k + 1) == 5 + k == w.len()`.
+            let (q_limbs, r_slice) = unsafe {
+                (
+                    &*wp.cast::<[u64; 4]>(),
+                    core::slice::from_raw_parts(wp.add(4), k + 1),
+                )
+            };
+            verify_mul_mod_crt(a, b, m, k, q_limbs, r_slice);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -495,57 +511,24 @@ mod tests {
         load, push_addmod_hints, push_div_rem_hints, push_mulmod_hints, push_sdiv_hints,
         push_smod_hints, MIN_NEGATIVE_LIMBS,
     };
-    use revm_interpreter::instructions::i256::{
-        i256_div, i256_mod, i256_sign_compl, two_compl, Sign, MIN_NEGATIVE_VALUE,
-    };
+    use revm_interpreter::instructions::i256::{i256_div, i256_mod, MIN_NEGATIVE_VALUE};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
+    #[track_caller]
     fn assert_panics(f: impl FnOnce()) {
         assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
     }
 
-    fn hinted_sdiv(mut first: U256, mut second: U256) -> U256 {
-        let second_sign = i256_sign_compl(&mut second);
-        if second_sign == Sign::Zero {
-            return U256::ZERO;
-        }
-        let first_sign = i256_sign_compl(&mut first);
-        if first == MIN_NEGATIVE_VALUE && second == U256::from(1u64) {
-            return two_compl(MIN_NEGATIVE_VALUE);
-        }
-        let mut d = U256::from_limbs(div_u256(first.as_limbs(), second.as_limbs()));
-        // SAFETY: `U256` has no padding; clearing the sign bit matches `i256.rs`.
-        unsafe {
-            d.as_limbs_mut()[3] &= 0x7fff_ffff_ffff_ffff;
-        }
-        if (first_sign == Sign::Minus && second_sign != Sign::Minus)
-            || (second_sign == Sign::Minus && first_sign != Sign::Minus)
-        {
-            two_compl(d)
-        } else {
-            d
-        }
+    fn hinted_sdiv(first: U256, second: U256) -> U256 {
+        revm_interpreter::instructions::i256::i256_div_with(first, second, |a, b| {
+            *b = U256::from_limbs(div_u256(a.as_limbs(), b.as_limbs()));
+        })
     }
 
-    fn hinted_smod(mut first: U256, mut second: U256) -> U256 {
-        let first_sign = i256_sign_compl(&mut first);
-        if first_sign == Sign::Zero {
-            return U256::ZERO;
-        }
-        let second_sign = i256_sign_compl(&mut second);
-        if second_sign == Sign::Zero {
-            return U256::ZERO;
-        }
-        let mut r = U256::from_limbs(rem_u256(first.as_limbs(), second.as_limbs()));
-        // SAFETY: `U256` has no padding; clearing the sign bit matches `i256.rs`.
-        unsafe {
-            r.as_limbs_mut()[3] &= 0x7fff_ffff_ffff_ffff;
-        }
-        if first_sign == Sign::Minus {
-            two_compl(r)
-        } else {
-            r
-        }
+    fn hinted_smod(first: U256, second: U256) -> U256 {
+        revm_interpreter::instructions::i256::i256_mod_with(first, second, |a, b| {
+            *b = U256::from_limbs(rem_u256(a.as_limbs(), b.as_limbs()));
+        })
     }
 
     fn u512_from_limbs(limbs: &[u64; 4]) -> U512 {
@@ -619,6 +602,71 @@ mod tests {
         assert_panics(|| {
             let _ = hinted_smod(sa, sb);
         });
+
+        // Isolates `p4 == 0`: `3 * (T/2) = T + T/2`, so low product equals `a` and `r = 0 < b`.
+        let half_t = [0, 0, 0, 1u64 << 63];
+        load(vec![3]);
+        assert_panics(|| {
+            let _ = div_u256(&half_t, &half_t);
+        });
+        load(vec![3]);
+        assert_panics(|| {
+            let _ = rem_u256(&half_t, &half_t);
+        });
+        load(vec![3]);
+        assert_panics(|| {
+            let _ = hinted_sdiv(MIN_NEGATIVE_VALUE, MIN_NEGATIVE_VALUE);
+        });
+        load(vec![3]);
+        assert_panics(|| {
+            let _ = hinted_smod(MIN_NEGATIVE_VALUE, MIN_NEGATIVE_VALUE);
+        });
+    }
+
+    #[test]
+    fn signed_fixed_evm_vectors() {
+        let neg = |v: u64| U256::ZERO.wrapping_sub(U256::from(v));
+        let big_neg = U256::ZERO.wrapping_sub(U256::from_limbs([7, 0, 3, 1]));
+        let big_div = U256::from_limbs([0, 0, 1, 0]);
+        let vectors: [(U256, U256, U256, U256); 9] = [
+            (U256::from(7), U256::from(2), U256::from(3), U256::from(1)),
+            (neg(7), U256::from(2), neg(3), neg(1)),
+            (U256::from(7), neg(2), neg(3), U256::from(1)),
+            (neg(7), neg(2), U256::from(3), neg(1)),
+            (MIN_NEGATIVE_VALUE, neg(1), MIN_NEGATIVE_VALUE, U256::ZERO),
+            (
+                MIN_NEGATIVE_VALUE,
+                U256::from(1),
+                MIN_NEGATIVE_VALUE,
+                U256::ZERO,
+            ),
+            (
+                MIN_NEGATIVE_VALUE,
+                MIN_NEGATIVE_VALUE,
+                U256::from(1),
+                U256::ZERO,
+            ),
+            (U256::from(99), U256::ZERO, U256::ZERO, U256::ZERO),
+            (
+                big_neg,
+                big_div,
+                U256::ZERO.wrapping_sub(U256::from_limbs([3, 1, 0, 0])),
+                neg(7),
+            ),
+        ];
+        for (a, b, want_sdiv, want_smod) in vectors {
+            let mut h = Vec::new();
+            push_sdiv_hints(a.as_limbs(), b.as_limbs(), &mut h);
+            load(h);
+            assert_eq!(hinted_sdiv(a, b), want_sdiv);
+            assert_hints_exhausted();
+
+            let mut h = Vec::new();
+            push_smod_hints(a.as_limbs(), b.as_limbs(), &mut h);
+            load(h);
+            assert_eq!(hinted_smod(a, b), want_smod);
+            assert_hints_exhausted();
+        }
     }
 
     #[test]
@@ -656,11 +704,19 @@ mod tests {
             let _ = add_mod_u256(&a_max, &b_one, &m_2_192);
         });
 
-        // `q * m` pushes `p4 = 2^65 - 3 > u64::MAX`; widening to `u128` prevents wrap to `c_ab = 1`.
+        // `q = B + 3` gives `p4 = B + 1`, `borrow = 0`, and `r = 3*B^3 - 2 < m_hi`, so a
+        // narrowed `u64` accumulator would wrap `p4` to `1 == c_ab`; `u128` catches it.
         let m_hi = [0, 0, 0, u64::MAX];
-        load(vec![u64::MAX, 1]);
+        load(vec![3, 1]);
         assert_panics(|| {
             let _ = add_mod_u256(&a_max, &b_max, &m_hi);
+        });
+
+        // Isolates high-limb mismatch with `c_ab = 0`: `6 * (T/4) = T + T/2` gives `r = 0 < m`.
+        let quarter_t = [0, 0, 0, 1u64 << 62];
+        load(vec![6, 0]);
+        assert_panics(|| {
+            let _ = add_mod_u256(&quarter_t, &quarter_t, &quarter_t);
         });
 
         let a_no_carry = [0, 0, 0, 0x7000_0000_0000_0000];
@@ -715,6 +771,28 @@ mod tests {
         load(bad_qa_ovf);
         assert_panics(|| {
             let _ = mul_mod_u256(&a, &b, &m191);
+        });
+
+        // Pre-reduction CRT-consistent forgeries: each passes downstream CRT and `r < m`
+        // for the unchecked intermediate, isolating `p4 == 0` and `a' < m`.
+        let m_half_plus_1 = [1, 0, 0, 1u64 << 63];
+        let a_eq_m = m_half_plus_1;
+        let b_m_plus_1 = [2, 0, 0, 1u64 << 63];
+        let m_minus_2 = [u64::MAX, u64::MAX, u64::MAX, (1u64 << 63) - 1];
+        let mut h_pre_ovf = vec![2];
+        h_pre_ovf.extend_from_slice(&m_minus_2);
+        h_pre_ovf.extend_from_slice(&m_minus_2);
+        load(h_pre_ovf);
+        assert_panics(|| {
+            let _ = mul_mod_u256(&a_eq_m, &b_m_plus_1, &m_half_plus_1);
+        });
+
+        let mut h_pre_ge = vec![0];
+        h_pre_ge.extend_from_slice(&b_m_plus_1);
+        h_pre_ge.extend_from_slice(&[0; 4]);
+        load(h_pre_ge);
+        assert_panics(|| {
+            let _ = mul_mod_u256(&a_eq_m, &b_m_plus_1, &m_half_plus_1);
         });
 
         let one = [1, 0, 0, 0];
@@ -778,6 +856,12 @@ mod tests {
         load(h_rge);
         assert_panics(|| {
             let _ = mul_mod_u256(&a_r, &b_r, &m_small3);
+        });
+
+        // Short-remainder (`k <= 2`) noncanonical `r >= m` isolating `lt3(r0, r1, r2, m)`.
+        load(vec![1, 0, 0, 0, 2, 1]);
+        assert_panics(|| {
+            let _ = mul_mod_u256(&[2, 0, 0, 0], &[1, 1, 0, 0], &[0, 1, 0, 0]);
         });
 
         for target_r in [P.0, N.0, [u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX]] {

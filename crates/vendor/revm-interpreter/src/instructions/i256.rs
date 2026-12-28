@@ -87,9 +87,14 @@ pub fn i256_cmp(first: &U256, second: &U256) -> Ordering {
     }
 }
 
-/// Performs signed division of two 256-bit integers.
-#[inline]
-pub fn i256_div(mut first: U256, mut second: U256) -> U256 {
+/// Performs signed division of two 256-bit integers using `div_fn` for the
+/// unsigned magnitude quotient.
+#[inline(always)]
+pub fn i256_div_with(
+    mut first: U256,
+    mut second: U256,
+    div_fn: impl FnOnce(U256, &mut U256),
+) -> U256 {
     let second_sign = i256_sign_compl(&mut second);
     if second_sign == Sign::Zero {
         return U256::ZERO;
@@ -101,17 +106,8 @@ pub fn i256_div(mut first: U256, mut second: U256) -> U256 {
     }
 
     // Necessary overflow checks are done above, perform the division
-    let mut d = {
-        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
-        {
-            super::arithmetic::div_word(first, &mut second);
-            second
-        }
-        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
-        {
-            first / second
-        }
-    };
+    div_fn(first, &mut second);
+    let mut d = second;
 
     // Set sign bit to zero
     u256_remove_sign(&mut d);
@@ -127,9 +123,27 @@ pub fn i256_div(mut first: U256, mut second: U256) -> U256 {
     }
 }
 
-/// Performs signed modulo of two 256-bit integers.
+/// Performs signed division of two 256-bit integers.
 #[inline]
-pub fn i256_mod(mut first: U256, mut second: U256) -> U256 {
+pub fn i256_div(first: U256, second: U256) -> U256 {
+    i256_div_with(first, second, |a, b| {
+        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+        super::arithmetic::div_word(a, b);
+        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+        {
+            *b = a / *b;
+        }
+    })
+}
+
+/// Performs signed modulo of two 256-bit integers using `rem_fn` for the
+/// unsigned magnitude remainder.
+#[inline(always)]
+pub fn i256_mod_with(
+    mut first: U256,
+    mut second: U256,
+    rem_fn: impl FnOnce(&U256, &mut U256),
+) -> U256 {
     let first_sign = i256_sign_compl(&mut first);
     if first_sign == Sign::Zero {
         return U256::ZERO;
@@ -140,17 +154,8 @@ pub fn i256_mod(mut first: U256, mut second: U256) -> U256 {
         return U256::ZERO;
     }
 
-    let mut r = {
-        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
-        {
-            super::arithmetic::rem_word(&first, &mut second);
-            second
-        }
-        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
-        {
-            first % second
-        }
-    };
+    rem_fn(&first, &mut second);
+    let mut r = second;
 
     // Set sign bit to zero
     u256_remove_sign(&mut r);
@@ -160,6 +165,19 @@ pub fn i256_mod(mut first: U256, mut second: U256) -> U256 {
     } else {
         r
     }
+}
+
+/// Performs signed modulo of two 256-bit integers.
+#[inline]
+pub fn i256_mod(first: U256, second: U256) -> U256 {
+    i256_mod_with(first, second, |a, b| {
+        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+        super::arithmetic::rem_word(a, b);
+        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+        {
+            *b = *a % *b;
+        }
+    })
 }
 
 #[cfg(test)]

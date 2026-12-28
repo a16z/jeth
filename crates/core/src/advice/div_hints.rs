@@ -7,14 +7,11 @@
 //! `MULMOD`), carried in JEF containers under `FLAG_DIV_HINTS`.
 //!
 //! Host and guest share the exact unhinted fast-path predicates below so the
-//! flat `u64` stream carries no per-op tags. Every popped hint word is verified
+//! logical `u64` stream carries no per-op tags. Every popped hint word is verified
 //! locally in `crates/rv64-guest/src/div_mulmod.rs` with zero fallback.
 
 use alloc::vec;
 use alloc::vec::Vec;
-
-/// Header flag bit selecting repeat-segment encoding over a flat `u64` stream.
-pub(crate) const SEGMENT_MODE_BIT: u64 = 1u64 << 63;
 
 /// Two's-complement minimum signed 256-bit integer (`-2^255`).
 pub const MIN_NEGATIVE_LIMBS: [u64; 4] = [0, 0, 0, 1u64 << 63];
@@ -81,7 +78,22 @@ std::thread_local! {
 }
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-static mut STREAM: HintStream = HintStream::new();
+#[repr(C)]
+struct BareMetalStream {
+    borrowed: core::cell::Cell<bool>,
+    inner: core::cell::UnsafeCell<HintStream>,
+}
+
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+// SAFETY: The bare-metal RV64 guest is single-hart with no threads or interrupts;
+// `with_stream` enforces exclusive access dynamically via `borrowed`.
+unsafe impl Sync for BareMetalStream {}
+
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+static STREAM: BareMetalStream = BareMetalStream {
+    borrowed: core::cell::Cell::new(false),
+    inner: core::cell::UnsafeCell::new(HintStream::new()),
+};
 
 #[inline(always)]
 fn with_stream<T>(f: impl FnOnce(&mut HintStream) -> T) -> T {
@@ -90,15 +102,27 @@ fn with_stream<T>(f: impl FnOnce(&mut HintStream) -> T) -> T {
         STREAM.with_borrow_mut(f)
     }
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-    // SAFETY: the bare-metal guest has one hart, no interrupts, and no reentrant access.
-    unsafe {
-        f(&mut *core::ptr::addr_of_mut!(STREAM))
+    {
+        assert!(!STREAM.borrowed.get(), "reentrant div hint stream borrow");
+        STREAM.borrowed.set(true);
+        struct Reset;
+        impl Drop for Reset {
+            #[inline(always)]
+            fn drop(&mut self) {
+                STREAM.borrowed.set(false);
+            }
+        }
+        let _reset = Reset;
+        // SAFETY: Single-hart bare-metal guest with no interrupts; `STREAM.borrowed`
+        // prevents any re-entrant access (`load_section`, `with_popped_slice`,
+        // `is_exhausted`, `remaining`) until `_reset` drops after `f` returns.
+        unsafe { f(&mut *STREAM.inner.get()) }
     }
 }
 
 pub(crate) fn load_section(section: HintSection) {
-    with_stream(|stream| {
-        stream.section = section;
+    let _old = with_stream(|stream| {
+        let old = core::mem::replace(&mut stream.section, section);
         if let Some(&first) = stream.section.segments.first() {
             let base = stream.section.pool.as_ptr();
             // SAFETY: `container::read_div_hints` and `HintSection::from_flat` enforce
@@ -115,6 +139,7 @@ pub(crate) fn load_section(section: HintSection) {
             stream.seg_idx = 0;
             stream.rem_reps = 0;
         }
+        old
     });
 }
 
@@ -168,28 +193,33 @@ fn fill_words_slow(stream: &mut HintStream, dst: &mut [core::mem::MaybeUninit<u6
     }
 }
 
-/// Borrow `count` (`1 <= count <= MAX`) consecutive hint words from the stream,
-/// reading directly from the loaded pool on the fast path or assembling across
-/// segment boundaries on the cold path. Aborts on EOF.
+/// Pop `count` (`1 <= count <= MAX`) consecutive hint words and pass them as a
+/// slice to `f`, holding exclusive access to the stream for the duration of `f`.
+/// Aborts on invalid `count`, re-entrant stream access, or EOF.
 #[inline(always)]
 pub fn with_popped_slice<const MAX: usize, R>(count: usize, f: impl FnOnce(&[u64]) -> R) -> R {
-    debug_assert!(count > 0 && count <= MAX);
+    assert!(count > 0 && count <= MAX, "invalid div hint pop count");
     with_stream(|stream| {
         let mut buf = [core::mem::MaybeUninit::<u64>::uninit(); MAX];
         let ptr = stream.ptr;
-        let bytes = count * core::mem::size_of::<u64>();
-        let words: &[u64] = if stream.end.addr() - ptr.addr() >= bytes {
-            // SAFETY: `ptr + count <= end <= pool_end`, and `stream.section.pool` is
-            // immutable while `f` executes.
+        let avail_words = (stream.end.addr() - ptr.addr()) / core::mem::size_of::<u64>();
+        let data_ptr = if avail_words >= count {
+            // SAFETY: `1 <= count <= MAX` and `avail_words >= count` guarantee
+            // `ptr..ptr + count` lies within the live pool slice, `stream.ptr` is
+            // advanced before forming the slice, and exclusive stream access prevents
+            // `load_section` from mutating or dropping `stream.section.pool` during `f`.
             unsafe {
                 stream.ptr = ptr.add(count);
-                core::slice::from_raw_parts(ptr, count)
             }
+            ptr
         } else {
             fill_words_slow(stream, &mut buf[..count]);
-            // SAFETY: `fill_words_slow` initializes all `count` slots or panics.
-            unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), count) }
+            buf.as_ptr().cast::<u64>()
         };
+        // SAFETY: Both branches produce `count` initialized `u64`s live across `f`
+        // (either in `stream.section.pool` while exclusive stream access is held,
+        // or in `buf`).
+        let words = unsafe { core::slice::from_raw_parts(data_ptr, count) };
         f(words)
     })
 }
@@ -200,7 +230,7 @@ pub fn pop_word() -> u64 {
     with_popped_slice::<1, u64>(1, |w| w[0])
 }
 
-/// Pop `N` consecutive `u64` hint words, aborting on EOF.
+/// Pop `N` (`N >= 1`) consecutive `u64` hint words, aborting on `N == 0` or EOF.
 #[inline(always)]
 pub fn pop_words<const N: usize>() -> [u64; N] {
     with_popped_slice::<N, [u64; N]>(N, |w| {
@@ -575,19 +605,132 @@ pub fn push_mulmod_hints(a: &[u64; 4], b: &[u64; 4], m: &[u64; 4], out: &mut Vec
     out.extend_from_slice(&r_limbs[..=top]);
 }
 
-/// Compress periodic runs in `words` into repeat segments when doing so shrinks
-/// the serialized `FLAG_DIV_HINTS` section; returns `None` to stay on flat Mode 0.
 #[cfg(feature = "std")]
-pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
+fn hash_slice_det(slice: &[u64]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (slice.len() as u64);
+    for &w in slice {
+        h = h.rotate_left(17) ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    h
+}
+
+#[cfg(feature = "std")]
+fn intern_pool_slice(
+    pool: &mut Vec<u64>,
+    dedup: &mut alloc::collections::BTreeMap<(usize, u64), Vec<usize>>,
+    slice: &[u64],
+) -> usize {
+    let key = (slice.len(), hash_slice_det(slice));
+    if let Some(starts) = dedup.get(&key) {
+        for &cand in starts {
+            if &pool[cand..cand + slice.len()] == slice {
+                return cand;
+            }
+        }
+    }
+    let start = pool.len();
+    pool.extend_from_slice(slice);
+    dedup.entry(key).or_default().push(start);
+    start
+}
+
+#[cfg(feature = "std")]
+fn emit_short_compressed(
+    slice: &[u64],
+    pool: &mut Vec<u64>,
+    dedup: &mut alloc::collections::BTreeMap<(usize, u64), Vec<usize>>,
+    segments: &mut Vec<HintSegment>,
+) {
+    const MIN_SAVE_WORDS: usize = 8;
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+    while i < slice.len() {
+        let mut matched: Option<(usize, usize, usize, usize)> = None;
+        for period in 1..=8 {
+            if i >= lit_start + period
+                && i + period <= slice.len()
+                && slice[i] == slice[i - period]
+                && slice[i - period..i] == slice[i..i + period]
+            {
+                let prev = i - period;
+                let mut reps = 2usize;
+                let mut end = i + period;
+                while end + period <= slice.len()
+                    && slice[end..end + period] == slice[prev..prev + period]
+                {
+                    reps += 1;
+                    end += period;
+                }
+                if (reps - 1) * period >= MIN_SAVE_WORDS {
+                    matched = Some((prev, period, reps, end));
+                    break;
+                }
+            }
+        }
+        if let Some((prev, period, reps, mut end)) = matched {
+            let tail = slice[prev..prev + period]
+                .iter()
+                .zip(&slice[end..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            if prev > lit_start {
+                let start = intern_pool_slice(pool, dedup, &slice[lit_start..prev]);
+                segments.push(HintSegment {
+                    start,
+                    len: prev - lit_start,
+                    reps: 1,
+                });
+            }
+            let pat_start = intern_pool_slice(pool, dedup, &slice[prev..prev + period]);
+            segments.push(HintSegment {
+                start: pat_start,
+                len: period,
+                reps,
+            });
+            if tail >= 4 {
+                segments.push(HintSegment {
+                    start: pat_start,
+                    len: tail,
+                    reps: 1,
+                });
+                end += tail;
+            }
+            lit_start = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if lit_start < slice.len() {
+        let start = intern_pool_slice(pool, dedup, &slice[lit_start..]);
+        segments.push(HintSegment {
+            start,
+            len: slice.len() - lit_start,
+            reps: 1,
+        });
+    }
+}
+
+/// Deterministically encode `words` into the single `FLAG_DIV_HINTS` segment
+/// representation (`pool` + `(start, len, reps)` triples).
+///
+/// Outer periods (`9..=MAX_PERIOD`) are matched before short periods (`1..=8`)
+/// so inner short runs (such as nine repeated `1`s inside a 751-word loop) do
+/// not split a larger outer repetition, and emitted pool spans are deduplicated
+/// deterministically across segments. Incompressible streams fall back to a
+/// single literal segment `(0, words.len(), 1)`.
+#[cfg(feature = "std")]
+pub(crate) fn encode_segments(words: &[u64]) -> HintSection {
     const MAX_PERIOD: usize = 262_144;
     const MIN_SAVE_WORDS: usize = 8;
     if words.len() < 16 {
-        return None;
+        return HintSection::from_flat(words.to_vec());
     }
 
     let mut anchors: alloy_primitives::map::HashMap<u64, ([usize; 4], usize)> =
         alloy_primitives::map::HashMap::default();
     let mut pool = Vec::new();
+    let mut dedup = alloc::collections::BTreeMap::new();
     let mut segments = Vec::new();
     let mut lit_start = 0usize;
     let mut i = 0usize;
@@ -595,29 +738,7 @@ pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
     while i < words.len() {
         let mut matched: Option<(usize, usize)> = None;
 
-        for period in 1..=8 {
-            if i >= lit_start + period
-                && i + period <= words.len()
-                && words[i] == words[i - period]
-                && words[i - period..i] == words[i..i + period]
-            {
-                let prev = i - period;
-                let mut reps = 2usize;
-                let mut end = i + period;
-                while end + period <= words.len()
-                    && words[end..end + period] == words[prev..prev + period]
-                {
-                    reps += 1;
-                    end += period;
-                }
-                if (reps - 1) * period >= MIN_SAVE_WORDS {
-                    matched = Some((prev, period));
-                    break;
-                }
-            }
-        }
-
-        if matched.is_none() && i + 8 <= words.len() {
+        if i + 8 <= words.len() {
             let mut key = 0x9e37_79b9_7f4a_7c15u64;
             for &w in &words[i..i + 8] {
                 key = key.rotate_left(17) ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -648,7 +769,7 @@ pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
             entry.1 += 1;
         }
 
-        if let Some((prev, period)) = matched {
+        if let Some((prev, mut period)) = matched {
             let mut reps = 2usize;
             let mut end = i + period;
             while end + period <= words.len()
@@ -656,6 +777,23 @@ pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
             {
                 reps += 1;
                 end += period;
+            }
+            // Fold a pattern that is itself a repetition of a smaller period `d <= 8`,
+            // then extend across any trailing full copies of `d`.
+            for d in 1..=8 {
+                if period.is_multiple_of(d)
+                    && words[prev + d..prev + period] == words[prev..prev + period - d]
+                {
+                    reps *= period / d;
+                    period = d;
+                    while end + period <= words.len()
+                        && words[end..end + period] == words[prev..prev + period]
+                    {
+                        reps += 1;
+                        end += period;
+                    }
+                    break;
+                }
             }
             let tail = words[prev..prev + period]
                 .iter()
@@ -665,16 +803,15 @@ pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
             let saved = (reps - 1) * period + if tail >= 4 { tail - 3 } else { 0 };
             if saved >= MIN_SAVE_WORDS {
                 if prev > lit_start {
-                    let start = pool.len();
-                    pool.extend_from_slice(&words[lit_start..prev]);
-                    segments.push(HintSegment {
-                        start,
-                        len: prev - lit_start,
-                        reps: 1,
-                    });
+                    emit_short_compressed(
+                        &words[lit_start..prev],
+                        &mut pool,
+                        &mut dedup,
+                        &mut segments,
+                    );
                 }
-                let pat_start = pool.len();
-                pool.extend_from_slice(&words[prev..prev + period]);
+                let pat_start =
+                    intern_pool_slice(&mut pool, &mut dedup, &words[prev..prev + period]);
                 segments.push(HintSegment {
                     start: pat_start,
                     len: period,
@@ -697,21 +834,15 @@ pub(crate) fn encode_segments(words: &[u64]) -> Option<HintSection> {
     }
 
     if lit_start < words.len() {
-        let start = pool.len();
-        pool.extend_from_slice(&words[lit_start..]);
-        segments.push(HintSegment {
-            start,
-            len: words.len() - lit_start,
-            reps: 1,
-        });
+        emit_short_compressed(&words[lit_start..], &mut pool, &mut dedup, &mut segments);
     }
 
-    let mode1_words = 2 + pool.len() + 3 * segments.len();
-    let mode0_words = 1 + words.len();
-    if mode1_words + 8 <= mode0_words {
-        Some(HintSection { pool, segments })
+    let compressed_words = pool.len() + 3 * segments.len();
+    let single_literal_words = words.len() + 3;
+    if compressed_words < single_literal_words {
+        HintSection { pool, segments }
     } else {
-        None
+        HintSection::from_flat(words.to_vec())
     }
 }
 
@@ -827,8 +958,8 @@ mod host {
         }
     }
 
-    /// Execute `block` natively over the unfiltered `witness` under `chain_spec`
-    /// and collect the `FLAG_DIV_HINTS` stream in guest execution order.
+    /// Execute `block` natively over `witness` under `chain_spec` and collect
+    /// the `FLAG_DIV_HINTS` stream in guest execution order.
     pub fn compute_for_block(
         block: &Block,
         signers: &[UncompressedPublicKey],
@@ -933,7 +1064,7 @@ mod tests {
         words.extend_from_slice(&body[..19]);
         words.extend_from_slice(&[999, 888]);
 
-        let section = encode_segments(&words).expect("periodic stream compresses");
+        let section = encode_segments(&words);
         assert!(section.pool.len() < words.len());
         load_section(section);
         assert_eq!(remaining(), words.len() as u64);
@@ -950,5 +1081,96 @@ mod tests {
         assert_eq!(decoded, words);
         assert_exhausted();
         assert_eq!(remaining(), 0);
+    }
+
+    #[test]
+    fn encoder_compresses_outer_loop_containing_inner_short_run() {
+        let mut loop_body: Vec<u64> = (0..742).map(|i| 0x10_0000 + i * 13).collect();
+        loop_body.extend_from_slice(&[1u64; 9]);
+        let mut words = vec![77, 88];
+        for _ in 0..40 {
+            words.extend_from_slice(&loop_body);
+        }
+        words.extend_from_slice(&loop_body[..123]);
+
+        let section = encode_segments(&words);
+        assert_eq!(section, encode_segments(&words));
+        assert!(section.pool.len() <= loop_body.len() + 16);
+        load_section(section);
+        let decoded: Vec<u64> = (0..words.len()).map(|_| pop_word()).collect();
+        assert_eq!(decoded, words);
+        assert_exhausted();
+    }
+
+    #[test]
+    fn stream_bounds_reentrancy_and_pending_exhaustion() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        load(Vec::new());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _ = pop_words::<0>();
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            with_popped_slice::<1, ()>(0, |_| {});
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            with_popped_slice::<1, ()>(1usize << 61, |_| {});
+        }))
+        .is_err());
+
+        // Re-entrant access (`load` or `pop_word`) from inside a callback must panic.
+        load(vec![0xdead_beef, 0xcafe_babe]);
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            with_popped_slice::<1, ()>(1, |_| {
+                load(Vec::new());
+            });
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            with_popped_slice::<1, ()>(1, |_| {
+                let _ = pop_word();
+            });
+        }))
+        .is_err());
+        assert_exhausted();
+
+        // Pending repetition after consuming one full span must fail `assert_exhausted()`.
+        load_section(HintSection {
+            pool: vec![11, 22],
+            segments: vec![HintSegment {
+                start: 0,
+                len: 2,
+                reps: 2,
+            }],
+        });
+        assert_eq!(pop_words::<2>(), [11, 22]);
+        assert!(!is_exhausted());
+        assert!(catch_unwind(AssertUnwindSafe(assert_exhausted)).is_err());
+        assert_eq!(pop_words::<2>(), [11, 22]);
+        assert_exhausted();
+
+        // Pending next segment after consuming one full span must fail `assert_exhausted()`.
+        load_section(HintSection {
+            pool: vec![33, 44],
+            segments: vec![
+                HintSegment {
+                    start: 0,
+                    len: 2,
+                    reps: 1,
+                },
+                HintSegment {
+                    start: 0,
+                    len: 2,
+                    reps: 1,
+                },
+            ],
+        });
+        assert_eq!(pop_words::<2>(), [33, 44]);
+        assert!(!is_exhausted());
+        assert!(catch_unwind(AssertUnwindSafe(assert_exhausted)).is_err());
+        assert_eq!(pop_words::<2>(), [33, 44]);
+        assert_exhausted();
     }
 }
