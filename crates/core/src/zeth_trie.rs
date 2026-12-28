@@ -26,11 +26,12 @@ use crate::keccak_memo::{
     AlignedB256, LastRead, SlotMemo,
 };
 use crate::resolver::{
-    b256_from_le_words, post_root, words_eq, AccountRoot, WitnessResolver, EMPTY_ROOT_WORDS,
+    b256_from_le_words, decode_u256_fast_inner, post_root, words_eq, AccountRoot, WitnessResolver,
+    EMPTY_ROOT_WORDS,
 };
+use crate::walk::read_le_words_32_array;
 use alloc::vec::Vec;
 use alloy_primitives::{keccak256, map::B256IndexMap, Address, B256, KECCAK256_EMPTY, U256};
-use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_trie::{TrieAccount, EMPTY_ROOT_HASH};
 use core::cell::RefCell;
@@ -38,7 +39,6 @@ use reth_evm::revm::database::BundleAccount;
 use reth_trie_common::HashedPostState;
 use revm_bytecode::Bytecode;
 use tries::{StatelessTrie, StatelessTrieError, WitnessDbError};
-use zeth_mpt::le_words_32;
 
 const VERIFIED_SLOT_BIT: u64 = 1u64 << 63;
 
@@ -187,7 +187,8 @@ pub(crate) fn take_trie_index(fp: StateFingerprint) -> Option<TrieIndex> {
 struct StorageAnchor {
     live: u64,
     /// `0` = no hint, `1..VERIFIED_SLOT_BIT` = unverified 1-based slot hint,
-    /// `>= VERIFIED_SLOT_BIT` = verified `(slot + 1) | VERIFIED_SLOT_BIT`.
+    /// `VERIFIED_SLOT_BIT` = verified empty root,
+    /// `(slot + 1) | VERIFIED_SLOT_BIT` = verified resolved slot.
     slot_state: u64,
     key: [u64; 4],
     root: [u64; 4],
@@ -211,7 +212,7 @@ struct StorageAnchorMap {
 
 impl StorageAnchorMap {
     fn with_capacity(expected: usize) -> Self {
-        Self::with_slots(expected.next_power_of_two().max(64))
+        Self::with_slots((expected + (expected >> 1)).next_power_of_two().max(64))
     }
 
     fn with_slots(slots: usize) -> Self {
@@ -244,16 +245,15 @@ impl StorageAnchorMap {
     }
 
     #[inline]
-    fn insert(&mut self, key: [u64; 4], root: [u64; 4], hint_slot: u32) -> u64 {
+    fn insert(&mut self, key: [u64; 4], root: [u64; 4], init_slot_state: u64) -> u64 {
         let mask = self.entries.len() - 1;
         let mut i = self.bucket(&key);
         loop {
             let entry = &mut self.entries[i];
             if entry.live == 0 {
-                let slot_state = u64::from(hint_slot);
                 *entry = StorageAnchor {
                     live: 1,
-                    slot_state,
+                    slot_state: init_slot_state,
                     key,
                     root,
                 };
@@ -261,11 +261,11 @@ impl StorageAnchorMap {
                 if 10 * self.len > 7 * self.entries.len() {
                     self.grow();
                 }
-                return slot_state;
+                return init_slot_state;
             }
             if words_eq(&entry.key, &key) {
-                if entry.slot_state & VERIFIED_SLOT_BIT == 0 && hint_slot != 0 {
-                    entry.slot_state = u64::from(hint_slot);
+                if entry.slot_state & VERIFIED_SLOT_BIT == 0 && init_slot_state != 0 {
+                    entry.slot_state = init_slot_state;
                 }
                 return entry.slot_state;
             }
@@ -403,33 +403,324 @@ mod itertools_either {
     }
 }
 
+#[inline]
+fn decode_trie_account_fast_inner(bytes: &[u8]) -> Option<TrieAccount> {
+    let n = bytes.len();
+    if !(70..=110).contains(&n) || bytes[0] != 0xf8 || usize::from(bytes[1]) + 2 != n {
+        return None;
+    }
+    let (head, tail) = bytes.split_at(n - 66);
+    if tail[0] != 0xa0 || tail[33] != 0xa0 {
+        return None;
+    }
+    let rem = &head[2..];
+    let (&nb0, nrest) = rem.split_first()?;
+    let (nonce, bal_bytes) = if nb0 == 0x80 {
+        (0u64, nrest)
+    } else if nb0 > 0 && nb0 < 0x80 {
+        (u64::from(nb0), nrest)
+    } else if (0x81..=0x88).contains(&nb0) {
+        let nlen = (nb0 - 0x80) as usize;
+        let (nb, after) = nrest.split_at_checked(nlen)?;
+        let first = nb[0];
+        if first == 0 || (nlen == 1 && first < 0x80) {
+            return None;
+        }
+        let mut v = 0u64;
+        for &b in nb {
+            v = (v << 8) | u64::from(b);
+        }
+        (v, after)
+    } else {
+        return None;
+    };
+    let balance = decode_u256_fast_inner(bal_bytes)?;
+    let storage_root = B256::new(*tail[1..33].first_chunk::<32>()?);
+    let code_hash = B256::new(*tail[34..66].first_chunk::<32>()?);
+    Some(TrieAccount {
+        nonce,
+        balance,
+        storage_root,
+        code_hash,
+    })
+}
+
+#[inline]
+fn decode_trie_account_fast(bytes: &[u8]) -> alloy_rlp::Result<TrieAccount> {
+    decode_trie_account_fast_inner(bytes).ok_or(alloy_rlp::Error::Custom("invalid account rlp"))
+}
+
+#[inline]
+fn write_u256_rlp(dst: &mut [u8], value: U256) -> usize {
+    let limbs = *value.as_limbs();
+    if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+        let v = limbs[0];
+        if v == 0 {
+            dst[0] = 0x80;
+            return 1;
+        }
+        if v < 0x80 {
+            dst[0] = v as u8;
+            return 1;
+        }
+        let be = v.to_be_bytes();
+        let skip = (v.leading_zeros() >> 3) as usize;
+        let len = 8 - skip;
+        dst[0] = 0x80 + len as u8;
+        dst[1..=len].copy_from_slice(&be[skip..]);
+        return 1 + len;
+    }
+    let be = value.to_be_bytes::<32>();
+    let skip = value.leading_zeros() >> 3;
+    let len = 32 - skip;
+    dst[0] = 0x80 + len as u8;
+    dst[1..=len].copy_from_slice(&be[skip..]);
+    1 + len
+}
+
+#[inline]
+fn encode_nonzero_u256(value: U256, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 33];
+    let len = write_u256_rlp(&mut buf, value);
+    out.extend_from_slice(&buf[..len]);
+}
+
+#[inline]
+fn encode_trie_account(account: &TrieAccount, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 110];
+    buf[0] = 0xf8;
+    let mut pos = 2usize;
+    let n = account.nonce;
+    if n == 0 {
+        buf[pos] = 0x80;
+        pos += 1;
+    } else if n < 0x80 {
+        buf[pos] = n as u8;
+        pos += 1;
+    } else {
+        let be = n.to_be_bytes();
+        let skip = (n.leading_zeros() >> 3) as usize;
+        let len = 8 - skip;
+        buf[pos] = 0x80 + len as u8;
+        buf[pos + 1..pos + 1 + len].copy_from_slice(&be[skip..]);
+        pos += 1 + len;
+    }
+    pos += write_u256_rlp(&mut buf[pos..], account.balance);
+    buf[pos] = 0xa0;
+    buf[pos + 1..pos + 33].copy_from_slice(account.storage_root.as_slice());
+    pos += 33;
+    buf[pos] = 0xa0;
+    buf[pos + 1..pos + 33].copy_from_slice(account.code_hash.as_slice());
+    pos += 33;
+    buf[1] = (pos - 2) as u8;
+    out.extend_from_slice(&buf[..pos]);
+}
+
+#[inline]
+fn key_sort_prefix(key: &B256) -> u64 {
+    let Some(head) = key.0.first_chunk::<8>() else {
+        unreachable!("B256 has 32 bytes");
+    };
+    u64::from_be_bytes(*head)
+}
+
+#[inline]
+fn cmp_hashed_key<V>(a: &(u64, &B256, V), b: &(u64, &B256, V)) -> core::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1))
+}
+
+#[inline]
+fn insertion_sort_hashed<V: Copy>(slice: &mut [(u64, &B256, V)]) {
+    for i in 1..slice.len() {
+        let x = slice[i];
+        let mut j = i;
+        while j > 0 {
+            let prev = slice[j - 1];
+            if x.0 < prev.0 || (x.0 == prev.0 && x.1 < prev.1) {
+                slice[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        slice[j] = x;
+    }
+}
+
+fn sort_hashed_radix<'a, const B: usize, const SHIFT: u32, V: Copy>(
+    src: &mut Vec<(u64, &'a B256, V)>,
+    tmp: &mut Vec<(u64, &'a B256, V)>,
+) {
+    let n = src.len();
+    let mut counts = [0u32; B];
+    for &(prefix, _, _) in src.iter() {
+        counts[(prefix >> SHIFT) as usize] += 1;
+    }
+    let mut write_pos = [0u32; B];
+    let mut sum = 0u32;
+    for i in 0..B {
+        write_pos[i] = sum;
+        sum += counts[i];
+    }
+    if tmp.len() < n {
+        tmp.resize(n, src[0]);
+    } else {
+        tmp.truncate(n);
+    }
+    for &item in src.iter() {
+        let b = (item.0 >> SHIFT) as usize;
+        let pos = write_pos[b] as usize;
+        tmp[pos] = item;
+        write_pos[b] = (pos + 1) as u32;
+    }
+    let mut start = 0usize;
+    for &c in &counts {
+        let cnt = c as usize;
+        if cnt == 2 {
+            let a = tmp[start];
+            let b = tmp[start + 1];
+            if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) {
+                tmp[start] = b;
+                tmp[start + 1] = a;
+            }
+        } else if cnt > 2 {
+            let bucket = &mut tmp[start..start + cnt];
+            if cnt <= 16 {
+                insertion_sort_hashed(bucket);
+            } else {
+                bucket.sort_unstable_by(cmp_hashed_key);
+            }
+        }
+        start += cnt;
+    }
+    core::mem::swap(src, tmp);
+}
+
+fn sort_hashed_entries<'a, V: Copy>(
+    src: &mut Vec<(u64, &'a B256, V)>,
+    tmp: &mut Vec<(u64, &'a B256, V)>,
+) {
+    let n = src.len();
+    if n <= 1 {
+        return;
+    }
+    if n == 2 {
+        let a = src[0];
+        let b = src[1];
+        if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) {
+            src[0] = b;
+            src[1] = a;
+        }
+        return;
+    }
+    if n <= 16 {
+        insertion_sort_hashed(src);
+        return;
+    }
+    if n <= 80 {
+        sort_hashed_radix::<64, 58, V>(src, tmp);
+    } else if u32::try_from(n).is_ok() {
+        sort_hashed_radix::<256, 56, V>(src, tmp);
+    } else {
+        src.sort_unstable_by(cmp_hashed_key);
+    }
+}
+
 fn lookup_pre_storage_anchor(
     account_root_slot: Option<usize>,
     storage_roots: &StorageAnchorMap,
     resolver: &mut WitnessResolver,
     hashed_address: &B256,
 ) -> Result<([u64; 4], u64), StatelessTrieError> {
-    let key_words = le_words_32(hashed_address.as_slice());
+    let key_words = read_le_words_32_array(&hashed_address.0);
     if let Some(found) = storage_roots.get(&key_words) {
         return Ok(found);
     }
     let Some(root_slot) = account_root_slot else {
-        return Ok((EMPTY_ROOT_WORDS, 0));
+        return Ok((EMPTY_ROOT_WORDS, VERIFIED_SLOT_BIT));
     };
     let walked = resolver
         .walk_from_slot(root_slot, hashed_address)
         .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
     let Some((leaf_slot, range)) = walked else {
-        return Ok((EMPTY_ROOT_WORDS, 0));
+        return Ok((EMPTY_ROOT_WORDS, VERIFIED_SLOT_BIT));
     };
-    let account: TrieAccount = alloy_rlp::decode_exact(&resolver.entry(leaf_slot)[range])
+    let account = decode_trie_account_fast(&resolver.entry(leaf_slot)[range])
         .map_err(|_| StatelessTrieError::StatelessStateRootCalculationFailed)?;
-    let root = le_words_32(account.storage_root.as_slice());
+    let root = read_le_words_32_array(&account.storage_root.0);
     let hint = resolver.leaf_storage_root_hint(leaf_slot);
-    if hint != 0 && words_eq(&root, &EMPTY_ROOT_WORDS) {
-        return Err(StatelessTrieError::StatelessStateRootCalculationFailed);
+    if words_eq(&root, &EMPTY_ROOT_WORDS) {
+        if hint != 0 {
+            return Err(StatelessTrieError::StatelessStateRootCalculationFailed);
+        }
+        return Ok((root, VERIFIED_SLOT_BIT));
     }
     Ok((root, u64::from(hint)))
+}
+
+impl SparseState {
+    #[cold]
+    #[inline(never)]
+    fn resolve_storage_root_slow(
+        &self,
+        address: Address,
+        words: [u64; 3],
+    ) -> Result<Option<usize>, WitnessDbError> {
+        let (root, slot_state, hashed_words) = {
+            let last = self.last_read.borrow();
+            if words_eq(&last.address, &words) {
+                (last.root, last.root_slot, last.hashed)
+            } else {
+                drop(last);
+                let hashed = hash_address_words(words, &self.address_hashes);
+                let hashed_words = hashed.words();
+                let (root, slot_state) = self
+                    .storage_roots
+                    .borrow()
+                    .get(&hashed_words)
+                    .ok_or_else(|| {
+                        WitnessDbError::TrieWitness(alloc::format!(
+                            "storage anchor missing for {address}"
+                        ))
+                    })?;
+                *self.last_read.borrow_mut() = LastRead {
+                    root,
+                    root_slot: slot_state,
+                    hashed: hashed_words,
+                    address: words,
+                };
+                (root, slot_state, hashed_words)
+            }
+        };
+
+        if slot_state & VERIFIED_SLOT_BIT != 0 {
+            let raw = (slot_state & !VERIFIED_SLOT_BIT) as usize;
+            return Ok(if raw == 0 { None } else { Some(raw - 1) });
+        }
+        if words_eq(&root, &EMPTY_ROOT_WORDS) {
+            self.storage_roots
+                .borrow_mut()
+                .set_verified_slot(&hashed_words, VERIFIED_SLOT_BIT);
+            let mut last = self.last_read.borrow_mut();
+            if words_eq(&last.address, &words) {
+                last.root_slot = VERIFIED_SLOT_BIT;
+            }
+            return Ok(None);
+        }
+        let verified_slot = self
+            .resolver
+            .borrow_mut()
+            .resolve_storage_root(slot_state as u32, root)?;
+        let verified_state = (verified_slot as u64 + 1) | VERIFIED_SLOT_BIT;
+        self.storage_roots
+            .borrow_mut()
+            .set_verified_slot(&hashed_words, verified_state);
+        let mut last = self.last_read.borrow_mut();
+        if words_eq(&last.address, &words) {
+            last.root_slot = verified_state;
+        }
+        Ok(Some(verified_slot))
+    }
 }
 
 impl StatelessTrie for SparseState {
@@ -483,24 +774,28 @@ impl StatelessTrie for SparseState {
             match resolver.walk_from_slot(root_slot, &hashed_address.0)? {
                 None => return Ok(None),
                 Some((leaf_slot, range)) => {
-                    let account: TrieAccount =
-                        alloy_rlp::decode_exact(&resolver.entry(leaf_slot)[range])?;
+                    let account = decode_trie_account_fast(&resolver.entry(leaf_slot)[range])?;
                     let hint = resolver.leaf_storage_root_hint(leaf_slot);
                     (account, hint)
                 }
             }
         };
-        let root = le_words_32(account.storage_root.as_slice());
-        if hint_slot != 0 && words_eq(&root, &EMPTY_ROOT_WORDS) {
-            return Err(WitnessDbError::TrieWitness(alloc::format!(
-                "unexpected storage hint {hint_slot} for empty storage root"
-            )));
-        }
+        let root = read_le_words_32_array(&account.storage_root.0);
+        let init_slot_state = if words_eq(&root, &EMPTY_ROOT_WORDS) {
+            if hint_slot != 0 {
+                return Err(WitnessDbError::TrieWitness(alloc::format!(
+                    "unexpected storage hint {hint_slot} for empty storage root"
+                )));
+            }
+            VERIFIED_SLOT_BIT
+        } else {
+            u64::from(hint_slot)
+        };
         let hashed_words = hashed_address.words();
-        let slot_state = self
-            .storage_roots
-            .borrow_mut()
-            .insert(hashed_words, root, hint_slot);
+        let slot_state =
+            self.storage_roots
+                .borrow_mut()
+                .insert(hashed_words, root, init_slot_state);
         *self.last_read.borrow_mut() = LastRead {
             root,
             root_slot: slot_state,
@@ -512,52 +807,25 @@ impl StatelessTrie for SparseState {
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, WitnessDbError> {
         let words = address_words(&address);
-        let cached = {
+        let fast_state = {
             let last = self.last_read.borrow();
-            words_eq(&last.address, &words).then_some((last.root, last.root_slot, last.hashed))
+            if words_eq(&last.address, &words) {
+                last.root_slot
+            } else {
+                0
+            }
         };
-        let (root, slot_state, hashed_words) = if let Some(cached) = cached {
-            cached
-        } else {
-            let hashed = hash_address_words(words, &self.address_hashes);
-            let hashed_words = hashed.words();
-            let (root, slot_state) =
-                self.storage_roots
-                    .borrow()
-                    .get(&hashed_words)
-                    .ok_or_else(|| {
-                        WitnessDbError::TrieWitness(alloc::format!(
-                            "storage anchor missing for {address}"
-                        ))
-                    })?;
-            *self.last_read.borrow_mut() = LastRead {
-                root,
-                root_slot: slot_state,
-                hashed: hashed_words,
-                address: words,
-            };
-            (root, slot_state, hashed_words)
-        };
-
-        let root_slot = if slot_state & VERIFIED_SLOT_BIT != 0 {
-            (slot_state & !VERIFIED_SLOT_BIT) as usize - 1
-        } else {
-            if words_eq(&root, &EMPTY_ROOT_WORDS) {
+        let root_slot = if fast_state & VERIFIED_SLOT_BIT != 0 {
+            let raw = (fast_state & !VERIFIED_SLOT_BIT) as usize;
+            if raw == 0 {
                 return Ok(U256::ZERO);
             }
-            let verified_slot = self
-                .resolver
-                .borrow_mut()
-                .resolve_storage_root(slot_state as u32, root)?;
-            let verified_state = (verified_slot as u64 + 1) | VERIFIED_SLOT_BIT;
-            self.storage_roots
-                .borrow_mut()
-                .set_verified_slot(&hashed_words, verified_state);
-            let mut last = self.last_read.borrow_mut();
-            if words_eq(&last.address, &words) {
-                last.root_slot = verified_state;
-            }
-            verified_slot
+            raw - 1
+        } else {
+            let Some(slot) = self.resolve_storage_root_slow(address, words)? else {
+                return Ok(U256::ZERO);
+            };
+            slot
         };
 
         let key = hash_slot(slot, &self.slot_hashes);
@@ -594,16 +862,25 @@ impl StatelessTrie for SparseState {
         let mut scratch = post_root::AlignedBuf::new();
         // `state.accounts` is a hash map: sorting keeps advice reads on legacy
         // inputs deterministic and provides the sorted order `compute_post_root` requires.
-        let mut accounts: Vec<_> = state.accounts.iter().collect();
-        accounts.sort_unstable_by_key(|(hashed_address, _)| **hashed_address);
+        let mut accounts: Vec<(u64, &B256, _)> = state
+            .accounts
+            .iter()
+            .map(|(hashed_address, account)| {
+                (key_sort_prefix(hashed_address), hashed_address, account)
+            })
+            .collect();
+        let mut accounts_tmp = Vec::new();
+        sort_hashed_entries(&mut accounts, &mut accounts_tmp);
+        drop(accounts_tmp);
 
         let mut account_buf = Vec::with_capacity(accounts.len().saturating_mul(110));
         let mut account_updates = Vec::with_capacity(accounts.len());
         let mut slot_buf = Vec::new();
         let mut slot_updates = Vec::new();
-        let mut slots_scratch = Vec::new();
+        let mut slots_scratch: Vec<(u64, &B256, &U256)> = Vec::new();
+        let mut slots_tmp: Vec<(u64, &B256, &U256)> = Vec::new();
 
-        for (hashed_address, account) in accounts {
+        for (_, hashed_address, account) in accounts {
             let Some(account) = account else {
                 account_updates.push(post_root::Update {
                     key: *hashed_address,
@@ -646,7 +923,12 @@ impl StatelessTrie for SparseState {
                                 hashed_address,
                             )?;
                             if slot_state & VERIFIED_SLOT_BIT != 0 {
-                                Some((slot_state & !VERIFIED_SLOT_BIT) as usize - 1)
+                                let raw = (slot_state & !VERIFIED_SLOT_BIT) as usize;
+                                if raw == 0 {
+                                    None
+                                } else {
+                                    Some(raw - 1)
+                                }
                             } else if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
                                 None
                             } else {
@@ -661,28 +943,31 @@ impl StatelessTrie for SparseState {
                         };
 
                         slots_scratch.clear();
-                        slots_scratch.extend(storage.storage.iter().map(|(&k, &v)| (k, v)));
-                        if slots_scratch.len() > 1 {
-                            slots_scratch.sort_unstable_by_key(|(k, _)| *k);
-                        }
+                        slots_scratch.extend(
+                            storage
+                                .storage
+                                .iter()
+                                .map(|(k, v)| (key_sort_prefix(k), k, v)),
+                        );
+                        sort_hashed_entries(&mut slots_scratch, &mut slots_tmp);
 
                         slot_buf.clear();
                         slot_updates.clear();
                         slot_updates.reserve(slots_scratch.len());
                         slot_buf.reserve(slots_scratch.len().saturating_mul(33));
 
-                        for &(hashed_key, value) in &slots_scratch {
+                        for &(_, hashed_key, value) in &slots_scratch {
                             if value.is_zero() {
                                 slot_updates.push(post_root::Update {
-                                    key: hashed_key,
+                                    key: *hashed_key,
                                     value: None,
                                 });
                             } else {
                                 let start = slot_buf.len() as u32;
-                                value.encode(&mut slot_buf);
+                                encode_nonzero_u256(*value, &mut slot_buf);
                                 let end = slot_buf.len() as u32;
                                 slot_updates.push(post_root::Update {
-                                    key: hashed_key,
+                                    key: *hashed_key,
                                     value: Some((start, end)),
                                 });
                             }
@@ -702,7 +987,7 @@ impl StatelessTrie for SparseState {
                 code_hash: account.bytecode_hash.unwrap_or(KECCAK256_EMPTY),
             };
             let start = account_buf.len() as u32;
-            trie_account.encode(&mut account_buf);
+            encode_trie_account(&trie_account, &mut account_buf);
             let end = account_buf.len() as u32;
             account_updates.push(post_root::Update {
                 key: *hashed_address,
@@ -737,6 +1022,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::vec;
     use alloy_primitives::{map::B256Map, Bytes};
+    use alloy_rlp::Encodable;
     use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles};
     use reth_primitives_traits::Account;
     use reth_trie_common::HashedStorage;
@@ -1391,6 +1677,105 @@ mod tests {
             let (state2, _) = SparseState::new(&w2, root).unwrap();
             assert_eq!(state2.account(addr).unwrap(), Some(acct));
             assert!(state2.storage(addr, slot).is_err());
+        }
+    }
+
+    #[test]
+    fn fast_account_and_u256_rlp_match_alloy() {
+        let nonces = [0u64, 1, 0x7f, 0x80, 0xff, 0x100, u64::MAX];
+        let balances = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(0x7fu64),
+            U256::from(0x80u64),
+            U256::from(u64::MAX),
+            U256::from_limbs([0, 1, 0, 0]),
+            U256::MAX,
+        ];
+        for nonce in nonces {
+            for balance in balances {
+                if !balance.is_zero() {
+                    let mut fast_u256 = Vec::new();
+                    encode_nonzero_u256(balance, &mut fast_u256);
+                    assert_eq!(fast_u256, alloy_rlp::encode(balance));
+                }
+                let acct = TrieAccount {
+                    nonce,
+                    balance,
+                    storage_root: B256::repeat_byte(0xaa),
+                    code_hash: B256::repeat_byte(0xbb),
+                };
+                let expected = encode_account(&acct);
+                let mut fast_enc = Vec::new();
+                encode_trie_account(&acct, &mut fast_enc);
+                assert_eq!(fast_enc, expected);
+                assert_eq!(decode_trie_account_fast(&expected), Ok(acct));
+            }
+        }
+        let valid = encode_account(&TrieAccount {
+            nonce: 1,
+            balance: U256::from(2u64),
+            storage_root: EMPTY_ROOT_HASH,
+            code_hash: KECCAK256_EMPTY,
+        });
+        let with_nonce = |nonce_bytes: &[u8]| {
+            let mut out = Vec::with_capacity(valid.len() - 1 + nonce_bytes.len());
+            out.push(0xf8);
+            out.push((valid.len() - 3 + nonce_bytes.len()) as u8);
+            out.extend_from_slice(nonce_bytes);
+            out.extend_from_slice(&valid[3..]);
+            out
+        };
+        let mut non_canon_nonce = valid.clone();
+        non_canon_nonce[2] = 0x00;
+        let non_canon_short_nonce = with_nonce(&[0x81, 0x01]);
+        let leading_zero_nonce = with_nonce(&[0x82, 0x00, 0x80]);
+        let overlong_nonce = with_nonce(&[0x89, 0x01, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut non_canon_bal = valid.clone();
+        non_canon_bal[3] = 0x00;
+        let mut bad_storage_tag = valid.clone();
+        bad_storage_tag[4] = 0x9f;
+        let mut bad_code_tag = valid.clone();
+        bad_code_tag[valid.len() - 33] = 0x9f;
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        for bad in [
+            &non_canon_nonce,
+            &non_canon_short_nonce,
+            &leading_zero_nonce,
+            &overlong_nonce,
+            &non_canon_bal,
+            &bad_storage_tag,
+            &bad_code_tag,
+            &trailing,
+        ] {
+            assert!(alloy_rlp::decode_exact::<TrieAccount>(bad).is_err());
+            assert!(decode_trie_account_fast(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn sort_hashed_entries_matches_std_sort_across_regimes() {
+        let keys: Vec<B256> = (0..300usize)
+            .map(|i| {
+                let mut k = keccak256((i as u64).to_le_bytes());
+                if i % 5 == 0 {
+                    k.0[..8].copy_from_slice(&[0x42; 8]);
+                }
+                k
+            })
+            .collect();
+        let mut tmp = Vec::new();
+        for n in [0usize, 1, 2, 16, 17, 64, 80, 81, 300, 40, 200] {
+            let mut got: Vec<(u64, &B256, usize)> = keys[..n]
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (key_sort_prefix(k), k, i))
+                .collect();
+            let mut want = got.clone();
+            sort_hashed_entries(&mut got, &mut tmp);
+            want.sort_unstable_by(|a, b| a.1.cmp(b.1));
+            assert_eq!(got, want, "mismatch for n={n}");
         }
     }
 }

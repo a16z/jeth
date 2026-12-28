@@ -13,11 +13,12 @@
     clippy::inline_always,
     reason = "Guest trie decoding keeps its byte cursor in registers."
 )]
+use crate::resolver::{HASH_VALID_BIT, KIND_LEAF, KIND_PLAIN_BRANCH, KIND_SHIFT, PLAIN_OFF3_BIT};
 use alloy_primitives::{B256, U256};
 use alloy_rlp::{Error, Result, EMPTY_STRING_CODE};
 use alloy_trie::Nibbles;
 use core::ops::Range;
-use zeth_mpt::{decode_header, le_words_32};
+use zeth_mpt::decode_header;
 
 pub(crate) const DIGEST_ITEM_PREFIX: u8 = EMPTY_STRING_CODE + 32;
 pub(crate) const DIGEST_ITEM_LENGTH: usize = 33;
@@ -117,8 +118,27 @@ pub(crate) fn key_nibble(key: &B256, d: usize) -> u8 {
 }
 
 #[inline(always)]
+pub(crate) fn read_le_words_32_array(bytes: &[u8; 32]) -> [u64; 4] {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    [
+        u64::from_le_bytes(chunks[0]),
+        u64::from_le_bytes(chunks[1]),
+        u64::from_le_bytes(chunks[2]),
+        u64::from_le_bytes(chunks[3]),
+    ]
+}
+
+#[inline(always)]
+pub(crate) fn read_le_words_32(bytes: &[u8]) -> [u64; 4] {
+    let Some(arr) = bytes.first_chunk::<32>() else {
+        unreachable!("32-byte digest slice in bounds");
+    };
+    read_le_words_32_array(arr)
+}
+
+#[inline(always)]
 pub(crate) fn nibbles_from_b256_slice(bytes: &[u8]) -> Nibbles {
-    let w = le_words_32(bytes);
+    let w = read_le_words_32(bytes);
     let mut n = Nibbles::unpack_array(&[0; 32]);
     *n.as_mut_uint_unchecked() = U256::from_limbs([
         w[3].swap_bytes(),
@@ -304,158 +324,322 @@ fn validate_at(r: &mut &[u8]) -> Result<NodeKind> {
     }
 }
 
+#[inline(always)]
+fn read_u64_le(s: &[u8]) -> u64 {
+    let Some(arr) = s.first_chunk::<8>() else {
+        unreachable!("8-byte slice in bounds");
+    };
+    u64::from_le_bytes(*arr)
+}
+
+#[inline(always)]
+fn all_0x80(p: &[u8]) -> bool {
+    const E8: u64 = 0x8080_8080_8080_8080;
+    const E4: u32 = 0x8080_8080;
+    const E2: u16 = 0x8080;
+    let n = p.len();
+    debug_assert!(n <= 16);
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        return p[0] == EMPTY_STRING_CODE;
+    }
+    if n < 4 {
+        let (Some(lo), Some(hi)) = (p.first_chunk::<2>(), p.last_chunk::<2>()) else {
+            unreachable!("2-byte slice in bounds");
+        };
+        return ((u16::from_le_bytes(*lo) ^ E2) | (u16::from_le_bytes(*hi) ^ E2)) == 0;
+    }
+    if n < 8 {
+        let (Some(lo), Some(hi)) = (p.first_chunk::<4>(), p.last_chunk::<4>()) else {
+            unreachable!("4-byte slice in bounds");
+        };
+        return ((u32::from_le_bytes(*lo) ^ E4) | (u32::from_le_bytes(*hi) ^ E4)) == 0;
+    }
+    let (Some(lo), Some(hi)) = (p.first_chunk::<8>(), p.last_chunk::<8>()) else {
+        unreachable!("8-byte slice in bounds");
+    };
+    ((u64::from_le_bytes(*lo) ^ E8) | (u64::from_le_bytes(*hi) ^ E8)) == 0
+}
+
 /// Fast-path parser for plain branch nodes (16 children each `0x80` or
-/// `0xa0 ++ digest`, empty 17th item). Returns `(payload_off, present_mask)`.
+/// `0xa0 ++ digest`, empty 17th item). Returns the encoded `node_info`
+/// descriptor, or `0` when `bytes` is not a canonical plain branch.
+#[inline(never)]
+pub(crate) fn parse_plain_branch_info(bytes: &[u8]) -> u64 {
+    const FULL_INFO: u64 =
+        (KIND_PLAIN_BRANCH << KIND_SHIFT) | PLAIN_OFF3_BIT | HASH_VALID_BIT | (0xffffu64 << 16);
+    const FULL_HEAD: u32 = u32::from_le_bytes([0xf9, 0x02, 0x11, DIGEST_ITEM_PREFIX]);
+    const LONG_PREFIX: u16 = u16::from_le_bytes([0xf9, 0x01]);
+    const E8: u64 = 0x8080_8080_8080_8080;
+    const DIFF_DIGEST: u64 = (DIGEST_ITEM_PREFIX ^ EMPTY_STRING_CODE) as u64;
+
+    let len = bytes.len();
+    if let Ok(b) = <&[u8; 532]>::try_from(bytes) {
+        if u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != FULL_HEAD || b[531] != EMPTY_STRING_CODE
+        {
+            return 0;
+        }
+        if b[36] == DIGEST_ITEM_PREFIX
+            && b[69] == DIGEST_ITEM_PREFIX
+            && b[102] == DIGEST_ITEM_PREFIX
+            && b[135] == DIGEST_ITEM_PREFIX
+            && b[168] == DIGEST_ITEM_PREFIX
+            && b[201] == DIGEST_ITEM_PREFIX
+            && b[234] == DIGEST_ITEM_PREFIX
+            && b[267] == DIGEST_ITEM_PREFIX
+            && b[300] == DIGEST_ITEM_PREFIX
+            && b[333] == DIGEST_ITEM_PREFIX
+            && b[366] == DIGEST_ITEM_PREFIX
+            && b[399] == DIGEST_ITEM_PREFIX
+            && b[432] == DIGEST_ITEM_PREFIX
+            && b[465] == DIGEST_ITEM_PREFIX
+            && b[498] == DIGEST_ITEM_PREFIX
+        {
+            return FULL_INFO;
+        }
+        return 0;
+    }
+    if !(83..=500).contains(&len) || bytes[len - 1] != EMPTY_STRING_CODE {
+        return 0;
+    }
+    let (payload_off, plen, off_bit) = if len <= 243 {
+        let plen = len - 2;
+        if (plen & 31) != 17
+            || u16::from_le_bytes([bytes[0], bytes[1]]) != u16::from_le_bytes([0xf8, plen as u8])
+        {
+            return 0;
+        }
+        (2usize, plen, 0u64)
+    } else {
+        if len < 276 {
+            return 0;
+        }
+        let plen = len - 3;
+        if (plen & 31) != 17
+            || u16::from_le_bytes([bytes[0], bytes[1]]) != LONG_PREFIX
+            || bytes[2] != (plen - 256) as u8
+        {
+            return 0;
+        }
+        (3usize, plen, PLAIN_OFF3_BIT)
+    };
+
+    let mut rem_k = (plen - 17) >> 5;
+    let mut rem_empty = 16 - rem_k;
+    let mut p = &bytes[payload_off..len - 1];
+    let mut mask = 0u32;
+    let mut bit = 1u32;
+    loop {
+        if p.len() < DIGEST_ITEM_LENGTH {
+            return 0;
+        }
+        let b0 = p[0];
+        if b0 == DIGEST_ITEM_PREFIX {
+            mask |= bit;
+            bit <<= 1;
+            p = &p[DIGEST_ITEM_LENGTH..];
+            rem_k -= 1;
+            if rem_k == 0 {
+                break;
+            }
+            continue;
+        }
+        if b0 != EMPTY_STRING_CODE || rem_empty == 0 {
+            return 0;
+        }
+        let b1 = p[1];
+        if b1 == DIGEST_ITEM_PREFIX {
+            rem_empty -= 1;
+            mask |= bit << 1;
+            bit <<= 2;
+            let Some(rest) = p.get(1 + DIGEST_ITEM_LENGTH..) else {
+                return 0;
+            };
+            p = rest;
+            rem_k -= 1;
+            if rem_k == 0 {
+                break;
+            }
+            continue;
+        }
+        if b1 != EMPTY_STRING_CODE || rem_empty < 2 {
+            return 0;
+        }
+        let mut x = read_u64_le(&p[2..]) ^ E8;
+        if (x & 0xff) == DIFF_DIGEST {
+            rem_empty -= 2;
+            mask |= bit << 2;
+            bit <<= 3;
+            let Some(rest) = p.get(2 + DIGEST_ITEM_LENGTH..) else {
+                return 0;
+            };
+            p = rest;
+            rem_k -= 1;
+            if rem_k == 0 {
+                break;
+            }
+            continue;
+        }
+        if (x & 0xffff) == (DIFF_DIGEST << 8) {
+            if rem_empty < 3 {
+                return 0;
+            }
+            rem_empty -= 3;
+            mask |= bit << 3;
+            bit <<= 4;
+            let Some(rest) = p.get(3 + DIGEST_ITEM_LENGTH..) else {
+                return 0;
+            };
+            p = rest;
+            rem_k -= 1;
+            if rem_k == 0 {
+                break;
+            }
+            continue;
+        }
+        if (x & 0xffff) != 0 {
+            return 0;
+        }
+        if x == 0 {
+            if rem_empty < 10 {
+                return 0;
+            }
+            rem_empty -= 10;
+            bit <<= 10;
+            p = &p[10..];
+            continue;
+        }
+        x >>= 16;
+        let mut run = 4usize;
+        while (x as u8) == 0 {
+            x >>= 8;
+            run += 1;
+        }
+        if (x & 0xff) != DIFF_DIGEST || run > rem_empty {
+            return 0;
+        }
+        rem_empty -= run;
+        bit <<= run;
+        mask |= bit;
+        bit <<= 1;
+        let Some(rest) = p.get(run + DIGEST_ITEM_LENGTH..) else {
+            return 0;
+        };
+        p = rest;
+        rem_k -= 1;
+        if rem_k == 0 {
+            break;
+        }
+    }
+    if !all_0x80(p) {
+        return 0;
+    }
+    (KIND_PLAIN_BRANCH << KIND_SHIFT) | off_bit | HASH_VALID_BIT | (u64::from(mask) << 16)
+}
+
+#[cfg(any(feature = "std", test))]
 #[inline]
 pub(crate) fn parse_plain_branch_fast(bytes: &[u8]) -> Option<(u8, u16)> {
-    let len = bytes.len();
-    if len == 532 {
-        if bytes[0] != 0xf9
-            || bytes[1] != 0x02
-            || bytes[2] != 0x11
-            || bytes[531] != EMPTY_STRING_CODE
-        {
-            return None;
-        }
-        // `(b0 & ... & b15) == 0xa0 && (b0 | ... | b15) == 0xa0` iff every `bi == 0xa0`.
-        let mut and_all = 0xffu8;
-        let mut or_all = 0u8;
-        let mut i = 0usize;
-        while i < 16 {
-            let b = bytes[3 + i * DIGEST_ITEM_LENGTH];
-            and_all &= b;
-            or_all |= b;
-            i += 1;
-        }
-        if and_all == DIGEST_ITEM_PREFIX && or_all == DIGEST_ITEM_PREFIX {
-            return Some((3, 0xffff));
-        }
+    let info = parse_plain_branch_info(bytes);
+    if info == 0 {
         return None;
     }
-    if !(83..=531).contains(&len) {
-        return None;
-    }
-    let (payload_off, plen) = match bytes[0] {
-        0xf9 => {
-            let plen = ((bytes[1] as usize) << 8) | (bytes[2] as usize);
-            if plen < 256 || plen + 3 != len {
-                return None;
-            }
-            (3usize, plen)
-        }
-        0xf8 => {
-            let plen = bytes[1] as usize;
-            if plen < 81 || plen + 2 != len {
-                return None;
-            }
-            (2usize, plen)
-        }
-        _ => return None,
-    };
-    if (plen & 31) != 17 {
-        return None;
-    }
-    let limit = len - 1;
-    if bytes[limit] != EMPTY_STRING_CODE {
-        return None;
-    }
-    let mut off = payload_off;
-    let mut mask = 0u16;
-    let mut nib = 0u32;
-    while nib < 16 {
-        if off >= limit {
-            return None;
-        }
-        // `0x80 ^ 0x80 == 0` (stride 1), `0xa0 ^ 0x80 == 32` (stride 33).
-        let d = (bytes[off] ^ EMPTY_STRING_CODE) as usize;
-        if (d & !0x20) != 0 {
-            return None;
-        }
-        off += 1 + d;
-        mask = (mask >> 1) | ((d as u16) << 10);
-        nib += 1;
-    }
-    if off == limit && (mask & mask.wrapping_sub(1)) != 0 {
-        Some((payload_off as u8, mask))
-    } else {
-        None
-    }
+    let payload_off = 2 + (((info >> 61) & 1) as u8);
+    let present_mask = ((info >> 16) & 0xffff) as u16;
+    Some((payload_off, present_mask))
 }
 
 /// Fast-path parser for canonical leaf nodes (`[compact_path, value]`, total
-/// length `<= 257`). Returns `(path_off, path_len, val_off)`.
-#[inline]
-pub(crate) fn parse_leaf_fast(bytes: &[u8]) -> Option<(u8, u8, u16)> {
+/// length `<= 257`). Returns the encoded `node_info` descriptor, or `0`.
+#[inline(never)]
+pub(crate) fn parse_leaf_info(bytes: &[u8]) -> u64 {
     let len = bytes.len();
     if len < 3 {
-        return None;
+        return 0;
     }
     let b0 = bytes[0];
     let payload_off = if (0xc0..=0xf7).contains(&b0) {
         if (b0 - 0xc0) as usize + 1 != len {
-            return None;
+            return 0;
         }
         1usize
     } else if b0 == 0xf8 {
         let plen = bytes[1] as usize;
         if plen < 56 || plen + 2 != len {
-            return None;
+            return 0;
         }
         2usize
     } else {
-        return None;
+        return 0;
     };
 
     let pb = bytes[payload_off];
-    let (path_off, path_len, next) = if pb == 0x20 || (0x30..0x40).contains(&pb) {
-        (payload_off, 1usize, payload_off + 1)
-    } else if (0x82..=0xa1).contains(&pb) {
+    let (path_off, path_len, next) = if (0x82..=0xa1).contains(&pb) {
         let plen = (pb - EMPTY_STRING_CODE) as usize;
         let poff = payload_off + 1;
         let end = poff + plen;
         if end >= len {
-            return None;
+            return 0;
         }
         let first = bytes[poff];
         if !(first == 0x20 || ((first >> 4) == 3 && plen <= 32)) {
-            return None;
+            return 0;
         }
         (poff, plen, end)
+    } else if pb == 0x20 || (0x30..0x40).contains(&pb) {
+        (payload_off, 1usize, payload_off + 1)
     } else {
-        return None;
+        return 0;
     };
-    if next >= len {
-        return None;
-    }
 
     let vb = bytes[next];
     let val_off = if vb < EMPTY_STRING_CODE {
         if next + 1 != len {
-            return None;
+            return 0;
         }
         next
     } else if vb <= 0xb7 {
         let vlen = (vb - EMPTY_STRING_CODE) as usize;
         let voff = next + 1;
         if voff + vlen != len || (vlen == 1 && bytes[voff] < EMPTY_STRING_CODE) {
-            return None;
+            return 0;
         }
         voff
     } else if vb == 0xb8 {
         if next + 1 >= len {
-            return None;
+            return 0;
         }
         let vlen = bytes[next + 1] as usize;
         let voff = next + 2;
         if vlen < 56 || voff + vlen != len {
-            return None;
+            return 0;
         }
         voff
     } else {
-        return None;
+        return 0;
     };
 
-    Some((path_off as u8, path_len as u8, val_off as u16))
+    (KIND_LEAF << KIND_SHIFT)
+        | HASH_VALID_BIT
+        | ((path_off as u64) << 24)
+        | ((path_len as u64) << 16)
+        | (val_off as u64)
+}
+
+#[cfg(any(feature = "std", test))]
+#[inline]
+pub(crate) fn parse_leaf_fast(bytes: &[u8]) -> Option<(u8, u8, u16)> {
+    let info = parse_leaf_info(bytes);
+    if info == 0 {
+        return None;
+    }
+    Some((
+        ((info >> 24) & 0x3f) as u8,
+        ((info >> 16) & 0xff) as u8,
+        (info & 0xffff) as u16,
+    ))
 }
 
 #[cold]
@@ -645,6 +829,76 @@ pub(crate) fn compact_path_nibble_len(compact: &[u8]) -> usize {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    debug_assert_eq!(len, b.len());
+    if len >= 8 {
+        let mut off = 0;
+        while off + 8 < len {
+            if read_u64_le(&a[off..]) != read_u64_le(&b[off..]) {
+                return false;
+            }
+            off += 8;
+        }
+        let tail = len - 8;
+        return read_u64_le(&a[tail..]) == read_u64_le(&b[tail..]);
+    }
+    if len >= 4 {
+        let tail = len - 4;
+        return u32::from_le_bytes([a[0], a[1], a[2], a[3]])
+            == u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            && u32::from_le_bytes([a[tail], a[tail + 1], a[tail + 2], a[tail + 3]])
+                == u32::from_le_bytes([b[tail], b[tail + 1], b[tail + 2], b[tail + 3]]);
+    }
+    if len >= 2 {
+        let tail = len - 2;
+        return u16::from_le_bytes([a[0], a[1]]) == u16::from_le_bytes([b[0], b[1]])
+            && u16::from_le_bytes([a[tail], a[tail + 1]])
+                == u16::from_le_bytes([b[tail], b[tail + 1]]);
+    }
+    len == 0 || a[0] == b[0]
+}
+
+/// Compare a validated HP leaf path against the remaining nibbles of `key`
+/// starting at `depth` (exact exhaustion: `plen == 64 - depth`).
+#[inline(always)]
+pub(crate) fn match_leaf_path(compact: &[u8], key: &B256, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let start = (depth + 1) >> 1;
+    if compact.len() != 33 - start {
+        return false;
+    }
+    let b0 = compact[0];
+    if usize::from((b0 >> 4) & 1) != (depth & 1) {
+        return false;
+    }
+    if (depth & 1) != 0 && (b0 & 0xf) != (key[depth >> 1] & 0xf) {
+        return false;
+    }
+    let body = &compact[1..];
+    let n = body.len();
+    if n >= 24 {
+        let kslice = &key.0[32 - n..];
+        if read_u64_le(body) != read_u64_le(kslice) {
+            return false;
+        }
+        let Some(btail) = body.last_chunk::<24>() else {
+            unreachable!("n >= 24 checked above");
+        };
+        let (bc, _) = btail.as_chunks::<8>();
+        let (kc, _) = key.0.as_chunks::<8>();
+        let diff = (u64::from_le_bytes(bc[0]) ^ u64::from_le_bytes(kc[1]))
+            | (u64::from_le_bytes(bc[1]) ^ u64::from_le_bytes(kc[2]))
+            | (u64::from_le_bytes(bc[2]) ^ u64::from_le_bytes(kc[3]));
+        return diff == 0;
+    }
+    bytes_eq_short(body, &key.0[start..32])
+}
+
 /// Compare the compact HP path at `compact` against key nibbles starting at
 /// `depth`. Returns the nibble count on a full prefix match, `None` on any
 /// divergence or if fewer than `plen` key nibbles remain.
@@ -655,9 +909,12 @@ pub(crate) fn match_path(
     depth: usize,
     require_exhaust: bool,
 ) -> Option<usize> {
+    if require_exhaust {
+        return match_leaf_path(compact, key, depth).then(|| 64 - depth);
+    }
     let odd = compact[0] >> 4 & 1 == 1;
     let plen = compact_path_nibble_len(compact);
-    if plen > 64 - depth || (require_exhaust && plen != 64 - depth) {
+    if plen > 64 - depth {
         return None;
     }
     let mut d = depth;
@@ -669,7 +926,7 @@ pub(crate) fn match_path(
     }
     let body = &compact[1..];
     if d & 1 == 0 {
-        if body != &key[d / 2..d / 2 + body.len()] {
+        if !bytes_eq_short(body, &key[d / 2..d / 2 + body.len()]) {
             return None;
         }
     } else {
