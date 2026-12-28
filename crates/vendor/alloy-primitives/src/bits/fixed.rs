@@ -15,7 +15,6 @@ use hex::FromHex;
 #[derive(
     Clone,
     Copy,
-    PartialEq,
     Eq,
     PartialOrd,
     Ord,
@@ -36,6 +35,48 @@ use hex::FromHex;
 pub struct FixedBytes<const N: usize>(#[into_iterator(owned, ref, ref_mut)] pub [u8; N]);
 
 crate::impl_fb_traits!(FixedBytes<N>, N, const);
+
+impl<const N: usize> PartialEq for FixedBytes<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.0.as_ptr();
+        let b = other.0.as_ptr();
+        // SAFETY: each arm checks `N` before reading `N` bytes from `self.0` and `other.0`.
+        unsafe {
+            match N {
+                4 => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
+                8 => a.cast::<u64>().read_unaligned() == b.cast::<u64>().read_unaligned(),
+                16 => {
+                    ((a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned())
+                        | (a.add(8).cast::<u64>().read_unaligned()
+                            ^ b.add(8).cast::<u64>().read_unaligned()))
+                        == 0
+                }
+                20 => {
+                    ((a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned())
+                        | (a.add(8).cast::<u64>().read_unaligned()
+                            ^ b.add(8).cast::<u64>().read_unaligned())
+                        | u64::from(
+                            a.add(16).cast::<u32>().read_unaligned()
+                                ^ b.add(16).cast::<u32>().read_unaligned(),
+                        ))
+                        == 0
+                }
+                32 => {
+                    ((a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned())
+                        | (a.add(8).cast::<u64>().read_unaligned()
+                            ^ b.add(8).cast::<u64>().read_unaligned())
+                        | (a.add(16).cast::<u64>().read_unaligned()
+                            ^ b.add(16).cast::<u64>().read_unaligned())
+                        | (a.add(24).cast::<u64>().read_unaligned()
+                            ^ b.add(24).cast::<u64>().read_unaligned()))
+                        == 0
+                }
+                _ => self.0 == other.0,
+            }
+        }
+    }
+}
 
 impl<const N: usize> Default for FixedBytes<N> {
     #[inline]
@@ -765,5 +806,28 @@ mod tests {
     #[should_panic(expected = "slice is too large. Expected <=4 bytes, got 5")]
     fn right_padding_from_too_large() {
         FixedBytes::<4>::right_padding_from(&[0x01, 0x23, 0x45, 0x67, 0x89]);
+    }
+
+    #[test]
+    fn word_xor_eq_matches_bytes_at_every_position() {
+        fn check<const N: usize>() {
+            let mut base = [0u8; N];
+            for (i, b) in base.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+            }
+            let a = FixedBytes::<N>(base);
+            assert_eq!(a, FixedBytes::<N>(base));
+            for pos in 0..N {
+                let mut diff = base;
+                diff[pos] ^= 1;
+                assert_ne!(a, FixedBytes::<N>(diff));
+            }
+        }
+        check::<4>();
+        check::<8>();
+        check::<16>();
+        check::<20>();
+        check::<32>();
+        check::<7>();
     }
 }

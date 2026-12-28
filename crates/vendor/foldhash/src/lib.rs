@@ -270,72 +270,7 @@ unsafe fn load(bytes: &[u8], offset: usize) -> u64 {
     // In most (but not all) cases this unsafe code is not necessary to avoid
     // the bounds checks in the below code, but the register allocation became
     // worse if I replaced those calls which could be replaced with safe code.
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: the caller guarantees bytes[offset..offset + 8] is in bounds.
-        unsafe { gather::load_le(bytes.as_ptr().add(offset), 8) }
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        unsafe { bytes.as_ptr().add(offset).cast::<u64>().read_unaligned() }
-    }
-}
-
-/// jeth patch: containing-word loads for the riscv64 Jolt guest.
-///
-/// `read_unaligned::<u64>` / `u64::from_ne_bytes` on an align-1 byte slice lower
-/// to 8 `lbu` + 14 shift/or on riscv64imac (no unaligned loads), and Jolt expands
-/// every `lbu` into a multi-row virtual sequence: about 46 trace rows per 8-byte
-/// word of key material. Gathering the bytes from the one or two aligned words
-/// that contain them costs 1-2 `ld` + 3 ALU ops instead, and yields exactly the
-/// bytes the unaligned read would (native = little endian on the guest).
-///
-/// Soundness of the over-read: the containing words reach up to 7 bytes past
-/// the caller's range, which no Rust memory access may touch, so each word is
-/// read by an inline-asm `ld` that the abstract machine and LLVM see only as an
-/// opaque read through the pointer; the bytes outside the range are shifted out.
-/// The machine-level load is in bounds because Jolt guest RAM is one flat,
-/// word-granular address space whose regions all start 8-aligned (see the
-/// module comment of the guest's `crates/guest/src/mem.rs`), and only words
-/// containing at least one live byte of the caller's range are loaded.
-/// Guest target only; native builds keep the upstream reads.
-#[cfg(target_arch = "riscv64")]
-mod gather {
-    use core::arch::asm;
-
-    /// Read the `n` (4 or 8) bytes at `p` into the low bytes of a `u64`,
-    /// little-endian, using only aligned word loads of words that contain
-    /// live bytes of `p..p + n`. Bits above `8 * n` are unspecified.
-    ///
-    /// # Safety
-    /// `p..p + n` must be readable, and the aligned words containing that
-    /// range must be mapped (true on the Jolt guest, see the module comment).
-    #[inline(always)]
-    pub(crate) unsafe fn load_le(p: *const u8, n: usize) -> u64 {
-        debug_assert!(n == 4 || n == 8);
-        let addr = p as usize;
-        let k = addr & 7;
-        let a = (addr & !7) as *const u64;
-        let w0: u64;
-        // SAFETY: `a` is the aligned word containing byte `p`, a live byte of
-        // the caller's range (precondition), hence mapped.
-        unsafe {
-            asm!("ld {w}, 0({a})", a = in(reg) a, w = lateout(reg) w0,
-                 options(pure, readonly, nostack, preserves_flags));
-        }
-        let s = (k * 8) as u32;
-        if k + n <= 8 {
-            return w0 >> s;
-        }
-        let w1: u64;
-        // SAFETY: k + n > 8, so `p..p + n` spills into the next aligned word,
-        // which therefore holds live bytes of the range and is mapped.
-        unsafe {
-            asm!("ld {w}, 8({a})", a = in(reg) a, w = lateout(reg) w1,
-                 options(pure, readonly, nostack, preserves_flags));
-        }
-        (w0 >> s) | (w1 << (64 - s))
-    }
+    unsafe { bytes.as_ptr().add(offset).cast::<u64>().read_unaligned() }
 }
 
 /// Hashes strings > 16 bytes.
@@ -417,23 +352,29 @@ unsafe fn hash_bytes_long(mut v: &[u8], accumulator: u64, seeds: &[u64; 6]) -> u
     s0 ^ s1
 }
 
-#[cfg(all(test, target_arch = "riscv64"))]
-mod gather_tests {
+#[cfg(test)]
+mod unaligned_tests {
+    use core::hash::{BuildHasher, Hasher};
+
     #[test]
-    fn gather_matches_unaligned_read() {
+    fn unaligned_slices_hash_identically_to_aligned() {
         #[repr(align(8))]
-        struct Aligned([u8; 32]);
-        let mut buf = Aligned([0; 32]);
+        struct Aligned([u8; 320]);
+        let mut buf = Aligned([0; 320]);
         for (i, b) in buf.0.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(0x9d) ^ 0x5a;
         }
-        for base in [0usize, 8, 16] {
+        let state = crate::fast::FixedState::with_seed(0x1234_5678);
+        let mut aligned = Aligned([0; 320]);
+        for len in [8usize, 15, 16, 17, 20, 32, 64, 128, 129, 256, 257] {
             for off in 0..8 {
-                let p = unsafe { buf.0.as_ptr().add(base + off) };
-                let want8 = unsafe { p.cast::<u64>().read_unaligned() };
-                let want4 = unsafe { p.cast::<u32>().read_unaligned() };
-                assert_eq!(unsafe { super::gather::load_le(p, 8) }, want8, "u64 at {}", base + off);
-                assert_eq!(unsafe { super::gather::load_le(p, 4) } as u32, want4, "u32 at {}", base + off);
+                let slice = &buf.0[off..off + len];
+                aligned.0[..len].copy_from_slice(slice);
+                let mut h1 = state.build_hasher();
+                h1.write(slice);
+                let mut h2 = state.build_hasher();
+                h2.write(&aligned.0[..len]);
+                assert_eq!(h1.finish(), h2.finish(), "len={len} off={off}");
             }
         }
     }

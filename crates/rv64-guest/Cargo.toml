@@ -40,6 +40,10 @@ serde_json = "1"
 
 [patch.crates-io]
 revm-context-interface = { path = "../vendor/revm-context-interface" }
+revm-context = { path = "../vendor/revm-context" }
+revm-database = { path = "../vendor/revm-database" }
+revm-handler = { path = "../vendor/revm-handler" }
+revm-state = { path = "../vendor/revm-state" }
 revm-interpreter = { path = "../vendor/revm-interpreter" }
 revm-bytecode = { path = "../vendor/revm-bytecode" }
 alloy-eip7702 = { path = "../vendor/alloy-eip7702" }
