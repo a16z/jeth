@@ -102,19 +102,10 @@ pub trait JournalEntryTr {
         entries: &mut Vec<Self>,
         start: usize,
         state: &mut EvmState,
-        mut transient_storage: Option<&mut TransientStorage>,
+        transient_storage: Option<&mut TransientStorage>,
         is_spurious_dragon_enabled: bool,
     ) where
-        Self: Sized,
-    {
-        for entry in entries.drain(start..).rev() {
-            entry.revert(
-                state,
-                transient_storage.as_deref_mut(),
-                is_spurious_dragon_enabled,
-            );
-        }
-    }
+        Self: Sized;
 }
 
 /// Status of selfdestruction revert.
@@ -257,6 +248,198 @@ pub enum JournalEntry {
         address: Address,
     },
 }
+// No revert arm inserts into or removes from `state` or `account.storage`,
+// so cached raw pointers stay valid until replaced or cleared before a new map lookup.
+struct RevertCache {
+    addr: Option<Address>,
+    acc: *mut Account,
+    slot_key: StorageKey,
+    slot: *mut EvmStorageSlot,
+}
+
+impl RevertCache {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            addr: None,
+            acc: core::ptr::null_mut(),
+            slot_key: StorageKey::ZERO,
+            slot: core::ptr::null_mut(),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.addr = None;
+        self.acc = core::ptr::null_mut();
+        self.slot = core::ptr::null_mut();
+    }
+
+    #[inline(always)]
+    fn account<'a>(&mut self, state: &'a mut EvmState, addr: &Address) -> &'a mut Account {
+        self.slot = core::ptr::null_mut();
+        if self.addr.as_ref() == Some(addr) {
+            // SAFETY: `self.acc` points to `state[addr]`, no structural mutation occurred,
+            // and no other reference into `state` is active.
+            unsafe { &mut *self.acc }
+        } else {
+            self.account_miss(state, addr)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn account_miss<'a>(&mut self, state: &'a mut EvmState, addr: &Address) -> &'a mut Account {
+        let acc = state.get_mut(addr).unwrap();
+        self.addr = Some(*addr);
+        self.acc = acc as *mut Account;
+        // SAFETY: derived from `self.acc` with exclusive access to `state`.
+        unsafe { &mut *self.acc }
+    }
+
+    #[inline(always)]
+    fn storage_slot<'a>(
+        &mut self,
+        state: &'a mut EvmState,
+        addr: &Address,
+        key: &StorageKey,
+    ) -> &'a mut EvmStorageSlot {
+        if !self.slot.is_null() && self.slot_key == *key && self.addr.as_ref() == Some(addr) {
+            // SAFETY: `self.slot` points to `state[addr].storage[key]` and no
+            // structural mutation or conflicting borrow occurred.
+            return unsafe { &mut *self.slot };
+        }
+        self.storage_slot_miss(state, addr, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn storage_slot_miss<'a>(
+        &mut self,
+        state: &'a mut EvmState,
+        addr: &Address,
+        key: &StorageKey,
+    ) -> &'a mut EvmStorageSlot {
+        let acc = self.account(state, addr);
+        let slot = acc.storage.get_mut(key).unwrap();
+        self.slot_key = *key;
+        self.slot = slot as *mut EvmStorageSlot;
+        // SAFETY: derived from `self.slot` with exclusive access to `state`.
+        unsafe { &mut *self.slot }
+    }
+}
+
+impl JournalEntry {
+    #[inline(always)]
+    fn revert_with_cache(
+        &self,
+        cache: &mut RevertCache,
+        state: &mut EvmState,
+        transient_storage: Option<&mut TransientStorage>,
+        is_spurious_dragon_enabled: bool,
+    ) {
+        match self {
+            JournalEntry::StorageChanged {
+                address,
+                key,
+                had_value,
+            } => {
+                cache.storage_slot(state, address, key).present_value = *had_value;
+            }
+            JournalEntry::StorageWarmed { address, key } => {
+                cache.storage_slot(state, address, key).mark_cold();
+            }
+            JournalEntry::AccountWarmed { address } => {
+                cache.account(state, address).mark_cold();
+            }
+            JournalEntry::AccountTouched { address } => {
+                if is_spurious_dragon_enabled && *address == PRECOMPILE3 {
+                    return;
+                }
+                cache.account(state, address).unmark_touch();
+            }
+            JournalEntry::AccountDestroyed {
+                address,
+                target,
+                destroyed_status,
+                had_balance,
+            } => {
+                cache.clear();
+                let account = state.get_mut(address).unwrap();
+                match destroyed_status {
+                    SelfdestructionRevertStatus::GloballySelfdestroyed => {
+                        account.unmark_selfdestruct();
+                        account.unmark_selfdestructed_locally();
+                    }
+                    SelfdestructionRevertStatus::LocallySelfdestroyed => {
+                        account.unmark_selfdestructed_locally();
+                    }
+                    SelfdestructionRevertStatus::RepeatedSelfdestruction => (),
+                }
+                account.info.balance += *had_balance;
+                if address != target {
+                    let target_acc = state.get_mut(target).unwrap();
+                    target_acc.info.balance -= *had_balance;
+                }
+            }
+            JournalEntry::BalanceChange {
+                address,
+                old_balance,
+            } => {
+                cache.account(state, address).info.balance = *old_balance;
+            }
+            JournalEntry::BalanceTransfer { from, to, balance } => {
+                cache.clear();
+                let from_acc = state.get_mut(from).unwrap();
+                from_acc.info.balance += *balance;
+                let to_acc = state.get_mut(to).unwrap();
+                to_acc.info.balance -= *balance;
+            }
+            JournalEntry::NonceChange {
+                address,
+                previous_nonce,
+            } => {
+                cache.account(state, address).info.nonce = *previous_nonce;
+            }
+            JournalEntry::NonceBump { address } => {
+                let nonce = &mut cache.account(state, address).info.nonce;
+                *nonce = nonce.saturating_sub(1);
+            }
+            JournalEntry::AccountCreated {
+                address,
+                is_created_globally,
+            } => {
+                let account = cache.account(state, address);
+                account.unmark_created_locally();
+                if *is_created_globally {
+                    account.unmark_created();
+                }
+                account.info.nonce = 0;
+            }
+            JournalEntry::TransientStorageChange {
+                address,
+                key,
+                had_value,
+            } => {
+                let Some(ts) = transient_storage else {
+                    return;
+                };
+                let tkey = (*address, *key);
+                if had_value.is_zero() {
+                    ts.remove(&tkey);
+                } else {
+                    ts.insert(tkey, *had_value);
+                }
+            }
+            JournalEntry::CodeChange { address } => {
+                let acc = cache.account(state, address);
+                acc.info.code_hash = KECCAK_EMPTY;
+                acc.info.code = None;
+            }
+        }
+    }
+}
+
 impl JournalEntryTr for JournalEntry {
     #[inline(always)]
     fn account_warmed(address: Address) -> Self {
@@ -355,126 +538,13 @@ impl JournalEntryTr for JournalEntry {
         transient_storage: Option<&mut TransientStorage>,
         is_spurious_dragon_enabled: bool,
     ) {
-        match self {
-            JournalEntry::AccountWarmed { address } => {
-                state.get_mut(&address).unwrap().mark_cold();
-            }
-            JournalEntry::AccountTouched { address } => {
-                if is_spurious_dragon_enabled && address == PRECOMPILE3 {
-                    return;
-                }
-                // remove touched status
-                state.get_mut(&address).unwrap().unmark_touch();
-            }
-            JournalEntry::AccountDestroyed {
-                address,
-                target,
-                destroyed_status,
-                had_balance,
-            } => {
-                let account = state.get_mut(&address).unwrap();
-                // set previous state of selfdestructed flag, as there could be multiple
-                // selfdestructs in one transaction.
-                match destroyed_status {
-                    SelfdestructionRevertStatus::GloballySelfdestroyed => {
-                        account.unmark_selfdestruct();
-                        account.unmark_selfdestructed_locally();
-                    }
-                    SelfdestructionRevertStatus::LocallySelfdestroyed => {
-                        account.unmark_selfdestructed_locally();
-                    }
-                    // do nothing on repeated selfdestruction
-                    SelfdestructionRevertStatus::RepeatedSelfdestruction => (),
-                }
-
-                account.info.balance += had_balance;
-
-                if address != target {
-                    let target = state.get_mut(&target).unwrap();
-                    target.info.balance -= had_balance;
-                }
-            }
-            JournalEntry::BalanceChange {
-                address,
-                old_balance,
-            } => {
-                let account = state.get_mut(&address).unwrap();
-                account.info.balance = old_balance;
-            }
-            JournalEntry::BalanceTransfer { from, to, balance } => {
-                // we don't need to check overflow and underflow when adding and subtracting the balance.
-                let from = state.get_mut(&from).unwrap();
-                from.info.balance += balance;
-                let to = state.get_mut(&to).unwrap();
-                to.info.balance -= balance;
-            }
-            JournalEntry::NonceChange {
-                address,
-                previous_nonce,
-            } => {
-                state.get_mut(&address).unwrap().info.nonce = previous_nonce;
-            }
-            JournalEntry::NonceBump { address } => {
-                let nonce = &mut state.get_mut(&address).unwrap().info.nonce;
-                *nonce = nonce.saturating_sub(1);
-            }
-            JournalEntry::AccountCreated {
-                address,
-                is_created_globally,
-            } => {
-                let account = &mut state.get_mut(&address).unwrap();
-                account.unmark_created_locally();
-                if is_created_globally {
-                    account.unmark_created();
-                }
-                // only account that have nonce == 0 can be created so it is safe to set it to 0.
-                account.info.nonce = 0;
-            }
-            JournalEntry::StorageWarmed { address, key } => {
-                state
-                    .get_mut(&address)
-                    .unwrap()
-                    .storage
-                    .get_mut(&key)
-                    .unwrap()
-                    .mark_cold();
-            }
-            JournalEntry::StorageChanged {
-                address,
-                key,
-                had_value,
-            } => {
-                state
-                    .get_mut(&address)
-                    .unwrap()
-                    .storage
-                    .get_mut(&key)
-                    .unwrap()
-                    .present_value = had_value;
-            }
-            JournalEntry::TransientStorageChange {
-                address,
-                key,
-                had_value,
-            } => {
-                let Some(transient_storage) = transient_storage else {
-                    return;
-                };
-                let tkey = (address, key);
-                if had_value.is_zero() {
-                    // if previous value is zero, remove it
-                    transient_storage.remove(&tkey);
-                } else {
-                    // if not zero, reinsert old value to transient storage.
-                    transient_storage.insert(tkey, had_value);
-                }
-            }
-            JournalEntry::CodeChange { address } => {
-                let acc = state.get_mut(&address).unwrap();
-                acc.info.code_hash = KECCAK_EMPTY;
-                acc.info.code = None;
-            }
-        }
+        let mut cache = RevertCache::new();
+        self.revert_with_cache(
+            &mut cache,
+            state,
+            transient_storage,
+            is_spurious_dragon_enabled,
+        );
     }
 
     #[inline(always)]
@@ -492,189 +562,14 @@ impl JournalEntryTr for JournalEntry {
         mut transient_storage: Option<&mut TransientStorage>,
         is_spurious_dragon_enabled: bool,
     ) {
-        // No revert arm inserts into or removes from `state` or `account.storage`,
-        // so cached raw pointers stay valid until replaced or cleared before a new map lookup.
-        struct RevertCache {
-            addr: Option<Address>,
-            acc: *mut Account,
-            slot_key: StorageKey,
-            slot: *mut EvmStorageSlot,
-        }
-
-        impl RevertCache {
-            #[inline(always)]
-            fn clear(&mut self) {
-                self.addr = None;
-                self.acc = core::ptr::null_mut();
-                self.slot = core::ptr::null_mut();
-            }
-
-            #[inline(always)]
-            fn account<'a>(&mut self, state: &'a mut EvmState, addr: &Address) -> &'a mut Account {
-                self.slot = core::ptr::null_mut();
-                if self.addr.as_ref() == Some(addr) {
-                    // SAFETY: `self.acc` points to `state[addr]`, no structural mutation occurred,
-                    // and no other reference into `state` is active.
-                    unsafe { &mut *self.acc }
-                } else {
-                    self.account_miss(state, addr)
-                }
-            }
-
-            #[cold]
-            #[inline(never)]
-            fn account_miss<'a>(
-                &mut self,
-                state: &'a mut EvmState,
-                addr: &Address,
-            ) -> &'a mut Account {
-                let acc = state.get_mut(addr).unwrap();
-                self.addr = Some(*addr);
-                self.acc = acc as *mut Account;
-                // SAFETY: derived from `self.acc` with exclusive access to `state`.
-                unsafe { &mut *self.acc }
-            }
-
-            #[inline(always)]
-            fn storage_slot<'a>(
-                &mut self,
-                state: &'a mut EvmState,
-                addr: &Address,
-                key: &StorageKey,
-            ) -> &'a mut EvmStorageSlot {
-                if !self.slot.is_null() && self.slot_key == *key && self.addr.as_ref() == Some(addr)
-                {
-                    // SAFETY: `self.slot` points to `state[addr].storage[key]` and no
-                    // structural mutation or conflicting borrow occurred.
-                    return unsafe { &mut *self.slot };
-                }
-                self.storage_slot_miss(state, addr, key)
-            }
-
-            #[cold]
-            #[inline(never)]
-            fn storage_slot_miss<'a>(
-                &mut self,
-                state: &'a mut EvmState,
-                addr: &Address,
-                key: &StorageKey,
-            ) -> &'a mut EvmStorageSlot {
-                let acc = self.account(state, addr);
-                let slot = acc.storage.get_mut(key).unwrap();
-                self.slot_key = *key;
-                self.slot = slot as *mut EvmStorageSlot;
-                // SAFETY: derived from `self.slot` with exclusive access to `state`.
-                unsafe { &mut *self.slot }
-            }
-        }
-
-        let mut cache = RevertCache {
-            addr: None,
-            acc: core::ptr::null_mut(),
-            slot_key: StorageKey::ZERO,
-            slot: core::ptr::null_mut(),
-        };
-
+        let mut cache = RevertCache::new();
         for entry in entries[start..].iter().rev() {
-            match entry {
-                JournalEntry::StorageChanged {
-                    address,
-                    key,
-                    had_value,
-                } => {
-                    cache.storage_slot(state, address, key).present_value = *had_value;
-                }
-                JournalEntry::StorageWarmed { address, key } => {
-                    cache.storage_slot(state, address, key).mark_cold();
-                }
-                JournalEntry::AccountWarmed { address } => {
-                    cache.account(state, address).mark_cold();
-                }
-                JournalEntry::AccountTouched { address } => {
-                    if is_spurious_dragon_enabled && *address == PRECOMPILE3 {
-                        continue;
-                    }
-                    cache.account(state, address).unmark_touch();
-                }
-                JournalEntry::AccountDestroyed {
-                    address,
-                    target,
-                    destroyed_status,
-                    had_balance,
-                } => {
-                    cache.clear();
-                    let account = state.get_mut(address).unwrap();
-                    match destroyed_status {
-                        SelfdestructionRevertStatus::GloballySelfdestroyed => {
-                            account.unmark_selfdestruct();
-                            account.unmark_selfdestructed_locally();
-                        }
-                        SelfdestructionRevertStatus::LocallySelfdestroyed => {
-                            account.unmark_selfdestructed_locally();
-                        }
-                        SelfdestructionRevertStatus::RepeatedSelfdestruction => (),
-                    }
-                    account.info.balance += *had_balance;
-                    if address != target {
-                        let target_acc = state.get_mut(target).unwrap();
-                        target_acc.info.balance -= *had_balance;
-                    }
-                }
-                JournalEntry::BalanceChange {
-                    address,
-                    old_balance,
-                } => {
-                    cache.account(state, address).info.balance = *old_balance;
-                }
-                JournalEntry::BalanceTransfer { from, to, balance } => {
-                    cache.clear();
-                    let from_acc = state.get_mut(from).unwrap();
-                    from_acc.info.balance += *balance;
-                    let to_acc = state.get_mut(to).unwrap();
-                    to_acc.info.balance -= *balance;
-                }
-                JournalEntry::NonceChange {
-                    address,
-                    previous_nonce,
-                } => {
-                    cache.account(state, address).info.nonce = *previous_nonce;
-                }
-                JournalEntry::NonceBump { address } => {
-                    let nonce = &mut cache.account(state, address).info.nonce;
-                    *nonce = nonce.saturating_sub(1);
-                }
-                JournalEntry::AccountCreated {
-                    address,
-                    is_created_globally,
-                } => {
-                    let account = cache.account(state, address);
-                    account.unmark_created_locally();
-                    if *is_created_globally {
-                        account.unmark_created();
-                    }
-                    account.info.nonce = 0;
-                }
-                JournalEntry::TransientStorageChange {
-                    address,
-                    key,
-                    had_value,
-                } => {
-                    let Some(ts) = transient_storage.as_deref_mut() else {
-                        continue;
-                    };
-                    let tkey = (*address, *key);
-                    if had_value.is_zero() {
-                        ts.remove(&tkey);
-                    } else {
-                        ts.insert(tkey, *had_value);
-                    }
-                }
-                JournalEntry::CodeChange { address } => {
-                    let acc = cache.account(state, address);
-                    acc.info.code_hash = KECCAK_EMPTY;
-                    acc.info.code = None;
-                }
-            }
+            entry.revert_with_cache(
+                &mut cache,
+                state,
+                transient_storage.as_deref_mut(),
+                is_spurious_dragon_enabled,
+            );
         }
         entries.truncate(start);
     }
@@ -805,7 +700,6 @@ mod tests {
         assert!(!ra.is_selfdestructed());
         assert!(!ra.is_selfdestructed_locally());
         assert_eq!(ra.info.nonce, 2);
-        // BalanceChange(400) applied after BalanceTransfer(+50) and AccountDestroyed(+25) in reverse.
         assert_eq!(ra.info.balance, U256::from(400));
         assert_eq!(ra.info.code_hash, KECCAK_EMPTY);
         assert!(ra.info.code.is_none());
@@ -817,7 +711,6 @@ mod tests {
         assert_eq!(rb.info.nonce, 2);
         assert_eq!(rb.info.balance, U256::from(900 - 25 - 50));
 
-        // Spurious Dragon preserves touched status on PRECOMPILE3 (0x03).
         assert!(state[&PRECOMPILE3].is_touched());
         let mut pre3_entries = std::vec![JournalEntry::AccountTouched {
             address: PRECOMPILE3,

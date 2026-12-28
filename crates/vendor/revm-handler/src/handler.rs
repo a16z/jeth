@@ -3,7 +3,7 @@ use crate::{
     execution,
     post_execution::{self, build_result_gas},
     pre_execution::{self, apply_eip7702_auth_list},
-    validation, EvmTr, FrameResult,
+    validation, EvmTr, FrameResult, ItemOrResult,
 };
 use context::{
     result::{ExecutionResult, FromStringError},
@@ -418,8 +418,15 @@ pub trait Handler {
         evm: &mut Self::Evm,
         first_frame_input: <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameInit,
     ) -> Result<FrameResult, Self::Error> {
-        evm.run_exec_loop_inner(first_frame_input)
-            .map_err(From::from)
+        if let ItemOrResult::Result(frame_result) = evm.frame_init(first_frame_input)? {
+            return Ok(frame_result);
+        }
+
+        loop {
+            if let Some(result) = evm.frame_step()? {
+                return Ok(result);
+            }
+        }
     }
 
     /* POST EXECUTION */

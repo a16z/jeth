@@ -13,15 +13,112 @@ use super::entry::JournalEntryTr;
 use auto_impl::auto_impl;
 use database_interface::Database;
 use primitives::{
-    Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY, U256,
+    hash_map::Entry, Address, AddressMap, HashMap, HashSet, StorageKey, StorageValue, B256,
+    KECCAK_EMPTY, U256,
 };
-#[cfg(not(all(
-    not(feature = "std"),
-    any(target_arch = "riscv64", feature = "hashbrown-cache")
-)))]
-use primitives::hash_map::Entry;
 use state::{Account, Bytecode, EvmStorageSlot};
 use std::vec::Vec;
+
+/// Fallback map lookup/insertion used when `primitives::HashMap` is `std::collections::HashMap`;
+/// shadowed by `hashbrown::HashMap`'s inherent cached methods when `hashbrown` backs the map.
+#[doc(hidden)]
+pub trait MapCacheFallback<K, V> {
+    /// Looks up `key`, ignoring `hint` when the underlying map lacks bucket-hint probing.
+    fn get_mut_cached(&mut self, hint: &mut usize, key: &K) -> Option<&mut V>;
+
+    /// Inserts or replaces `(key, value)`, ignoring `hint` when bucket-hint probing is unavailable.
+    fn insert_cached(&mut self, hint: &mut usize, key: K, value: V) -> &mut V;
+}
+
+impl<K, V, S> MapCacheFallback<K, V> for HashMap<K, V, S>
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    #[inline(always)]
+    fn get_mut_cached(&mut self, _hint: &mut usize, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline(always)]
+    fn insert_cached(&mut self, _hint: &mut usize, key: K, value: V) -> &mut V {
+        match self.entry(key) {
+            Entry::Occupied(occ) => {
+                let slot = occ.into_mut();
+                *slot = value;
+                slot
+            }
+            Entry::Vacant(vac) => vac.insert(value),
+        }
+    }
+}
+
+/// Looks up `key` in `map`. Callers may pass any stale `hint` (including `usize::MAX`).
+#[doc(hidden)]
+#[inline(always)]
+pub fn map_get_mut_cached<'a, K, V, S>(
+    map: &'a mut HashMap<K, V, S>,
+    hint: &mut usize,
+    key: &K,
+) -> Option<&'a mut V>
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    map.get_mut_cached(hint, key)
+}
+
+/// Inserts or replaces `(key, value)` in `map` and updates `hint` when supported.
+/// Callers may pass any stale `hint` (including `usize::MAX`).
+#[doc(hidden)]
+#[inline(always)]
+pub fn map_insert_cached<'a, K, V, S>(
+    map: &'a mut HashMap<K, V, S>,
+    hint: &mut usize,
+    key: K,
+    value: V,
+) -> &'a mut V
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    map.insert_cached(hint, key, value)
+}
+
+/// Borrowed journal state shared by storage slot loaders.
+#[doc(hidden)]
+pub struct SlotLoadCtx<'a, DB, ENTRY> {
+    db: &'a mut DB,
+    access_list: &'a AddressMap<HashSet<StorageKey>>,
+    journal_entries: &'a mut Vec<ENTRY>,
+    transaction_id: usize,
+}
+
+impl<DB, ENTRY> core::fmt::Debug for SlotLoadCtx<'_, DB, ENTRY> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotLoadCtx")
+            .field("transaction_id", &self.transaction_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, DB, ENTRY> SlotLoadCtx<'a, DB, ENTRY> {
+    /// Creates a borrowed slot-loading context from disjoint journal fields.
+    #[inline(always)]
+    pub fn new(
+        db: &'a mut DB,
+        access_list: &'a AddressMap<HashSet<StorageKey>>,
+        journal_entries: &'a mut Vec<ENTRY>,
+        transaction_id: usize,
+    ) -> Self {
+        Self {
+            db,
+            access_list,
+            journal_entries,
+            transaction_id,
+        }
+    }
+}
 
 /// Trait that contains database and journal of all changes that were made to the account.
 #[auto_impl(&mut, Box)]
@@ -177,12 +274,9 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         self.sload_concrete_error_cached(key, skip_cold_load, &mut hint)
     }
 
-    /// Loads the storage slot using an optional `hashbrown` bucket hint on `no_std`.
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
     #[doc(hidden)]
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[inline(always)]
     pub fn sload_concrete_error_cached(
         &mut self,
@@ -190,12 +284,15 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         skip_cold_load: bool,
         storage_hint: &mut usize,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        Self::sload_parts_cached(
-            self.account,
+        let mut ctx = SlotLoadCtx::new(
             self.db,
             self.access_list,
             self.journal_entries,
             self.transaction_id,
+        );
+        Self::sload_parts_cached(
+            self.account,
+            &mut ctx,
             self.address,
             key,
             skip_cold_load,
@@ -203,24 +300,13 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         )
     }
 
-    /// Loads the storage slot directly from disjoint journal fields to avoid
-    /// materializing `JournaledAccount` on the stack on the hot path.
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
     #[doc(hidden)]
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint journal fields avoid spilling a temporary JournaledAccount on the hot path"
-    )]
     pub fn sload_parts_cached<'acc>(
         account: &'acc mut Account,
-        db: &mut DB,
-        access_list: &AddressMap<HashSet<StorageKey>>,
-        journal_entries: &mut Vec<ENTRY>,
-        transaction_id: usize,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
         address: Address,
         key: StorageKey,
         skip_cold_load: bool,
@@ -230,86 +316,53 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         // SAFETY: `storage_ptr` derives from `&mut account.storage`. On `Some`,
         // we return immediately without touching `account` again; on `None`, no
         // borrow survives into `sload_vacant_parts`.
-        if let Some(slot) = unsafe { (*storage_ptr).get_mut_cached(storage_hint, &key) } {
-            let is_cold = if slot.is_cold_transaction_id(transaction_id) {
-                Self::sload_warm_existing(
-                    slot,
-                    access_list,
-                    journal_entries,
-                    transaction_id,
-                    address,
-                    key,
-                    skip_cold_load,
-                )?
+        if let Some(slot) = unsafe { map_get_mut_cached(&mut *storage_ptr, storage_hint, &key) } {
+            let is_cold = if slot.is_cold_transaction_id(ctx.transaction_id) {
+                Self::sload_warm_existing(slot, ctx, address, key, skip_cold_load)?
             } else {
                 false
             };
             return Ok(StateLoad::new(slot, is_cold));
         }
-        Self::sload_vacant_parts(
-            account,
-            db,
-            access_list,
-            journal_entries,
-            transaction_id,
-            address,
-            key,
-            skip_cold_load,
-            storage_hint,
-        )
+        Self::sload_vacant_parts(account, ctx, address, key, skip_cold_load, storage_hint)
     }
 
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[cold]
     #[inline(never)]
     fn sload_warm_existing(
         slot: &mut EvmStorageSlot,
-        access_list: &AddressMap<HashSet<StorageKey>>,
-        journal_entries: &mut Vec<ENTRY>,
-        transaction_id: usize,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
         address: Address,
         key: StorageKey,
         skip_cold_load: bool,
     ) -> Result<bool, JournalLoadError<DB::Error>> {
-        let is_cold = access_list
+        let is_cold = ctx
+            .access_list
             .get(&address)
             .and_then(|v| v.get(&key))
             .is_none();
         if is_cold && skip_cold_load {
             return Err(JournalLoadError::ColdLoadSkipped);
         }
-        slot.mark_warm_with_transaction_id(transaction_id);
+        slot.mark_warm_with_transaction_id(ctx.transaction_id);
         if is_cold {
-            journal_entries.push(ENTRY::storage_warmed(address, key));
+            ctx.journal_entries.push(ENTRY::storage_warmed(address, key));
         }
         Ok(is_cold)
     }
 
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint journal fields avoid spilling a temporary JournaledAccount on the hot path"
-    )]
     fn sload_vacant_parts<'acc>(
         account: &'acc mut Account,
-        db: &mut DB,
-        access_list: &AddressMap<HashSet<StorageKey>>,
-        journal_entries: &mut Vec<ENTRY>,
-        transaction_id: usize,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
         address: Address,
         key: StorageKey,
         skip_cold_load: bool,
         storage_hint: &mut usize,
     ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        let is_cold = access_list
+        let is_cold = ctx
+            .access_list
             .get(&address)
             .and_then(|v| v.get(&key))
             .is_none();
@@ -319,112 +372,20 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         let value = if account.is_created() {
             StorageValue::ZERO
         } else {
-            db.storage(address, key)?
+            ctx.db.storage(address, key)?
         };
         if account.storage.capacity() == 0 {
             account.storage.reserve(8);
         }
-        let slot = account.storage.insert_cached(
+        let slot = map_insert_cached(
+            &mut account.storage,
             storage_hint,
             key,
-            EvmStorageSlot::new(value, transaction_id),
+            EvmStorageSlot::new(value, ctx.transaction_id),
         );
         if is_cold {
-            journal_entries.push(ENTRY::storage_warmed(address, key));
+            ctx.journal_entries.push(ENTRY::storage_warmed(address, key));
         }
-        Ok(StateLoad::new(slot, is_cold))
-    }
-
-    /// Loads the storage slot (fallback ignoring the bucket hint when `hashbrown` hints are unavailable).
-    #[doc(hidden)]
-    #[cfg(not(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    )))]
-    #[inline]
-    pub fn sload_concrete_error_cached(
-        &mut self,
-        key: StorageKey,
-        skip_cold_load: bool,
-        storage_hint: &mut usize,
-    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        Self::sload_parts_cached(
-            self.account,
-            self.db,
-            self.access_list,
-            self.journal_entries,
-            self.transaction_id,
-            self.address,
-            key,
-            skip_cold_load,
-            storage_hint,
-        )
-    }
-
-    /// Loads the storage slot directly from disjoint journal fields.
-    #[doc(hidden)]
-    #[cfg(not(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    )))]
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "matches the no_std signature used by JournalInner"
-    )]
-    pub fn sload_parts_cached<'acc>(
-        account: &'acc mut Account,
-        db: &mut DB,
-        access_list: &AddressMap<HashSet<StorageKey>>,
-        journal_entries: &mut Vec<ENTRY>,
-        transaction_id: usize,
-        address: Address,
-        key: StorageKey,
-        skip_cold_load: bool,
-        _storage_hint: &mut usize,
-    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        let is_newly_created = account.is_created();
-        let (slot, is_cold) = match account.storage.entry(key) {
-            Entry::Occupied(occ) => {
-                let slot = occ.into_mut();
-                let mut is_cold = false;
-                if slot.is_cold_transaction_id(transaction_id) {
-                    is_cold = access_list
-                        .get(&address)
-                        .and_then(|v| v.get(&key))
-                        .is_none();
-
-                    if is_cold && skip_cold_load {
-                        return Err(JournalLoadError::ColdLoadSkipped);
-                    }
-                    slot.mark_warm_with_transaction_id(transaction_id);
-                }
-                (slot, is_cold)
-            }
-            Entry::Vacant(vac) => {
-                let is_cold = access_list
-                    .get(&address)
-                    .and_then(|v| v.get(&key))
-                    .is_none();
-
-                if is_cold && skip_cold_load {
-                    return Err(JournalLoadError::ColdLoadSkipped);
-                }
-                let value = if is_newly_created {
-                    StorageValue::ZERO
-                } else {
-                    db.storage(address, key)?
-                };
-
-                let slot = vac.insert(EvmStorageSlot::new(value, transaction_id));
-                (slot, is_cold)
-            }
-        };
-
-        if is_cold {
-            journal_entries.push(ENTRY::storage_warmed(address, key));
-        }
-
         Ok(StateLoad::new(slot, is_cold))
     }
 
@@ -444,7 +405,8 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         self.sstore_concrete_error_cached(key, new, skip_cold_load, &mut hint)
     }
 
-    /// Stores the storage slot using an optional `hashbrown` bucket hint on `no_std`.
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
     #[doc(hidden)]
     #[inline(always)]
     pub fn sstore_concrete_error_cached(

@@ -193,16 +193,19 @@ mod tests {
 
     #[test]
     fn write_unaligned_matches_aligned() {
+        #[repr(align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+
         fn check<const N: usize>(buf: &[u8; 48]) {
             let build = FbBuildHasher::<N>::default();
-            let mut aligned = [0u8; N];
+            let mut aligned = Aligned([0u8; N]);
             for off in 0..8 {
                 let key = &buf[off..off + N];
-                aligned.copy_from_slice(key);
+                aligned.0.copy_from_slice(key);
                 let mut got = build.build_hasher();
                 got.write(key);
                 let mut want = build.build_hasher();
-                want.write(&aligned);
+                want.write(&aligned.0);
                 assert_eq!(got.finish(), want.finish(), "N={N} off={off}");
             }
         }
@@ -222,10 +225,13 @@ mod tests {
             raw.write(&buf[off..off + 32]);
             assert_eq!(b256_build.hash_one(word), raw.finish(), "B256 off={off}");
 
-            let u = U256::from_le_slice(&buf[off..off + 32]);
-            let mut raw = b256_build.build_hasher();
-            raw.write(&u.as_le_bytes());
-            assert_eq!(b256_build.hash_one(u), raw.finish(), "U256 off={off}");
+            #[cfg(target_endian = "little")]
+            {
+                let u = U256::from_le_slice(&buf[off..off + 32]);
+                let mut raw = b256_build.build_hasher();
+                raw.write(&buf[off..off + 32]);
+                assert_eq!(b256_build.hash_one(u), raw.finish(), "U256 off={off}");
+            }
         }
     }
 

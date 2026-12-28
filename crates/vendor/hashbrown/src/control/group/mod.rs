@@ -55,8 +55,13 @@ mod page_boundary_tests {
 
     #[test]
     fn group_load_does_not_overread_guard_page() {
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and takes a valid constant.
+        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page_raw > 0);
+        let page = usize::try_from(page_raw).unwrap();
         assert!(page >= Group::WIDTH * 2);
+        // SAFETY: Anonymous private mapping of `page * 2` bytes with `PROT_READ | PROT_WRITE`;
+        // checked for `MAP_FAILED` below and unmapped before the test returns.
         let mem = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -68,23 +73,41 @@ mod page_boundary_tests {
             )
         };
         assert_ne!(mem, libc::MAP_FAILED);
+        // SAFETY: `mem` is a valid mapping of `page * 2` bytes, so `mem + page` is in-bounds
+        // and page-aligned.
         let guard = unsafe { mem.cast::<u8>().add(page) };
-        assert_eq!(unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) }, 0);
+        // SAFETY: `guard..guard + page` is the second mapped page; setting `PROT_NONE` turns
+        // any over-read past `mem + page` into a fault while keeping `mem..mem + page` RW.
+        assert_eq!(
+            unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) },
+            0
+        );
 
         let base = mem.cast::<u8>();
         let start = page - Group::WIDTH * 2;
         for i in start..page {
-            unsafe { base.add(i).write(((i & 0x7f) as u8) | 0x01) };
+            let tag = ((i - start) + 1) as u8;
+            // SAFETY: `start <= i < page` lies strictly inside the writable first page.
+            unsafe { base.add(i).write(tag) };
         }
 
         for back in Group::WIDTH..=Group::WIDTH * 2 {
+            // SAFETY: `page - back` is in `start..=page - Group::WIDTH`, inside the first page.
             let p = unsafe { base.add(page - back) };
+            // SAFETY: `p..p + Group::WIDTH` is readable and initialized inside the first page.
             let g = unsafe { Group::load(p.cast::<Tag>()) };
-            let first_tag = Tag(unsafe { *p });
-            let matches = g.match_tag(first_tag);
-            assert!(matches.any_bit_set(), "back={back}");
+            for lane in 0..Group::WIDTH {
+                let expected = Tag(((page - back - start + lane) + 1) as u8);
+                assert_eq!(
+                    g.match_tag(expected).lowest_set_bit(),
+                    Some(lane),
+                    "back={back} lane={lane}"
+                );
+            }
+            assert!(!g.match_tag(Tag(0x7f)).any_bit_set(), "back={back}");
         }
 
+        // SAFETY: `mem` was mapped above with length `page * 2` and no references remain live.
         assert_eq!(unsafe { libc::munmap(mem, page * 2) }, 0);
     }
 }

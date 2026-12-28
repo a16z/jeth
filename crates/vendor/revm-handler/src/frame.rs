@@ -2,7 +2,7 @@ use crate::{
     evm::FrameTr, item_or_result::FrameInitOrResult, precompile_provider::PrecompileProvider,
     CallFrame, CreateFrame, FrameData, FrameResult, ItemOrResult,
 };
-use context::result::FromStringError;
+use context::{result::FromStringError, FrameStack};
 use context_interface::{
     context::{take_error, ContextError},
     journaled_state::{account::JournaledAccountTr, JournalCheckpoint, JournalTr},
@@ -22,7 +22,7 @@ use interpreter::{
 use primitives::{
     constants::CALL_STACK_LIMIT,
     hardfork::SpecId::{self, HOMESTEAD, LONDON, SPURIOUS_DRAGON},
-    keccak256, Address, Bytes, U256,
+    keccak256, Address, Bytes, Log, U256,
 };
 use state::Bytecode;
 use std::{boxed::Box, vec::Vec};
@@ -97,6 +97,32 @@ impl EthFrame<EthInterpreter> {
 /// Type alias for database errors from a context.
 pub type ContextTrDbError<CTX> = <<CTX as ContextTr>::Db as Database>::Error;
 
+enum CallPrepOutcome {
+    Ready(JournalCheckpoint),
+    Immediate {
+        result: InterpreterResult,
+        was_precompile_called: bool,
+        precompile_call_logs: Vec<Log>,
+    },
+}
+
+enum CompletedFrame {
+    Call(core::ops::Range<usize>),
+    Create(Address),
+}
+
+impl CompletedFrame {
+    #[inline(always)]
+    fn into_frame_result(self, result: InterpreterResult) -> FrameResult {
+        match self {
+            CompletedFrame::Call(range) => FrameResult::Call(CallOutcome::new(result, range)),
+            CompletedFrame::Create(addr) => {
+                FrameResult::Create(CreateOutcome::new(result, Some(addr)))
+            }
+        }
+    }
+}
+
 impl EthFrame<EthInterpreter> {
     /// Clear and initialize a frame.
     #[allow(clippy::too_many_arguments)]
@@ -139,40 +165,36 @@ impl EthFrame<EthInterpreter> {
         *checkpoint_ref = checkpoint;
     }
 
-    /// Make call frame
-    #[inline]
-    pub fn make_call_frame<
+    #[inline(always)]
+    fn prepare_call_frame<
+        const COLLECT_PRECOMPILE_LOGS: bool,
         CTX: ContextTr,
         PRECOMPILES: PrecompileProvider<CTX, Output = InterpreterResult>,
         ERROR: From<ContextTrDbError<CTX>> + FromStringError,
     >(
-        mut this: OutFrame<'_, Self>,
         ctx: &mut CTX,
         precompiles: &mut PRECOMPILES,
         depth: usize,
-        memory: SharedMemory,
-        inputs: Box<CallInputs>,
-    ) -> Result<ItemOrResult<FrameToken, FrameResult>, ERROR> {
-        let reservoir_remaining_gas = inputs.reservoir;
-        let return_result = |instruction_result: InstructionResult| {
-            Ok(ItemOrResult::Result(FrameResult::Call(CallOutcome {
+        inputs: &CallInputs,
+    ) -> Result<CallPrepOutcome, ERROR> {
+        let immediate = |instruction_result: InstructionResult| {
+            Ok(CallPrepOutcome::Immediate {
                 result: InterpreterResult {
                     result: instruction_result,
                     gas: Gas::new_with_regular_gas_and_reservoir(
                         inputs.gas_limit,
-                        reservoir_remaining_gas,
+                        inputs.reservoir,
                     ),
                     output: Bytes::new(),
                 },
-                memory_offset: inputs.return_memory_offset.clone(),
                 was_precompile_called: false,
                 precompile_call_logs: Vec::new(),
-            })))
+            })
         };
 
         // Check depth
         if depth > CALL_STACK_LIMIT as usize {
-            return return_result(InstructionResult::CallTooDeep);
+            return immediate(InstructionResult::CallTooDeep);
         }
 
         // Create subroutine checkpoint
@@ -187,11 +209,11 @@ impl EthFrame<EthInterpreter> {
                     .transfer_loaded(inputs.caller, inputs.target_address, value)
             {
                 ctx.journal_mut().checkpoint_revert(checkpoint);
-                return return_result(i.into());
+                return immediate(i.into());
             }
         }
 
-        if let Some(result) = precompiles.run(ctx, &inputs).map_err(ERROR::from_string)? {
+        if let Some(result) = precompiles.run(ctx, inputs).map_err(ERROR::from_string)? {
             let mut logs = Vec::new();
             if result.result.is_ok() {
                 // Preserve the reservoir on the result gas so it can be reimbursed.
@@ -200,22 +222,57 @@ impl EthFrame<EthInterpreter> {
             } else {
                 // clone logs that precompile created, only possible with custom precompiles.
                 // checkpoint.log_i will be always correct.
-                logs = ctx.journal_mut().logs()[checkpoint.log_i..].to_vec();
+                if COLLECT_PRECOMPILE_LOGS {
+                    logs = ctx.journal_mut().logs()[checkpoint.log_i..].to_vec();
+                }
                 ctx.journal_mut().checkpoint_revert(checkpoint);
             }
-            return Ok(ItemOrResult::Result(FrameResult::Call(CallOutcome {
+            return Ok(CallPrepOutcome::Immediate {
                 result,
-                memory_offset: inputs.return_memory_offset.clone(),
                 was_precompile_called: true,
                 precompile_call_logs: logs,
-            })));
+            });
         }
 
         // Returns success if bytecode is empty.
         if inputs.known_bytecode.1.is_empty() {
             ctx.journal_mut().checkpoint_commit();
-            return return_result(InstructionResult::Stop);
+            return immediate(InstructionResult::Stop);
         }
+
+        Ok(CallPrepOutcome::Ready(checkpoint))
+    }
+
+    /// Make call frame
+    #[inline]
+    pub fn make_call_frame<
+        CTX: ContextTr,
+        PRECOMPILES: PrecompileProvider<CTX, Output = InterpreterResult>,
+        ERROR: From<ContextTrDbError<CTX>> + FromStringError,
+    >(
+        mut this: OutFrame<'_, Self>,
+        ctx: &mut CTX,
+        precompiles: &mut PRECOMPILES,
+        depth: usize,
+        memory: SharedMemory,
+        inputs: Box<CallInputs>,
+    ) -> Result<ItemOrResult<FrameToken, FrameResult>, ERROR> {
+        let checkpoint =
+            match Self::prepare_call_frame::<true, _, _, ERROR>(ctx, precompiles, depth, &inputs)? {
+                CallPrepOutcome::Ready(checkpoint) => checkpoint,
+                CallPrepOutcome::Immediate {
+                    result,
+                    was_precompile_called,
+                    precompile_call_logs,
+                } => {
+                    return Ok(ItemOrResult::Result(FrameResult::Call(CallOutcome {
+                        result,
+                        memory_offset: inputs.return_memory_offset.clone(),
+                        was_precompile_called,
+                        precompile_call_logs,
+                    })));
+                }
+            };
 
         let (bytecode_hash, bytecode) = inputs.known_bytecode.clone();
         let interpreter_input = InputsImpl {
@@ -227,6 +284,7 @@ impl EthFrame<EthInterpreter> {
         };
         let is_static = inputs.is_static;
         let gas_limit = inputs.gas_limit;
+        let reservoir_remaining_gas = inputs.reservoir;
 
         // Create interpreter and executes call and push new CallStackFrame.
         this.get(EthFrame::invalid).clear(
@@ -245,6 +303,116 @@ impl EthFrame<EthInterpreter> {
             checkpoint,
         );
         Ok(ItemOrResult::Item(this.consume()))
+    }
+
+    #[inline]
+    fn init_subcall_in_place<
+        CTX: ContextTr,
+        PRECOMPILES: PrecompileProvider<CTX, Output = InterpreterResult>,
+        ERROR: From<ContextTrDbError<CTX>> + FromStringError,
+    >(
+        frame_stack: &mut FrameStack<Self>,
+        ctx: &mut CTX,
+        precompiles: &mut PRECOMPILES,
+        inputs: Box<CallInputs>,
+    ) -> Result<(), ERROR> {
+        let depth = frame_stack.get().depth + 1;
+        let checkpoint = match Self::prepare_call_frame::<false, _, _, ERROR>(
+            ctx,
+            precompiles,
+            depth,
+            &inputs,
+        )? {
+            CallPrepOutcome::Ready(checkpoint) => checkpoint,
+            CallPrepOutcome::Immediate { result, .. } => {
+                return frame_stack.get().apply_call_return::<_, ERROR>(
+                    ctx,
+                    result,
+                    inputs.return_memory_offset,
+                    false,
+                );
+            }
+        };
+
+        let memory = frame_stack.get().interpreter.memory.new_child_context();
+        let CallInputs {
+            input,
+            return_memory_offset,
+            gas_limit,
+            reservoir,
+            bytecode_address,
+            known_bytecode: (bytecode_hash, bytecode),
+            target_address,
+            caller,
+            value,
+            is_static,
+            ..
+        } = *inputs;
+        let interpreter_input = InputsImpl {
+            target_address,
+            caller_address: caller,
+            bytecode_address: Some(bytecode_address),
+            input,
+            call_value: value.get(),
+        };
+        let spec_id = ctx.cfg().spec().into();
+
+        let mut new_frame = frame_stack.get_next();
+        new_frame.get(EthFrame::invalid).clear(
+            FrameData::Call(CallFrame {
+                return_memory_range: return_memory_offset,
+            }),
+            // Non-inspector execution never reads `EthFrame::input`, avoiding `Bytecode`/`CallInput` clones.
+            FrameInput::Empty,
+            depth,
+            memory,
+            ExtBytecode::new_with_hash(bytecode, bytecode_hash),
+            interpreter_input,
+            is_static,
+            spec_id,
+            gas_limit,
+            reservoir,
+            checkpoint,
+        );
+        let token = new_frame.consume();
+        // SAFETY: `token` was produced by `frame_stack.get_next()`.
+        unsafe { frame_stack.push(token) };
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_subcreate_in_place<
+        CTX: ContextTr,
+        ERROR: From<ContextTrDbError<CTX>> + FromStringError,
+    >(
+        frame_stack: &mut FrameStack<Self>,
+        ctx: &mut CTX,
+        inputs: Box<CreateInputs>,
+    ) -> Result<(), ERROR> {
+        let (depth, memory) = {
+            let parent = frame_stack.get();
+            (
+                parent.depth + 1,
+                parent.interpreter.memory.new_child_context(),
+            )
+        };
+        let new_frame = frame_stack.get_next();
+        match Self::make_create_frame::<CTX, ERROR>(new_frame, ctx, depth, memory, inputs)? {
+            ItemOrResult::Item(token) => {
+                // SAFETY: `token` was produced by `frame_stack.get_next()`.
+                unsafe { frame_stack.push(token) };
+            }
+            ItemOrResult::Result(FrameResult::Create(outcome)) => {
+                frame_stack.get().apply_create_return::<_, ERROR>(
+                    ctx,
+                    outcome.result,
+                    outcome.address,
+                )?;
+            }
+            ItemOrResult::Result(FrameResult::Call(_)) => unreachable!(),
+        }
+        Ok(())
     }
 
     /// Make create frame.
@@ -385,6 +553,37 @@ impl EthFrame<EthInterpreter> {
 }
 
 impl EthFrame<EthInterpreter> {
+    #[inline(always)]
+    fn finish_frame<CTX: ContextTr>(
+        &mut self,
+        context: &mut CTX,
+        interpreter_result: &mut InterpreterResult,
+    ) -> CompletedFrame {
+        let completed = match &self.data {
+            FrameData::Call(frame) => {
+                if interpreter_result.result.is_ok() {
+                    context.journal_mut().checkpoint_commit();
+                } else {
+                    context.journal_mut().checkpoint_revert(self.checkpoint);
+                }
+                CompletedFrame::Call(frame.return_memory_range.clone())
+            }
+            FrameData::Create(frame) => {
+                let (cfg, journal) = context.cfg_journal_mut();
+                return_create(
+                    journal,
+                    cfg,
+                    self.checkpoint,
+                    interpreter_result,
+                    frame.created_address,
+                );
+                CompletedFrame::Create(frame.created_address)
+            }
+        };
+        self.set_finished(true);
+        completed
+    }
+
     /// Processes the next interpreter action, either creating a new frame or returning a result.
     pub fn process_next_action<
         CTX: ContextTr,
@@ -394,8 +593,6 @@ impl EthFrame<EthInterpreter> {
         context: &mut CTX,
         next_action: InterpreterAction,
     ) -> Result<FrameInitOrResult<Self>, ERROR> {
-        // Run interpreter
-
         let mut interpreter_result = match next_action {
             InterpreterAction::NewFrame(frame_input) => {
                 let depth = self.depth + 1;
@@ -408,39 +605,64 @@ impl EthFrame<EthInterpreter> {
             InterpreterAction::Return(result) => result,
         };
 
-        // Handle return from frame
-        let result = match &self.data {
-            FrameData::Call(frame) => {
-                // return_call
-                // Revert changes or not.
-                if interpreter_result.result.is_ok() {
-                    context.journal_mut().checkpoint_commit();
-                } else {
-                    context.journal_mut().checkpoint_revert(self.checkpoint);
+        let completed = self.finish_frame(context, &mut interpreter_result);
+        Ok(ItemOrResult::Result(
+            completed.into_frame_result(interpreter_result),
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn step_action_in_place<
+        CTX: ContextTr,
+        PRECOMPILES: PrecompileProvider<CTX, Output = InterpreterResult>,
+        ERROR: From<ContextTrDbError<CTX>> + FromStringError,
+    >(
+        frame_stack: &mut FrameStack<Self>,
+        ctx: &mut CTX,
+        precompiles: &mut PRECOMPILES,
+        action: InterpreterAction,
+    ) -> Result<Option<FrameResult>, ERROR> {
+        match action {
+            InterpreterAction::NewFrame(FrameInput::Call(inputs)) => {
+                Self::init_subcall_in_place::<CTX, PRECOMPILES, ERROR>(
+                    frame_stack,
+                    ctx,
+                    precompiles,
+                    inputs,
+                )?;
+                Ok(None)
+            }
+            InterpreterAction::NewFrame(FrameInput::Create(inputs)) => {
+                Self::init_subcreate_in_place::<CTX, ERROR>(frame_stack, ctx, inputs)?;
+                Ok(None)
+            }
+            InterpreterAction::NewFrame(FrameInput::Empty) => unreachable!(),
+            InterpreterAction::Return(mut interpreter_result) => {
+                let completed = frame_stack
+                    .get()
+                    .finish_frame(ctx, &mut interpreter_result);
+                frame_stack.pop();
+
+                if frame_stack.index().is_none() {
+                    return Ok(Some(completed.into_frame_result(interpreter_result)));
                 }
-                ItemOrResult::Result(FrameResult::Call(CallOutcome::new(
-                    interpreter_result,
-                    frame.return_memory_range.clone(),
-                )))
-            }
-            FrameData::Create(frame) => {
-                let (cfg, journal) = context.cfg_journal_mut();
-                return_create(
-                    journal,
-                    cfg,
-                    self.checkpoint,
-                    &mut interpreter_result,
-                    frame.created_address,
-                );
 
-                ItemOrResult::Result(FrameResult::Create(CreateOutcome::new(
-                    interpreter_result,
-                    Some(frame.created_address),
-                )))
+                let parent = frame_stack.get();
+                match completed {
+                    CompletedFrame::Call(range) => {
+                        parent.apply_call_return::<_, ERROR>(ctx, interpreter_result, range, true)?;
+                    }
+                    CompletedFrame::Create(addr) => {
+                        parent.apply_create_return::<_, ERROR>(
+                            ctx,
+                            interpreter_result,
+                            Some(addr),
+                        )?;
+                    }
+                }
+                Ok(None)
             }
-        };
-
-        Ok(result)
+        }
     }
 
     #[inline]

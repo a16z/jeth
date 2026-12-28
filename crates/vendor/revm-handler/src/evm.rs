@@ -1,18 +1,14 @@
 use crate::{
-    frame::return_create, instructions::InstructionProvider, item_or_result::FrameInitOrResult,
-    CallFrame, EthFrame, FrameData, FrameResult, ItemOrResult, PrecompileProvider,
+    instructions::InstructionProvider, item_or_result::FrameInitOrResult, EthFrame, FrameResult,
+    ItemOrResult, PrecompileProvider,
 };
 use auto_impl::auto_impl;
-use context::{result::FromStringError, Cfg, ContextTr, Database, Evm, FrameStack};
-use context_interface::{context::ContextError, journaled_state::JournalTr};
+use context::{ContextTr, Database, Evm, FrameStack};
+use context_interface::context::ContextError;
 use interpreter::{
-    interpreter::{EthInterpreter, ExtBytecode},
-    interpreter_action::FrameInit,
-    CallInputs, CallOutcome, CallValue, CreateInputs, CreateOutcome, FrameInput, Gas, InputsImpl,
-    InstructionResult, InterpreterAction, InterpreterResult,
+    interpreter::EthInterpreter, interpreter_action::FrameInit, InterpreterAction,
+    InterpreterResult,
 };
-use primitives::{constants::CALL_STACK_LIMIT, Address, Bytes};
-use std::boxed::Box;
 
 /// Type alias for database error within a context
 pub type ContextDbError<CTX> = ContextError<ContextTrDbError<CTX>>;
@@ -131,33 +127,34 @@ pub trait EvmTr {
         result: <Self::Frame as FrameTr>::FrameResult,
     ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>>;
 
-    /// Executes the full frame loop starting from `first_frame_input`.
     #[doc(hidden)]
     #[inline]
-    fn run_exec_loop_inner(
+    fn frame_step(
         &mut self,
-        first_frame_input: <Self::Frame as FrameTr>::FrameInit,
-    ) -> Result<<Self::Frame as FrameTr>::FrameResult, ContextDbError<Self::Context>> {
-        if let ItemOrResult::Result(frame_result) = self.frame_init(first_frame_input)? {
-            return Ok(frame_result);
-        }
-
-        loop {
-            let call_or_result = self.frame_run()?;
-
-            let result = match call_or_result {
-                ItemOrResult::Item(init) => match self.frame_init(init)? {
-                    ItemOrResult::Item(_) => continue,
-                    ItemOrResult::Result(result) => result,
-                },
+    ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>> {
+        let result = match self.frame_run()? {
+            ItemOrResult::Item(init) => match self.frame_init(init)? {
+                ItemOrResult::Item(_) => return Ok(None),
                 ItemOrResult::Result(result) => result,
-            };
-
-            if let Some(result) = self.frame_return_result(result)? {
-                return Ok(result);
-            }
-        }
+            },
+            ItemOrResult::Result(result) => result,
+        };
+        self.frame_return_result(result)
     }
+}
+
+#[inline(always)]
+fn run_top_frame<CTX, INSP, I, P>(
+    evm: &mut Evm<CTX, INSP, I, P, EthFrame<EthInterpreter>>,
+) -> InterpreterAction
+where
+    CTX: ContextTr,
+    I: InstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
+{
+    let frame = evm.frame_stack.get();
+    frame
+        .interpreter
+        .run_plain(evm.instruction.instruction_table(), &mut evm.ctx)
 }
 
 impl<CTX, INSP, I, P> EvmTr for Evm<CTX, INSP, I, P, EthFrame<EthInterpreter>>
@@ -233,19 +230,10 @@ where
     /// Run the frame from the top of the stack. Returns the frame init or result.
     #[inline]
     fn frame_run(&mut self) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<CTX>> {
-        let frame = self.frame_stack.get();
-        let context = &mut self.ctx;
-        let instructions = &mut self.instruction;
-
-        let action = frame
-            .interpreter
-            .run_plain(instructions.instruction_table(), context);
-
-        frame.process_next_action(context, action).inspect(|i| {
-            if i.is_result() {
-                frame.set_finished(true);
-            }
-        })
+        let action = run_top_frame(self);
+        self.frame_stack
+            .get()
+            .process_next_action(&mut self.ctx, action)
     }
 
     /// Returns the result of the frame to the caller. Frame is popped from the frame stack.
@@ -267,263 +255,17 @@ where
     }
 
     #[inline]
-    fn run_exec_loop_inner(
+    fn frame_step(
         &mut self,
-        first_frame_input: <Self::Frame as FrameTr>::FrameInit,
-    ) -> Result<<Self::Frame as FrameTr>::FrameResult, ContextDbError<Self::Context>> {
-        if let ItemOrResult::Result(frame_result) = self.frame_init(first_frame_input)? {
-            return Ok(frame_result);
-        }
-
-        enum CompletedFrame {
-            Call(core::ops::Range<usize>),
-            Create(Address),
-        }
-
-        loop {
-            let action = {
-                let frame = self.frame_stack.get();
-                frame
-                    .interpreter
-                    .run_plain(self.instruction.instruction_table(), &mut self.ctx)
-            };
-
-            match action {
-                InterpreterAction::NewFrame(FrameInput::Call(inputs)) => {
-                    exec_subcall_in_place(self, inputs)?;
-                }
-                InterpreterAction::NewFrame(FrameInput::Create(inputs)) => {
-                    exec_subcreate_in_place(self, inputs)?;
-                }
-                InterpreterAction::NewFrame(FrameInput::Empty) => unreachable!(),
-                InterpreterAction::Return(mut interpreter_result) => {
-                    let finished = self.frame_stack.get();
-                    let completed = match &finished.data {
-                        FrameData::Call(call_frame) => {
-                            if interpreter_result.result.is_ok() {
-                                self.ctx.journal_mut().checkpoint_commit();
-                            } else {
-                                self.ctx.journal_mut().checkpoint_revert(finished.checkpoint);
-                            }
-                            CompletedFrame::Call(call_frame.return_memory_range.clone())
-                        }
-                        FrameData::Create(create_frame) => {
-                            let (cfg, journal) = self.ctx.cfg_journal_mut();
-                            return_create(
-                                journal,
-                                cfg,
-                                finished.checkpoint,
-                                &mut interpreter_result,
-                                create_frame.created_address,
-                            );
-                            CompletedFrame::Create(create_frame.created_address)
-                        }
-                    };
-                    finished.set_finished(true);
-                    self.frame_stack.pop();
-
-                    if self.frame_stack.index().is_none() {
-                        return Ok(match completed {
-                            CompletedFrame::Call(range) => {
-                                FrameResult::Call(CallOutcome::new(interpreter_result, range))
-                            }
-                            CompletedFrame::Create(addr) => FrameResult::Create(
-                                CreateOutcome::new(interpreter_result, Some(addr)),
-                            ),
-                        });
-                    }
-
-                    let parent = self.frame_stack.get();
-                    match completed {
-                        CompletedFrame::Call(range) => {
-                            parent.apply_call_return::<_, ContextDbError<CTX>>(
-                                &mut self.ctx,
-                                interpreter_result,
-                                range,
-                                true,
-                            )?;
-                        }
-                        CompletedFrame::Create(addr) => {
-                            parent.apply_create_return::<_, ContextDbError<CTX>>(
-                                &mut self.ctx,
-                                interpreter_result,
-                                Some(addr),
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn exec_subcall_in_place<CTX, INSP, I, P>(
-    evm: &mut Evm<CTX, INSP, I, P, EthFrame<EthInterpreter>>,
-    inputs: Box<CallInputs>,
-) -> Result<(), ContextDbError<CTX>>
-where
-    CTX: ContextTr,
-    I: InstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    let depth = evm.frame_stack.get().depth + 1;
-    if depth > CALL_STACK_LIMIT as usize {
-        let gas = Gas::new_with_regular_gas_and_reservoir(inputs.gas_limit, inputs.reservoir);
-        return evm.frame_stack.get().apply_call_return::<_, ContextDbError<CTX>>(
-            &mut evm.ctx,
-            InterpreterResult {
-                result: InstructionResult::CallTooDeep,
-                gas,
-                output: Bytes::new(),
-            },
-            inputs.return_memory_offset,
-            false,
-        );
-    }
-
-    let checkpoint = evm.ctx.journal_mut().checkpoint();
-
-    if let CallValue::Transfer(value) = inputs.value {
-        if let Some(err) = evm.ctx.journal_mut().transfer_loaded(
-            inputs.caller,
-            inputs.target_address,
-            value,
-        ) {
-            evm.ctx.journal_mut().checkpoint_revert(checkpoint);
-            let gas = Gas::new_with_regular_gas_and_reservoir(inputs.gas_limit, inputs.reservoir);
-            return evm.frame_stack.get().apply_call_return::<_, ContextDbError<CTX>>(
-                &mut evm.ctx,
-                InterpreterResult {
-                    result: err.into(),
-                    gas,
-                    output: Bytes::new(),
-                },
-                inputs.return_memory_offset,
-                false,
-            );
-        }
-    }
-
-    if let Some(result) = evm
-        .precompiles
-        .run(&mut evm.ctx, &inputs)
-        .map_err(ContextDbError::<CTX>::from_string)?
-    {
-        if result.result.is_ok() {
-            evm.ctx.journal_mut().checkpoint_commit();
-        } else {
-            evm.ctx.journal_mut().checkpoint_revert(checkpoint);
-        }
-        return evm.frame_stack.get().apply_call_return::<_, ContextDbError<CTX>>(
-            &mut evm.ctx,
-            result,
-            inputs.return_memory_offset,
-            false,
-        );
-    }
-
-    if inputs.known_bytecode.1.is_empty() {
-        evm.ctx.journal_mut().checkpoint_commit();
-        let gas = Gas::new_with_regular_gas_and_reservoir(inputs.gas_limit, inputs.reservoir);
-        return evm.frame_stack.get().apply_call_return::<_, ContextDbError<CTX>>(
-            &mut evm.ctx,
-            InterpreterResult {
-                result: InstructionResult::Stop,
-                gas,
-                output: Bytes::new(),
-            },
-            inputs.return_memory_offset,
-            false,
-        );
-    }
-
-    let memory = evm.frame_stack.get().interpreter.memory.new_child_context();
-    let CallInputs {
-        input,
-        return_memory_offset,
-        gas_limit,
-        reservoir,
-        bytecode_address,
-        known_bytecode: (bytecode_hash, bytecode),
-        target_address,
-        caller,
-        value,
-        is_static,
-        ..
-    } = *inputs;
-    let interpreter_input = InputsImpl {
-        target_address,
-        caller_address: caller,
-        bytecode_address: Some(bytecode_address),
-        input,
-        call_value: value.get(),
-    };
-    let spec_id = evm.ctx.cfg().spec().into();
-
-    let mut new_frame = evm.frame_stack.get_next();
-    new_frame.get(EthFrame::invalid).clear(
-        FrameData::Call(CallFrame {
-            return_memory_range: return_memory_offset,
-        }),
-        // Non-inspector execution never reads `EthFrame::input`, avoiding `Bytecode`/`CallInput` clones.
-        FrameInput::Empty,
-        depth,
-        memory,
-        ExtBytecode::new_with_hash(bytecode, bytecode_hash),
-        interpreter_input,
-        is_static,
-        spec_id,
-        gas_limit,
-        reservoir,
-        checkpoint,
-    );
-    let token = new_frame.consume();
-    // SAFETY: `token` was produced by `evm.frame_stack.get_next()`.
-    unsafe { evm.frame_stack.push(token) };
-    Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn exec_subcreate_in_place<CTX, INSP, I, P>(
-    evm: &mut Evm<CTX, INSP, I, P, EthFrame<EthInterpreter>>,
-    inputs: Box<CreateInputs>,
-) -> Result<(), ContextDbError<CTX>>
-where
-    CTX: ContextTr,
-    I: InstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    let (depth, memory) = {
-        let parent = evm.frame_stack.get();
-        (
-            parent.depth + 1,
-            parent.interpreter.memory.new_child_context(),
+    ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>> {
+        let action = run_top_frame(self);
+        EthFrame::step_action_in_place::<CTX, P, ContextDbError<CTX>>(
+            &mut self.frame_stack,
+            &mut self.ctx,
+            &mut self.precompiles,
+            action,
         )
-    };
-    let new_frame = evm.frame_stack.get_next();
-    match EthFrame::make_create_frame::<CTX, ContextDbError<CTX>>(
-        new_frame,
-        &mut evm.ctx,
-        depth,
-        memory,
-        inputs,
-    )? {
-        ItemOrResult::Item(token) => {
-            // SAFETY: `token` was produced by `evm.frame_stack.get_next()`.
-            unsafe { evm.frame_stack.push(token) };
-        }
-        ItemOrResult::Result(FrameResult::Create(outcome)) => {
-            evm.frame_stack.get().apply_create_return::<_, ContextDbError<CTX>>(
-                &mut evm.ctx,
-                outcome.result,
-                outcome.address,
-            )?;
-        }
-        ItemOrResult::Result(FrameResult::Call(_)) => unreachable!(),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -532,9 +274,94 @@ mod tests {
     use bytecode::{opcode::*, Bytecode};
     use context::{Context, TxEnv};
     use database::InMemoryDB;
-    use primitives::{address, hardfork::SpecId, StorageKey, TxKind, U256};
+    use primitives::{
+        address, constants::CALL_STACK_LIMIT, hardfork::SpecId, Address, StorageKey, TxKind,
+        KECCAK_EMPTY, U256,
+    };
     use state::AccountInfo;
     use std::vec::Vec;
+
+    fn emit_push_u32(code: &mut Vec<u8>, val: u32) {
+        code.push(PUSH4);
+        code.extend_from_slice(&val.to_be_bytes());
+    }
+
+    fn emit_push_addr(code: &mut Vec<u8>, addr: Address) {
+        code.push(PUSH20);
+        code.extend_from_slice(addr.as_slice());
+    }
+
+    fn emit_mstore_u32(code: &mut Vec<u8>, offset: u8, val: u32) {
+        emit_push_u32(code, val);
+        code.extend_from_slice(&[PUSH1, offset, MSTORE]);
+    }
+
+    fn emit_sstore(code: &mut Vec<u8>, slot: u8) {
+        code.extend_from_slice(&[PUSH1, slot, SSTORE]);
+    }
+
+    struct CallSpec {
+        gas: u32,
+        target: Address,
+        value: u32,
+        args: (u8, u8),
+        ret: (u8, u8),
+    }
+
+    fn emit_call(code: &mut Vec<u8>, spec: CallSpec) {
+        code.extend_from_slice(&[
+            PUSH1,
+            spec.ret.1,
+            PUSH1,
+            spec.ret.0,
+            PUSH1,
+            spec.args.1,
+            PUSH1,
+            spec.args.0,
+        ]);
+        emit_push_u32(code, spec.value);
+        emit_push_addr(code, spec.target);
+        emit_push_u32(code, spec.gas);
+        code.push(CALL);
+    }
+
+    fn emit_identity_call(
+        code: &mut Vec<u8>,
+        payload: u32,
+        in_word_off: u8,
+        out_off: u8,
+        gas: u32,
+    ) {
+        emit_mstore_u32(code, in_word_off, payload);
+        let identity = address!("0000000000000000000000000000000000000004");
+        code.extend_from_slice(&[
+            PUSH1,
+            4,
+            PUSH1,
+            out_off,
+            PUSH1,
+            4,
+            PUSH1,
+            in_word_off + 28,
+        ]);
+        emit_push_addr(code, identity);
+        emit_push_u32(code, gas);
+        code.push(STATICCALL);
+    }
+
+    fn insert_contract(db: &mut InMemoryDB, addr: Address, balance: u64, nonce: u64, raw: Vec<u8>) {
+        let code = Bytecode::new_legacy(raw.into());
+        db.insert_account_info(
+            addr,
+            AccountInfo {
+                balance: U256::from(balance),
+                nonce,
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                account_id: None,
+            },
+        );
+    }
 
     #[test]
     fn in_place_exec_loop_handles_precompile_empty_call_revert_and_create() {
@@ -543,32 +370,52 @@ mod tests {
         let reverter = address!("1000000000000000000000000000000000000002");
         let empty = address!("1000000000000000000000000000000000000003");
 
-        let reverter_code = Bytecode::new_legacy(
-            [PUSH1, 0xbb, PUSH1, 0x02, SSTORE, PUSH1, 0x00, PUSH1, 0x00, REVERT].into(),
-        );
+        let reverter_code = std::vec![
+            PUSH1, 0xbb, PUSH1, 0x02, SSTORE, PUSH1, 0x00, PUSH1, 0x00, REVERT,
+        ];
+        let deploy_stop_initcode: [u8; 10] = [
+            PUSH1, 0x00, PUSH1, 0x00, MSTORE8, PUSH1, 0x01, PUSH1, 0x00, RETURN,
+        ];
 
         let mut code = Vec::new();
-        // 1. SSTORE(slot 1, 0xaa)
-        code.extend_from_slice(&[PUSH1, 0xaa, PUSH1, 0x01, SSTORE]);
-        // 2. CALL reverter (returns 0; sub-frame SSTORE must revert)
-        code.extend_from_slice(&[PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH20]);
-        code.extend_from_slice(reverter.as_slice());
-        code.extend_from_slice(&[PUSH2, 0xc3, 0x50, CALL, PUSH1, 0x05, SSTORE]);
-        // 3. CALL empty account with 100 wei (returns 1)
-        code.extend_from_slice(&[PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 100, PUSH20]);
-        code.extend_from_slice(empty.as_slice());
-        code.extend_from_slice(&[PUSH2, 0xc3, 0x50, CALL, PUSH1, 0x06, SSTORE]);
-        // 4. STATICCALL identity precompile (0x04) on 0x11223344, store returned word in slot 3
+        code.extend_from_slice(&[PUSH1, 0xaa]);
+        emit_sstore(&mut code, 0x01);
+
+        emit_call(
+            &mut code,
+            CallSpec {
+                gas: 50_000,
+                target: reverter,
+                value: 0,
+                args: (0, 0),
+                ret: (0, 0),
+            },
+        );
+        emit_sstore(&mut code, 0x05);
+
+        emit_call(
+            &mut code,
+            CallSpec {
+                gas: 50_000,
+                target: empty,
+                value: 100,
+                args: (0, 0),
+                ret: (0, 0),
+            },
+        );
+        emit_sstore(&mut code, 0x06);
+
+        emit_identity_call(&mut code, 0x1122_3344, 0, 32, 50_000);
+        code.extend_from_slice(&[POP, PUSH1, 32, MLOAD]);
+        emit_sstore(&mut code, 0x03);
+
+        code.push(PUSH10);
+        code.extend_from_slice(&deploy_stop_initcode);
         code.extend_from_slice(&[
-            PUSH4, 0x11, 0x22, 0x33, 0x44, PUSH1, 0, MSTORE, PUSH1, 4, PUSH1, 32, PUSH1, 4, PUSH1,
-            28, PUSH1, 4, PUSH2, 0xc3, 0x50, STATICCALL, POP, PUSH1, 32, MLOAD, PUSH1, 0x03,
-            SSTORE,
+            PUSH1, 64, MSTORE, PUSH1, 10, PUSH1, 86, PUSH1, 0, CREATE,
         ]);
-        // 5. CREATE deploying 1-byte STOP ([0x00]), store created address in slot 4
-        code.extend_from_slice(&[
-            PUSH10, 0x60, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3, PUSH1, 64, MSTORE,
-            PUSH1, 10, PUSH1, 86, PUSH1, 0, CREATE, PUSH1, 0x04, SSTORE, STOP,
-        ]);
+        emit_sstore(&mut code, 0x04);
+        code.push(STOP);
 
         let mut db = InMemoryDB::default();
         db.insert_account_info(
@@ -579,26 +426,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        db.insert_account_info(
-            entry,
-            AccountInfo {
-                balance: U256::from(1000),
-                nonce: 1,
-                code_hash: Bytecode::new_legacy(code.clone().into()).hash_slow(),
-                code: Some(Bytecode::new_legacy(code.into())),
-                account_id: None,
-            },
-        );
-        db.insert_account_info(
-            reverter,
-            AccountInfo {
-                balance: U256::ZERO,
-                nonce: 1,
-                code_hash: reverter_code.hash_slow(),
-                code: Some(reverter_code),
-                account_id: None,
-            },
-        );
+        insert_contract(&mut db, entry, 1000, 1, code);
+        insert_contract(&mut db, reverter, 0, 1, reverter_code);
 
         let mut evm = Context::mainnet()
             .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::PRAGUE))
@@ -644,5 +473,347 @@ mod tests {
             res.state[&created_addr].info.code.as_ref().unwrap().original_byte_slice(),
             &[0x00]
         );
+    }
+
+    #[test]
+    fn in_place_subcall_handles_depth_funds_and_failed_precompile_returns() {
+        let caller = address!("2000000000000000000000000000000000000010");
+        let entry = address!("1000000000000000000000000000000000000011");
+        let recurse = address!("1000000000000000000000000000000000000012");
+        let recipient = address!("1000000000000000000000000000000000000013");
+        let blake2f = address!("0000000000000000000000000000000000000009");
+
+        let child_gas: u32 = 200_000;
+        let depth_sentinel: u32 = 0xdead_beef;
+        let funds_sentinel: u32 = 0xcafe_babe;
+        let precompile_sentinel: u32 = 0xface_feed;
+
+        let mut recurse_code = Vec::new();
+        recurse_code.extend_from_slice(&[PUSH1, 0, CALLDATALOAD, DUP1, ISZERO]);
+        let jump_patch = recurse_code.len() + 1;
+        recurse_code.extend_from_slice(&[PUSH2, 0, 0, JUMPI]);
+        recurse_code.extend_from_slice(&[
+            PUSH1, 1, SWAP1, SUB, PUSH1, 0, MSTORE, PUSH1, 0, PUSH1, 0, PUSH1, 32, PUSH1, 0,
+            PUSH1, 0, ADDRESS, GAS, CALL, POP, STOP,
+        ]);
+        let base_pc = recurse_code.len();
+        recurse_code[jump_patch..jump_patch + 2].copy_from_slice(&(base_pc as u16).to_be_bytes());
+        recurse_code.extend_from_slice(&[JUMPDEST, POP]);
+        emit_mstore_u32(&mut recurse_code, 32, depth_sentinel);
+        recurse_code.push(GAS);
+        emit_call(
+            &mut recurse_code,
+            CallSpec {
+                gas: child_gas,
+                target: recipient,
+                value: 10,
+                args: (0, 0),
+                ret: (32, 32),
+            },
+        );
+        recurse_code.push(GAS);
+        recurse_code.extend_from_slice(&[SWAP1]);
+        emit_sstore(&mut recurse_code, 1);
+        recurse_code.extend_from_slice(&[SWAP1, SUB]);
+        emit_sstore(&mut recurse_code, 4);
+        recurse_code.push(RETURNDATASIZE);
+        emit_sstore(&mut recurse_code, 2);
+        recurse_code.extend_from_slice(&[PUSH1, 32, MLOAD]);
+        emit_sstore(&mut recurse_code, 3);
+        recurse_code.extend_from_slice(&[PUSH1, 1]);
+        emit_sstore(&mut recurse_code, 5);
+        recurse_code.push(STOP);
+
+        let mut entry_code = Vec::new();
+        emit_push_u32(&mut entry_code, (CALL_STACK_LIMIT - 1) as u32);
+        entry_code.extend_from_slice(&[
+            PUSH1, 0, MSTORE, PUSH1, 0, PUSH1, 0, PUSH1, 32, PUSH1, 0, PUSH1, 0,
+        ]);
+        emit_push_addr(&mut entry_code, recurse);
+        entry_code.extend_from_slice(&[GAS, CALL]);
+        emit_sstore(&mut entry_code, 1);
+
+        emit_identity_call(&mut entry_code, 0x1111_2222, 0, 32, 50_000);
+        emit_sstore(&mut entry_code, 2);
+        entry_code.extend_from_slice(&[PUSH1, 32, MLOAD]);
+        emit_sstore(&mut entry_code, 3);
+
+        emit_identity_call(&mut entry_code, 0x3333_4444, 0, 32, 50_000);
+        entry_code.push(POP);
+        entry_code.push(RETURNDATASIZE);
+        emit_sstore(&mut entry_code, 10);
+        emit_mstore_u32(&mut entry_code, 64, funds_sentinel);
+        entry_code.push(GAS);
+        emit_call(
+            &mut entry_code,
+            CallSpec {
+                gas: child_gas,
+                target: recipient,
+                value: 5_000,
+                args: (0, 0),
+                ret: (64, 32),
+            },
+        );
+        entry_code.push(GAS);
+        entry_code.push(SWAP1);
+        emit_sstore(&mut entry_code, 11);
+        entry_code.extend_from_slice(&[SWAP1, SUB]);
+        emit_sstore(&mut entry_code, 14);
+        entry_code.push(RETURNDATASIZE);
+        emit_sstore(&mut entry_code, 12);
+        entry_code.extend_from_slice(&[PUSH1, 64, MLOAD]);
+        emit_sstore(&mut entry_code, 13);
+        emit_identity_call(&mut entry_code, 0x5555_6666, 0, 32, 50_000);
+        emit_sstore(&mut entry_code, 15);
+        entry_code.extend_from_slice(&[PUSH1, 32, MLOAD]);
+        emit_sstore(&mut entry_code, 16);
+
+        emit_identity_call(&mut entry_code, 0x7777_8888, 0, 32, 50_000);
+        entry_code.push(POP);
+        entry_code.push(RETURNDATASIZE);
+        emit_sstore(&mut entry_code, 20);
+        emit_mstore_u32(&mut entry_code, 96, precompile_sentinel);
+        entry_code.push(GAS);
+        emit_call(
+            &mut entry_code,
+            CallSpec {
+                gas: child_gas,
+                target: blake2f,
+                value: 50,
+                args: (0, 0),
+                ret: (96, 32),
+            },
+        );
+        entry_code.push(GAS);
+        entry_code.push(SWAP1);
+        emit_sstore(&mut entry_code, 21);
+        entry_code.extend_from_slice(&[SWAP1, SUB]);
+        emit_sstore(&mut entry_code, 24);
+        entry_code.push(RETURNDATASIZE);
+        emit_sstore(&mut entry_code, 22);
+        entry_code.extend_from_slice(&[PUSH1, 96, MLOAD]);
+        emit_sstore(&mut entry_code, 23);
+        emit_identity_call(&mut entry_code, 0x9999_aaaa, 0, 32, 50_000);
+        emit_sstore(&mut entry_code, 25);
+        entry_code.extend_from_slice(&[PUSH1, 32, MLOAD]);
+        emit_sstore(&mut entry_code, 26);
+        entry_code.push(STOP);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10_000_000_000u64),
+                nonce: 0,
+                ..Default::default()
+            },
+        );
+        insert_contract(&mut db, entry, 1_000, 1, entry_code);
+        insert_contract(&mut db, recurse, 100, 1, recurse_code);
+        db.insert_account_info(
+            recipient,
+            AccountInfo {
+                balance: U256::from(1),
+                nonce: 0,
+                ..Default::default()
+            },
+        );
+
+        let tx_gas_limit = 50_000_000_000_000u64;
+        let mut evm = Context::mainnet()
+            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::PRAGUE))
+            .modify_block_chained(|b| {
+                b.gas_limit = tx_gas_limit;
+                b.basefee = 0;
+            })
+            .with_db(db)
+            .build_mainnet();
+
+        let res = evm
+            .transact(
+                TxEnv::builder()
+                    .gas_limit(tx_gas_limit)
+                    .gas_price(0)
+                    .caller(caller)
+                    .kind(TxKind::Call(entry))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(res.result.is_success());
+
+        let rec = &res.state[&recurse];
+        assert_eq!(rec.storage[&StorageKey::from(5)].present_value, U256::from(1));
+        assert_eq!(rec.storage[&StorageKey::from(1)].present_value, U256::ZERO);
+        assert_eq!(rec.storage[&StorageKey::from(2)].present_value, U256::ZERO);
+        assert_eq!(
+            rec.storage[&StorageKey::from(3)].present_value,
+            U256::from(depth_sentinel)
+        );
+        assert!(rec.storage[&StorageKey::from(4)].present_value < U256::from(50_000));
+
+        let ent = &res.state[&entry];
+        assert_eq!(ent.storage[&StorageKey::from(1)].present_value, U256::from(1));
+        assert_eq!(ent.storage[&StorageKey::from(2)].present_value, U256::from(1));
+        assert_eq!(
+            ent.storage[&StorageKey::from(3)].present_value,
+            U256::from(0x1111_2222u64) << (28 * 8)
+        );
+
+        assert_eq!(ent.storage[&StorageKey::from(10)].present_value, U256::from(4));
+        assert_eq!(ent.storage[&StorageKey::from(11)].present_value, U256::ZERO);
+        assert_eq!(ent.storage[&StorageKey::from(12)].present_value, U256::ZERO);
+        assert_eq!(
+            ent.storage[&StorageKey::from(13)].present_value,
+            U256::from(funds_sentinel)
+        );
+        assert!(ent.storage[&StorageKey::from(14)].present_value < U256::from(50_000));
+        assert_eq!(ent.storage[&StorageKey::from(15)].present_value, U256::from(1));
+        assert_eq!(
+            ent.storage[&StorageKey::from(16)].present_value,
+            U256::from(0x5555_6666u64) << (28 * 8)
+        );
+
+        assert_eq!(ent.storage[&StorageKey::from(20)].present_value, U256::from(4));
+        assert_eq!(ent.storage[&StorageKey::from(21)].present_value, U256::ZERO);
+        assert_eq!(ent.storage[&StorageKey::from(22)].present_value, U256::ZERO);
+        assert_eq!(
+            ent.storage[&StorageKey::from(23)].present_value,
+            U256::from(precompile_sentinel)
+        );
+        assert!(ent.storage[&StorageKey::from(24)].present_value >= U256::from(child_gas));
+        assert_eq!(ent.storage[&StorageKey::from(25)].present_value, U256::from(1));
+        assert_eq!(
+            ent.storage[&StorageKey::from(26)].present_value,
+            U256::from(0x9999_aaaau64) << (28 * 8)
+        );
+
+        assert_eq!(ent.info.balance, U256::from(1_000));
+        assert_eq!(rec.info.balance, U256::from(100));
+        assert_eq!(res.state[&recipient].info.balance, U256::from(1));
+        assert_eq!(
+            res.state
+                .get(&blake2f)
+                .map(|a| a.info.balance)
+                .unwrap_or_default(),
+            U256::ZERO
+        );
+    }
+
+    #[test]
+    fn in_place_subcreate_handles_insufficient_balance_and_reverted_initcode() {
+        let caller = address!("2000000000000000000000000000000000000020");
+        let parent = address!("1000000000000000000000000000000000000021");
+
+        let deploy_stop_initcode: [u8; 10] = [
+            PUSH1, 0x00, PUSH1, 0x00, MSTORE8, PUSH1, 0x01, PUSH1, 0x00, RETURN,
+        ];
+        let reverting_initcode: [u8; 18] = [
+            PUSH1, 0xbb, PUSH1, 0x01, SSTORE, PUSH4, 0xde, 0xad, 0xc0, 0xde, PUSH1, 0x00, MSTORE,
+            PUSH1, 0x04, PUSH1, 28, REVERT,
+        ];
+
+        let mut code = Vec::new();
+        emit_mstore_u32(&mut code, 0, 0x1122_3344);
+
+        emit_identity_call(&mut code, 0xaa55_aa55, 32, 32, 50_000);
+        code.push(POP);
+        code.push(RETURNDATASIZE);
+        emit_sstore(&mut code, 10);
+
+        code.push(PUSH10);
+        code.extend_from_slice(&deploy_stop_initcode);
+        code.extend_from_slice(&[PUSH1, 64, MSTORE, PUSH1, 10, PUSH1, 86]);
+        emit_push_u32(&mut code, 5_000);
+        code.push(CREATE);
+        emit_sstore(&mut code, 1);
+        code.push(RETURNDATASIZE);
+        emit_sstore(&mut code, 2);
+
+        code.push(PUSH18);
+        code.extend_from_slice(&reverting_initcode);
+        code.extend_from_slice(&[PUSH1, 128, MSTORE, PUSH1, 18, PUSH1, 142]);
+        emit_push_u32(&mut code, 250);
+        code.push(CREATE);
+        emit_sstore(&mut code, 3);
+        code.push(RETURNDATASIZE);
+        emit_sstore(&mut code, 4);
+
+        code.extend_from_slice(&[
+            PUSH1, 0, PUSH1, 160, MSTORE, PUSH1, 4, PUSH1, 0, PUSH1, 160, RETURNDATACOPY, PUSH1,
+            160, MLOAD,
+        ]);
+        emit_sstore(&mut code, 5);
+
+        code.extend_from_slice(&[PUSH1, 0, MLOAD]);
+        emit_sstore(&mut code, 6);
+
+        emit_mstore_u32(&mut code, 192, 0x9988_7766);
+        code.extend_from_slice(&[PUSH1, 192, MLOAD, PUSH1, 1, ADD]);
+        emit_sstore(&mut code, 7);
+        code.push(STOP);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10_000_000_000u64),
+                nonce: 0,
+                ..Default::default()
+            },
+        );
+        insert_contract(&mut db, parent, 1_000, 1, code);
+
+        let mut evm = Context::mainnet()
+            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::PRAGUE))
+            .with_db(db)
+            .build_mainnet();
+
+        let res = evm
+            .transact(
+                TxEnv::builder()
+                    .gas_limit(1_000_000)
+                    .caller(caller)
+                    .kind(TxKind::Call(parent))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(res.result.is_success());
+
+        let parent_acc = &res.state[&parent];
+        assert_eq!(parent_acc.storage[&StorageKey::from(10)].present_value, U256::from(4));
+        assert_eq!(parent_acc.storage[&StorageKey::from(1)].present_value, U256::ZERO);
+        assert_eq!(parent_acc.storage[&StorageKey::from(2)].present_value, U256::ZERO);
+        assert_eq!(parent_acc.storage[&StorageKey::from(3)].present_value, U256::ZERO);
+        assert_eq!(parent_acc.storage[&StorageKey::from(4)].present_value, U256::from(4));
+        assert_eq!(
+            parent_acc.storage[&StorageKey::from(5)].present_value,
+            U256::from(0xdead_c0deu64) << (28 * 8)
+        );
+        assert_eq!(
+            parent_acc.storage[&StorageKey::from(6)].present_value,
+            U256::from(0x1122_3344u64)
+        );
+        assert_eq!(
+            parent_acc.storage[&StorageKey::from(7)].present_value,
+            U256::from(0x9988_7767u64)
+        );
+        assert_eq!(parent_acc.info.balance, U256::from(1_000));
+        assert_eq!(parent_acc.info.nonce, 2);
+
+        let attempted = parent.create(1);
+        if let Some(acc) = res.state.get(&attempted) {
+            assert_eq!(acc.info.balance, U256::ZERO);
+            assert_eq!(acc.info.nonce, 0);
+            assert_eq!(acc.info.code_hash, KECCAK_EMPTY);
+            assert!(acc.info.code.as_ref().is_none_or(|c| c.is_empty()));
+            assert!(
+                acc.storage
+                    .get(&StorageKey::from(1))
+                    .is_none_or(|s| s.present_value.is_zero())
+            );
+        }
+        assert!(!res.state.contains_key(&parent.create(2)));
     }
 }

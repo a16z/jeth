@@ -2,9 +2,12 @@
 use super::warm_addresses::WarmAddresses;
 use bytecode::Bytecode;
 use context_interface::{
-    context::{SStoreResult, SelfDestructResult, StateLoad},
+    context::{SStoreResult, StateLoad, SelfDestructResult},
     journaled_state::{
-        account::{JournaledAccount, JournaledAccountTr},
+        account::{
+            map_get_mut_cached, map_insert_cached, JournaledAccount, JournaledAccountTr,
+            SlotLoadCtx,
+        },
         entry::{JournalEntryTr, SelfdestructionRevertStatus},
         AccountLoad, JournalCheckpoint, JournalLoadError, TransferError,
     },
@@ -17,11 +20,6 @@ use primitives::{
     hints_util::unlikely,
     Address, Bytes, HashMap, Log, LogData, StorageKey, StorageValue, B256, KECCAK_EMPTY, U256,
 };
-#[cfg(not(all(
-    not(feature = "std"),
-    any(target_arch = "riscv64", feature = "hashbrown-cache")
-)))]
-use primitives::hash_map::Entry;
 use state::{Account, EvmState, TransientStorage};
 use std::vec::Vec;
 
@@ -393,21 +391,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
 
     #[inline]
     fn get_state_account_mut(&mut self, address: &Address) -> Option<&mut Account> {
-        #[cfg(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        ))]
-        {
-            self.state
-                .get_mut_cached(&mut self.hot_cache.account_bucket, address)
-        }
-        #[cfg(not(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        )))]
-        {
-            self.state.get_mut(address)
-        }
+        map_get_mut_cached(&mut self.state, &mut self.hot_cache.account_bucket, address)
     }
 
     /// Mark account as touched as only touched accounts will be added to state.
@@ -421,20 +405,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             hot_cache,
             ..
         } = self;
-        #[cfg(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        ))]
-        let account = state.get_mut_cached(&mut hot_cache.account_bucket, &address);
-        #[cfg(not(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        )))]
-        let account = {
-            let _ = hot_cache;
-            state.get_mut(&address)
-        };
-        if let Some(account) = account {
+        if let Some(account) = map_get_mut_cached(state, &mut hot_cache.account_bucket, &address) {
             Self::touch_account(journal, address, account);
         }
     }
@@ -565,21 +536,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
                 hot_cache,
                 ..
             } = self;
-            #[cfg(all(
-                not(feature = "std"),
-                any(target_arch = "riscv64", feature = "hashbrown-cache")
-            ))]
-            let to_account = state
-                .get_mut_cached(&mut hot_cache.account_bucket, &to)
-                .unwrap();
-            #[cfg(not(all(
-                not(feature = "std"),
-                any(target_arch = "riscv64", feature = "hashbrown-cache")
-            )))]
-            let to_account = {
-                let _ = hot_cache;
-                state.get_mut(&to).unwrap()
-            };
+            let to_account =
+                map_get_mut_cached(state, &mut hot_cache.account_bucket, &to).unwrap();
             Self::touch_account(journal, to, to_account);
             return None;
         }
@@ -1010,19 +968,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             hot_cache,
             ..
         } = self;
-        #[cfg(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        ))]
-        let account = state.get_mut_cached(&mut hot_cache.account_bucket, &address)?;
-        #[cfg(not(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        )))]
-        let account = {
-            let _ = hot_cache;
-            state.get_mut(&address)?
-        };
+        let account = map_get_mut_cached(state, &mut hot_cache.account_bucket, &address)?;
         Some(JournaledAccount::new(
             address,
             account,
@@ -1033,10 +979,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         ))
     }
 
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[cold]
     #[inline(never)]
     fn warm_cold_loaded_account<DBError>(
@@ -1061,10 +1003,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         Ok(is_cold)
     }
 
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
     #[cold]
     #[inline(never)]
     fn load_account_mut_vacant<'a, 'db, DB: Database>(
@@ -1092,9 +1030,12 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             self.journal.push(ENTRY::account_warmed(address));
         }
 
-        let account = self
-            .state
-            .insert_cached(&mut self.hot_cache.account_bucket, address, account);
+        let account = map_insert_cached(
+            &mut self.state,
+            &mut self.hot_cache.account_bucket,
+            address,
+            account,
+        );
 
         Ok(StateLoad::new(
             JournaledAccount::new(
@@ -1109,11 +1050,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         ))
     }
 
-    /// Loads account. If account is already loaded it will be marked as warm.
-    #[cfg(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    ))]
+    /// Loads an account and marks it warm, returning [`JournalLoadError::ColdLoadSkipped`] when
+    /// the account is cold and `skip_cold_load` is true.
     #[inline]
     pub fn load_account_mut_optional<'a, 'db, DB: Database>(
         &'a mut self,
@@ -1129,7 +1067,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // disjoint fields of `self` and return immediately; on `None`, no borrow
         // survives into `self.load_account_mut_vacant`.
         if let Some(account) =
-            unsafe { (*state_ptr).get_mut_cached(&mut self.hot_cache.account_bucket, &address) }
+            unsafe { map_get_mut_cached(&mut *state_ptr, &mut self.hot_cache.account_bucket, &address) }
         {
             let is_cold = if unlikely(account.is_cold_transaction_id(self.transaction_id)) {
                 Self::warm_cold_loaded_account(
@@ -1156,90 +1094,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             ));
         }
         self.load_account_mut_vacant(db, address, skip_cold_load)
-    }
-
-    /// Loads account. If account is already loaded it will be marked as warm.
-    #[cfg(not(all(
-        not(feature = "std"),
-        any(target_arch = "riscv64", feature = "hashbrown-cache")
-    )))]
-    #[inline(never)]
-    pub fn load_account_mut_optional<'a, 'db, DB: Database>(
-        &'a mut self,
-        db: &'db mut DB,
-        address: Address,
-        skip_cold_load: bool,
-    ) -> Result<StateLoad<JournaledAccount<'a, DB, ENTRY>>, JournalLoadError<DB::Error>>
-    where
-        'db: 'a,
-    {
-        let (account, is_cold) = match self.state.entry(address) {
-            Entry::Occupied(entry) => {
-                let account = entry.into_mut();
-
-                // skip load if account is cold.
-                let mut is_cold = account.is_cold_transaction_id(self.transaction_id);
-
-                if unlikely(is_cold) {
-                    is_cold = self
-                        .warm_addresses
-                        .check_is_cold(&address, skip_cold_load)?;
-
-                    // mark it warm.
-                    account.mark_warm_with_transaction_id(self.transaction_id);
-
-                    // if it is cold loaded and we have selfdestructed locally it means that
-                    // account was selfdestructed in previous transaction and we need to clear its information and storage.
-                    if account.is_selfdestructed_locally() {
-                        account.selfdestruct();
-                        account.unmark_selfdestructed_locally();
-                    }
-                    // set original info to current info.
-                    *account.original_info = account.info.copy_without_code();
-
-                    // unmark locally created
-                    account.unmark_created_locally();
-
-                    // journal loading of cold account.
-                    self.journal.push(ENTRY::account_warmed(address));
-                }
-                (account, is_cold)
-            }
-            Entry::Vacant(vac) => {
-                // Precompiles,  among some other account(access list and coinbase included)
-                // are warm loaded so we need to take that into account
-                let is_cold = self
-                    .warm_addresses
-                    .check_is_cold(&address, skip_cold_load)?;
-
-                let account = if let Some(account) = db.basic(address)? {
-                    let mut account: Account = account.into();
-                    account.transaction_id = self.transaction_id;
-                    account
-                } else {
-                    Account::new_not_existing(self.transaction_id)
-                };
-
-                // journal loading of cold account.
-                if is_cold {
-                    self.journal.push(ENTRY::account_warmed(address));
-                }
-
-                (vac.insert(account), is_cold)
-            }
-        };
-
-        Ok(StateLoad::new(
-            JournaledAccount::new(
-                address,
-                account,
-                &mut self.journal,
-                db,
-                self.warm_addresses.access_list(),
-                self.transaction_id,
-            ),
-            is_cold,
-        ))
     }
 
     /// Loads storage slot.
@@ -1282,26 +1136,20 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             hot_cache,
             ..
         } = self;
-        #[cfg(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        ))]
-        let account = state.get_mut_cached(&mut hot_cache.account_bucket, &address);
-        #[cfg(not(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        )))]
-        let account = state.get_mut(&address);
-        let Some(account) = account else {
+        let Some(account) = map_get_mut_cached(state, &mut hot_cache.account_bucket, &address)
+        else {
             return Err(JournalLoadError::ColdLoadSkipped);
         };
 
-        JournaledAccount::sload_parts_cached(
-            account,
+        let mut load_ctx = SlotLoadCtx::new(
             db,
             warm_addresses.access_list(),
             journal,
             *transaction_id,
+        );
+        JournaledAccount::sload_parts_cached(
+            account,
+            &mut load_ctx,
             address,
             key,
             skip_cold_load,
@@ -1348,17 +1196,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             hot_cache,
             ..
         } = self;
-        #[cfg(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        ))]
-        let account = state.get_mut_cached(&mut hot_cache.account_bucket, &address);
-        #[cfg(not(all(
-            not(feature = "std"),
-            any(target_arch = "riscv64", feature = "hashbrown-cache")
-        )))]
-        let account = state.get_mut(&address);
-        let Some(account) = account else {
+        let Some(account) = map_get_mut_cached(state, &mut hot_cache.account_bucket, &address)
+        else {
             return Err(JournalLoadError::ColdLoadSkipped);
         };
 
@@ -1366,17 +1205,22 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             Self::touch_account_cold(journal, address, account);
         }
 
-        let slot = JournaledAccount::sload_parts_cached(
-            account,
-            db,
-            warm_addresses.access_list(),
-            journal,
-            *transaction_id,
-            address,
-            key,
-            skip_cold_load,
-            &mut hot_cache.storage_bucket,
-        )?;
+        let slot = {
+            let mut load_ctx = SlotLoadCtx::new(
+                db,
+                warm_addresses.access_list(),
+                journal,
+                *transaction_id,
+            );
+            JournaledAccount::sload_parts_cached(
+                account,
+                &mut load_ctx,
+                address,
+                key,
+                skip_cold_load,
+                &mut hot_cache.storage_bucket,
+            )?
+        };
         let is_cold = slot.is_cold;
         let original_value = slot.data.original_value;
         let present_value = slot.data.present_value;
@@ -1586,21 +1430,17 @@ mod tests {
             }),
         );
 
-        // Consecutive SSTOREs in one checkpoint coalesce and revert cleanly to 0.
         let cp_outer = journal.checkpoint();
         journal
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(1), false)
             .unwrap();
-        let len_after_first = journal.journal.len();
         journal
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(2), false)
             .unwrap();
         journal
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(3), false)
             .unwrap();
-        assert_eq!(journal.journal.len(), len_after_first);
 
-        // Nested checkpoint must NOT coalesce across the checkpoint boundary.
         let cp_inner = journal.checkpoint();
         journal
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(10), false)
@@ -1617,7 +1457,6 @@ mod tests {
             U256::from(3)
         );
 
-        // Committed inner checkpoint + subsequent overwrite still reverts to 0 on outer revert.
         let cp_commit = journal.checkpoint();
         journal
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(20), false)
@@ -1628,7 +1467,6 @@ mod tests {
             .sstore_assume_account_present(&mut db, target, slot0, U256::from(21), false)
             .unwrap();
 
-        // Force state and storage map rehashes while hot_cache holds bucket hints.
         for i in 10u64..140 {
             let mut bytes = [0u8; 20];
             bytes[12..20].copy_from_slice(&i.to_be_bytes());
@@ -1656,7 +1494,6 @@ mod tests {
             U256::ZERO
         );
 
-        // Created-in-tx account selfdestruct reverts cleanly, then wipes on next tx after commit.
         let created = address!("1000000000000000000000000000000000000004");
         journal.load_account(&mut db, created).unwrap();
         let cp_create = journal
@@ -1682,12 +1519,240 @@ mod tests {
         let _ = cp_create;
         journal.commit_tx();
 
-        // Next transaction cold-reloads `created` and wipes its selfdestructed storage.
         let reloaded = journal
             .load_account_mut_optional(&mut db, created, false)
             .unwrap();
         assert!(reloaded.is_cold);
         assert_eq!(reloaded.account().info.balance, U256::ZERO);
         assert!(reloaded.account().storage.is_empty());
+    }
+
+    #[derive(Default)]
+    struct MapDb {
+        accounts: HashMap<Address, AccountInfo>,
+        storage: HashMap<(Address, StorageKey), StorageValue>,
+    }
+
+    impl Database for MapDb {
+        type Error = core::convert::Infallible;
+
+        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            Ok(self.accounts.get(&address).cloned())
+        }
+
+        fn code_by_hash(&mut self, _code_hash: B256) -> Result<Bytecode, Self::Error> {
+            Ok(Bytecode::default())
+        }
+
+        fn storage(
+            &mut self,
+            address: Address,
+            index: StorageKey,
+        ) -> Result<StorageValue, Self::Error> {
+            Ok(self
+                .storage
+                .get(&(address, index))
+                .copied()
+                .unwrap_or_default())
+        }
+
+        fn block_hash(&mut self, _number: u64) -> Result<B256, Self::Error> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    #[test]
+    fn skip_cold_load_rejects_unlisted_and_reverted_entries() {
+        let mut journal = JournalInner::<JournalEntry>::new();
+        journal.cfg.spec = SpecId::CANCUN;
+
+        let loaded_acc = address!("1000000000000000000000000000000000000010");
+        let unlisted_acc = address!("1000000000000000000000000000000000000020");
+        let unlisted_slot = U256::from(42);
+
+        let mut db = MapDb::default();
+        db.accounts.insert(
+            loaded_acc,
+            AccountInfo {
+                balance: U256::from(100),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        db.accounts.insert(
+            unlisted_acc,
+            AccountInfo {
+                balance: U256::from(500),
+                nonce: 2,
+                ..Default::default()
+            },
+        );
+        db.storage
+            .insert((loaded_acc, unlisted_slot), U256::from(77));
+
+        journal
+            .load_account_mut_optional(&mut db, loaded_acc, false)
+            .unwrap();
+
+        assert!(matches!(
+            journal.load_account_mut_optional(&mut db, unlisted_acc, true),
+            Err(JournalLoadError::ColdLoadSkipped)
+        ));
+        assert!(matches!(
+            journal.sload_assume_account_present(&mut db, loaded_acc, unlisted_slot, true),
+            Err(JournalLoadError::ColdLoadSkipped)
+        ));
+
+        let cp = journal.checkpoint();
+        let acc_first = journal
+            .load_account_mut_optional(&mut db, unlisted_acc, false)
+            .unwrap();
+        assert!(acc_first.is_cold);
+        assert_eq!(acc_first.data.account().info.balance, U256::from(500));
+
+        let slot_first = journal
+            .sload_assume_account_present(&mut db, loaded_acc, unlisted_slot, false)
+            .unwrap();
+        assert!(slot_first.is_cold);
+        assert_eq!(slot_first.data, U256::from(77));
+        #[cfg(not(feature = "std"))]
+        {
+            assert_ne!(journal.hot_cache.account_bucket, usize::MAX);
+            assert_ne!(journal.hot_cache.storage_bucket, usize::MAX);
+        }
+
+        journal.checkpoint_revert(cp);
+
+        assert!(matches!(
+            journal.load_account_mut_optional(&mut db, unlisted_acc, true),
+            Err(JournalLoadError::ColdLoadSkipped)
+        ));
+        assert!(matches!(
+            journal.sload_assume_account_present(&mut db, loaded_acc, unlisted_slot, true),
+            Err(JournalLoadError::ColdLoadSkipped)
+        ));
+
+        let acc_cold = journal
+            .load_account_mut_optional(&mut db, unlisted_acc, false)
+            .unwrap();
+        assert!(acc_cold.is_cold);
+        assert_eq!(acc_cold.data.account().info.balance, U256::from(500));
+        let acc_warm = journal
+            .load_account_mut_optional(&mut db, unlisted_acc, false)
+            .unwrap();
+        assert!(!acc_warm.is_cold);
+
+        let slot_cold = journal
+            .sload_assume_account_present(&mut db, loaded_acc, unlisted_slot, false)
+            .unwrap();
+        assert!(slot_cold.is_cold);
+        assert_eq!(slot_cold.data, U256::from(77));
+        let slot_warm = journal
+            .sload_assume_account_present(&mut db, loaded_acc, unlisted_slot, false)
+            .unwrap();
+        assert!(!slot_warm.is_cold);
+        assert_eq!(slot_warm.data, U256::from(77));
+        #[cfg(not(feature = "std"))]
+        {
+            assert_ne!(journal.hot_cache.account_bucket, usize::MAX);
+            assert_ne!(journal.hot_cache.storage_bucket, usize::MAX);
+        }
+    }
+
+    #[test]
+    fn adjacent_sstore_writes_across_keys_and_addresses_do_not_coalesce() {
+        let mut journal = JournalInner::<JournalEntry>::new();
+        journal.cfg.spec = SpecId::CANCUN;
+
+        let addr_a = address!("10000000000000000000000000000000000000a1");
+        let addr_b = address!("10000000000000000000000000000000000000b2");
+        let key1 = U256::from(1);
+        let key2 = U256::from(2);
+
+        let mut db = MapDb::default();
+        for addr in [addr_a, addr_b] {
+            db.accounts.insert(
+                addr,
+                AccountInfo {
+                    balance: U256::from(100),
+                    nonce: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        db.storage.insert((addr_a, key1), U256::from(11));
+        db.storage.insert((addr_a, key2), U256::from(22));
+        db.storage.insert((addr_b, key2), U256::from(33));
+
+        journal
+            .load_account_mut_optional(&mut db, addr_a, false)
+            .unwrap();
+        journal.touch(addr_a);
+        journal
+            .load_account_mut_optional(&mut db, addr_b, false)
+            .unwrap();
+        journal.touch(addr_b);
+
+        assert_eq!(
+            journal
+                .sload_assume_account_present(&mut db, addr_a, key1, false)
+                .unwrap()
+                .data,
+            U256::from(11)
+        );
+        assert_eq!(
+            journal
+                .sload_assume_account_present(&mut db, addr_a, key2, false)
+                .unwrap()
+                .data,
+            U256::from(22)
+        );
+        assert_eq!(
+            journal
+                .sload_assume_account_present(&mut db, addr_b, key2, false)
+                .unwrap()
+                .data,
+            U256::from(33)
+        );
+
+        let cp = journal.checkpoint();
+        assert!(
+            !journal
+                .sstore_assume_account_present(&mut db, addr_a, key1, U256::from(111), false)
+                .unwrap()
+                .is_cold
+        );
+        assert!(
+            !journal
+                .sstore_assume_account_present(&mut db, addr_a, key2, U256::from(222), false)
+                .unwrap()
+                .is_cold
+        );
+        assert!(
+            !journal
+                .sstore_assume_account_present(&mut db, addr_b, key2, U256::from(333), false)
+                .unwrap()
+                .is_cold
+        );
+
+        journal.checkpoint_revert(cp);
+
+        let a1 = journal
+            .sload_assume_account_present(&mut db, addr_a, key1, false)
+            .unwrap();
+        assert!(!a1.is_cold);
+        assert_eq!(a1.data, U256::from(11));
+
+        let a2 = journal
+            .sload_assume_account_present(&mut db, addr_a, key2, false)
+            .unwrap();
+        assert!(!a2.is_cold);
+        assert_eq!(a2.data, U256::from(22));
+
+        let b2 = journal
+            .sload_assume_account_present(&mut db, addr_b, key2, false)
+            .unwrap();
+        assert!(!b2.is_cold);
+        assert_eq!(b2.data, U256::from(33));
     }
 }

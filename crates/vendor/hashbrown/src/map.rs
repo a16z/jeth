@@ -1479,6 +1479,7 @@ where
             Ok(bucket) => {
                 // SAFETY: `bucket` was returned by `find_or_find_insert_index` on `self.table`.
                 *hint = unsafe { self.table.bucket_index(&bucket) };
+                // SAFETY: `bucket` belongs to `self.table` and `&mut self` grants exclusive access.
                 let val = unsafe { &mut bucket.as_mut().1 };
                 *val = v;
                 val
@@ -1487,6 +1488,7 @@ where
                 // SAFETY: `index` is the vacant slot returned by `find_or_find_insert_index`.
                 let bucket = unsafe { self.table.insert_at_index(hash, index, (k, v)) };
                 *hint = index;
+                // SAFETY: `bucket` was just initialized in `self.table` and `&mut self` grants exclusive access.
                 unsafe { &mut bucket.as_mut().1 }
             }
         }

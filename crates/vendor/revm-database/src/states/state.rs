@@ -1375,7 +1375,6 @@ mod tests {
         state.insert_account(addr_destroyed, initial_destroyed.clone());
         state.insert_not_existing(addr_created);
 
-        // Tx 1 via `commit`: modify existing slots, create `addr_created`, touch empty `addr_empty`.
         let mut tx1_existing = Account::from(AccountInfo {
             balance: U256::from(150),
             nonce: 2,
@@ -1412,8 +1411,6 @@ mod tests {
             (addr_empty, tx1_empty),
         ]));
 
-        // Tx 2 via `commit_iter`: revert `slot1` back to 10 (collapses out of transition storage),
-        // update `slot2` to 88, and selfdestruct `addr_destroyed`.
         let mut tx2_existing = Account::from(AccountInfo {
             balance: U256::from(200),
             nonce: 3,
@@ -1440,10 +1437,18 @@ mod tests {
         .into_iter();
         state.commit_iter(&mut iter);
 
-        // Verify cache storage reflects latest values via `Database::storage`.
-        assert_eq!(state.storage(addr_existing, slot1).unwrap(), StorageValue::from(10));
-        assert_eq!(state.storage(addr_existing, slot2).unwrap(), StorageValue::from(88));
-        assert_eq!(state.storage(addr_created, slot1).unwrap(), StorageValue::from(42));
+        assert_eq!(
+            Database::storage(&mut state, addr_existing, slot1).unwrap(),
+            StorageValue::from(10)
+        );
+        assert_eq!(
+            Database::storage(&mut state, addr_existing, slot2).unwrap(),
+            StorageValue::from(88)
+        );
+        assert_eq!(
+            Database::storage(&mut state, addr_created, slot1).unwrap(),
+            StorageValue::from(42)
+        );
 
         let ts = state.transition_state.as_ref().unwrap();
         let existing_t = &ts.transitions[&addr_existing];
@@ -1469,5 +1474,99 @@ mod tests {
             )])
         );
         assert!(bundle.state[&addr_destroyed].info.is_none());
+    }
+
+    #[test]
+    fn database_storage_propagates_missing_witness_without_caching_zero() {
+        use database_interface::DBErrorMarker;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct MissingWitnessErr;
+
+        impl core::fmt::Display for MissingWitnessErr {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("missing witness")
+            }
+        }
+
+        impl core::error::Error for MissingWitnessErr {}
+        impl DBErrorMarker for MissingWitnessErr {}
+
+        struct MissingSlotDb {
+            contract: Address,
+            info: AccountInfo,
+            slot: StorageKey,
+        }
+
+        impl Database for MissingSlotDb {
+            type Error = MissingWitnessErr;
+
+            fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                Ok((address == self.contract).then(|| self.info.clone()))
+            }
+
+            fn code_by_hash(&mut self, _code_hash: B256) -> Result<Bytecode, Self::Error> {
+                Ok(Bytecode::default())
+            }
+
+            fn storage(
+                &mut self,
+                address: Address,
+                index: StorageKey,
+            ) -> Result<StorageValue, Self::Error> {
+                if address == self.contract && index == self.slot {
+                    return Err(MissingWitnessErr);
+                }
+                Ok(StorageValue::ZERO)
+            }
+
+            fn block_hash(&mut self, _number: u64) -> Result<B256, Self::Error> {
+                Ok(B256::ZERO)
+            }
+        }
+
+        let contract = Address::from_slice(&[0x55; 20]);
+        let slot = StorageKey::from(7);
+        let code = Bytecode::new_legacy([0x60, 0x00, 0x00].into());
+        let info = AccountInfo {
+            balance: U256::from(10),
+            nonce: 1,
+            code_hash: code.hash_slow(),
+            code: Some(code),
+            account_id: None,
+        };
+
+        let mut fresh = State::builder()
+            .with_database(MissingSlotDb {
+                contract,
+                info: info.clone(),
+                slot,
+            })
+            .build();
+        assert!(matches!(
+            Database::storage(&mut fresh, contract, slot),
+            Err(EvmDatabaseError::Database(MissingWitnessErr))
+        ));
+        assert!(matches!(
+            Database::storage(&mut fresh, contract, slot),
+            Err(EvmDatabaseError::Database(MissingWitnessErr))
+        ));
+
+        let mut primed = State::builder()
+            .with_database(MissingSlotDb {
+                contract,
+                info,
+                slot,
+            })
+            .build();
+        assert!(Database::basic(&mut primed, contract).unwrap().is_some());
+        assert!(matches!(
+            Database::storage(&mut primed, contract, slot),
+            Err(EvmDatabaseError::Database(MissingWitnessErr))
+        ));
+        assert!(matches!(
+            Database::storage(&mut primed, contract, slot),
+            Err(EvmDatabaseError::Database(MissingWitnessErr))
+        ));
     }
 }
