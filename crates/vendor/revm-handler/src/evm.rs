@@ -128,19 +128,9 @@ pub trait EvmTr {
     ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>>;
 
     #[doc(hidden)]
-    #[inline]
     fn frame_step(
         &mut self,
-    ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>> {
-        let result = match self.frame_run()? {
-            ItemOrResult::Item(init) => match self.frame_init(init)? {
-                ItemOrResult::Item(_) => return Ok(None),
-                ItemOrResult::Result(result) => result,
-            },
-            ItemOrResult::Result(result) => result,
-        };
-        self.frame_return_result(result)
-    }
+    ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>>;
 }
 
 #[inline(always)]
