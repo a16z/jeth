@@ -62,6 +62,57 @@ pub trait Jumps {
     fn pc_of(&self, ip: Ip) -> usize;
 }
 
+/// Zero-sized type-equality witness guaranteeing `A` and `B` are the same type.
+///
+/// Only constructible via the crate-private `Self::REFL`, so external safe trait
+/// implementations can never forge a witness for a concrete type.
+#[doc(hidden)]
+pub struct TypeWitness<A, B>(core::marker::PhantomData<(*mut A, *mut B)>);
+
+impl<A, B> core::fmt::Debug for TypeWitness<A, B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TypeWitness")
+    }
+}
+
+impl<A, B> Clone for TypeWitness<A, B> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, B> Copy for TypeWitness<A, B> {}
+
+impl<T> TypeWitness<T, T> {
+    pub(crate) const REFL: Self = Self(core::marker::PhantomData);
+}
+
+impl<A, B> TypeWitness<A, B> {
+    #[inline(always)]
+    pub(crate) fn as_ref(self, value: &A) -> &B {
+        // SAFETY: `TypeWitness<A, B>` has a private field and is only constructible
+        // via `TypeWitness::<T, T>::REFL` (invariant in both parameters), so `A == B`.
+        unsafe { &*core::ptr::from_ref(value).cast::<B>() }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline(always)]
+    pub(crate) fn as_mut(self, value: &mut A) -> &mut B {
+        // SAFETY: `TypeWitness<A, B>` has a private field and is only constructible
+        // via `TypeWitness::<T, T>::REFL` (invariant in both parameters), so `A == B`.
+        unsafe { &mut *core::ptr::from_mut(value).cast::<B>() }
+    }
+}
+
 /// Trait for Interpreter memory operations.
 pub trait MemoryTr {
     /// Sets memory data at given offset from data with a given data_offset and len.
@@ -147,6 +198,16 @@ pub trait MemoryTr {
     /// Panics if `offset + 32` is out of scope of allocated memory.
     fn set_u256(&mut self, offset: usize, value: U256) {
         self.set(offset, &value.to_be_bytes::<32>());
+    }
+
+    /// Returns a type-equality witness for concrete [`crate::SharedMemory`].
+    #[doc(hidden)]
+    #[inline(always)]
+    fn memory_witness() -> Option<TypeWitness<Self, crate::SharedMemory>>
+    where
+        Self: Sized,
+    {
+        None
     }
 
     /// Resizes memory to new size
@@ -305,6 +366,16 @@ pub trait StackTr {
     /// Returns `true` if duplicate was successful, `false` if stack underflow.
     #[must_use]
     fn dup(&mut self, n: usize) -> bool;
+
+    /// Returns a type-equality witness for concrete [`crate::Stack`].
+    #[doc(hidden)]
+    #[inline(always)]
+    fn stack_witness() -> Option<TypeWitness<Self, crate::Stack>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// Returns return data.

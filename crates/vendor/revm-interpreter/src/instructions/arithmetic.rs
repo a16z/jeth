@@ -86,9 +86,7 @@ pub(super) fn div_word(a: U256, b: &mut U256) {
 #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
 #[inline(always)]
 pub(super) fn div_word(a: U256, b: &mut U256) {
-    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
-    // 32 bytes from `a` and `b` and rewrites `b` in place.
-    unsafe { jeth_div_u256(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr()) }
+    div_word_ref(&a, b);
 }
 
 #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
@@ -107,6 +105,20 @@ pub(super) fn rem_word(a: &U256, b: &mut U256) {
     unsafe { jeth_rem_u256(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr()) }
 }
 
+#[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+#[inline(always)]
+pub(super) fn div_word_ref(a: &U256, b: &mut U256) {
+    div_word(*a, b);
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+#[inline(always)]
+pub(super) fn div_word_ref(a: &U256, b: &mut U256) {
+    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
+    // 32 bytes from `a` and `b` and rewrites `b` in place.
+    unsafe { jeth_div_u256(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr()) }
+}
+
 /// Implements the ADD instruction - adds two values from stack.
 pub fn add<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
@@ -120,7 +132,6 @@ pub fn add<WIRE: InterpreterTypes, H: ?Sized>(
 }
 
 /// Implements the MUL instruction - multiplies two values from stack.
-#[inline(always)]
 pub fn mul<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -145,7 +156,6 @@ pub fn sub<WIRE: InterpreterTypes, H: ?Sized>(
 }
 
 /// Implements the DIV instruction - divides two values from stack.
-#[inline(always)]
 pub fn div<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -153,7 +163,7 @@ pub fn div<WIRE: InterpreterTypes, H: ?Sized>(
     let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, DIV);
     popn_top!([op1], op2, interpreter);
-    div_word(op1, op2);
+    div_word_ref(&op1, op2);
     ip
 }
 
@@ -237,7 +247,7 @@ unsafe extern "C" {
 
 #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
 #[inline(always)]
-fn add_mod(a: &U256, b: &U256, m: &mut U256) {
+pub(super) fn add_mod(a: &U256, b: &U256, m: &mut U256) {
     // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
     // 32 bytes from `a`, `b`, and `m` and rewrites `m` in place.
     unsafe {
@@ -251,7 +261,7 @@ fn add_mod(a: &U256, b: &U256, m: &mut U256) {
 
 #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
 #[inline(always)]
-fn add_mod(a: &U256, b: &U256, m: &mut U256) {
+pub(super) fn add_mod(a: &U256, b: &U256, m: &mut U256) {
     *m = a.add_mod(*b, *m);
 }
 
@@ -267,7 +277,7 @@ unsafe extern "C" {
 
 #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
 #[inline(always)]
-fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
+pub(super) fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
     // 32 bytes from `a`, `b`, and `m` and rewrites `m` in place.
     unsafe {
@@ -284,7 +294,7 @@ fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     not(all(target_arch = "riscv64", feature = "div-hints"))
 ))]
 #[inline(always)]
-fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
+pub(super) fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
     // 32 bytes from `a` and `b` and rewrites `m` in place.
     unsafe {
@@ -301,7 +311,7 @@ fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     all(target_arch = "riscv64", feature = "div-hints")
 )))]
 #[inline(always)]
-fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
+pub(super) fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     *m = a.mul_mod(*b, *m);
 }
 
@@ -347,7 +357,6 @@ pub fn exp<WIRE: InterpreterTypes, H: Host + ?Sized>(
 ///
 /// Similarly, if `b == 0` then the yellow paper says the output should start with all zeros,
 /// then end with bits from `b`; this is equal to `y & mask` where `&` is bitwise `AND`.
-#[inline(always)]
 pub fn signextend<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,

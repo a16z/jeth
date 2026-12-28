@@ -45,4 +45,13 @@ if [[ $(uniq <<< "$handlers" | wc -l) -ne 9 || -n $(uniq -d <<< "$handlers") ]];
     printf 'jump fusion needs one copy of each handler; found:\n%s\n' "$handlers" >&2
     exit 1
 fi
+# Threaded dispatch likewise gates on one copy of each skipped fusion target
+# checked in revm-interpreter's threaded::matches_threaded.
+threaded_handlers=$("${NM:-llvm-nm}" --demangle "$guest_elf" |
+    grep -E ' revm_interpreter::instructions::threaded::(op_add|op_mul|op_sub|op_bitand|op_shl|op_shr|op_calldataload|op_mload|op_mstore|op_push1_dispatch|op_dup::<[123]|op_swap::<[12])[:,]' |
+    sed -E 's/^[0-9a-f]+ . //; s/::<([123]),.*/ \1/; s/::<.*//' | sort)
+if [[ $(uniq <<< "$threaded_handlers" | wc -l) -ne 15 || -n $(uniq -d <<< "$threaded_handlers") ]]; then
+    printf 'threaded dispatch needs one copy of each gated handler; found:\n%s\n' "$threaded_handlers" >&2
+    exit 1
+fi
 cp -- "$guest_elf" "$guest_output"
