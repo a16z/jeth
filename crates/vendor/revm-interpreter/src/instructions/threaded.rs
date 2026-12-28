@@ -1,0 +1,4704 @@
+//! Direct-threaded tail-call dispatch loop for bare-metal RV64 (`explicit_tail_calls`).
+//!
+//! Hot opcodes carry `(ip, ctx, tbl, sp, gas, stack_base, stack_end)` in registers
+//! `a0..a6` across `become` jumps; remaining opcodes flush `(sp, gas)` to `Interpreter`
+//! through one shared [`cold_trampoline`], execute the stock handler from `tbl`,
+//! and reload on non-null `Ip`. Under `#[cfg(test)]` on non-tail-call targets, the same
+//! handlers return the next register tuple to a driver loop so host and QEMU tests
+//! exercise the exact fast-path code.
+
+use super::{arithmetic, bitwise, i256, Instruction, InstructionTable};
+use crate::{
+    interpreter::HostGuard,
+    interpreter_types::{
+        InputsTr, InterpreterTypes, Jumps, LegacyBytecode, LoopControl, MemoryTr, ReturnData,
+        StackTr,
+    },
+    CallInput, Host, InstructionContext, InstructionResult, Interpreter, Ip,
+};
+use bytecode::opcode::*;
+use primitives::{hardfork::SpecId, hints_util::unlikely, B256, KECCAK_EMPTY, U256};
+
+#[cfg(not(feature = "push-jump-fusion"))]
+use super::control;
+#[cfg(feature = "push-jump-fusion")]
+use super::fusion;
+
+const DEST_COST: u64 = super::static_gas(JUMPDEST, SpecId::FRONTIER);
+const BASE_COST: u64 = super::static_gas(POP, SpecId::FRONTIER);
+const VERYLOW_COST: u64 = super::static_gas(ADD, SpecId::FRONTIER);
+const LOW_COST: u64 = super::static_gas(MUL, SpecId::FRONTIER);
+const MID_COST: u64 = super::static_gas(JUMP, SpecId::FRONTIER);
+const HIGH_COST: u64 = super::static_gas(JUMPI, SpecId::FRONTIER);
+const KECCAK256_COST: u64 = super::static_gas(KECCAK256, SpecId::FRONTIER);
+const KECCAK_EMPTY_U256: U256 = U256::from_be_bytes(KECCAK_EMPTY.0);
+
+const _: () = {
+    const OPS_ZERO: &[u8] = &[STOP, INVALID];
+    const OPS_BASE: &[u8] = &[
+        POP,
+        PUSH0,
+        PC,
+        MSIZE,
+        GAS,
+        ADDRESS,
+        CALLER,
+        CALLVALUE,
+        CALLDATASIZE,
+        CODESIZE,
+        RETURNDATASIZE,
+        TIMESTAMP,
+    ];
+    const OPS_VERYLOW: &[u8] = &[
+        ADD,
+        SUB,
+        LT,
+        GT,
+        SLT,
+        SGT,
+        EQ,
+        ISZERO,
+        AND,
+        OR,
+        XOR,
+        NOT,
+        BYTE,
+        SHL,
+        SHR,
+        SAR,
+        CALLDATALOAD,
+        MLOAD,
+        MSTORE,
+        MSTORE8,
+        PUSH1,
+        PUSH2,
+        PUSH4,
+        PUSH32,
+        DUP1,
+        DUP16,
+        SWAP1,
+        SWAP16,
+    ];
+    const OPS_LOW: &[u8] = &[MUL, DIV, SDIV, MOD, SMOD, SIGNEXTEND, CLZ];
+    const OPS_MID: &[u8] = &[ADDMOD, MULMOD, JUMP];
+
+    assert!(super::static_gas_is_spec_independent(JUMPDEST));
+    assert!(super::static_gas_is_spec_independent(JUMPI));
+    assert!(super::static_gas_is_spec_independent(KECCAK256));
+    assert!(JUMPI == JUMP + 1);
+
+    let mut i = 0;
+    while i < OPS_ZERO.len() {
+        assert!(super::static_gas_is_spec_independent(OPS_ZERO[i]));
+        assert!(super::static_gas(OPS_ZERO[i], SpecId::FRONTIER) == 0);
+        i += 1;
+    }
+    i = 0;
+    while i < OPS_BASE.len() {
+        assert!(super::static_gas_is_spec_independent(OPS_BASE[i]));
+        assert!(super::static_gas(OPS_BASE[i], SpecId::FRONTIER) == BASE_COST);
+        i += 1;
+    }
+    i = 0;
+    while i < OPS_VERYLOW.len() {
+        assert!(super::static_gas_is_spec_independent(OPS_VERYLOW[i]));
+        assert!(super::static_gas(OPS_VERYLOW[i], SpecId::FRONTIER) == VERYLOW_COST);
+        i += 1;
+    }
+    i = 0;
+    while i < OPS_LOW.len() {
+        assert!(super::static_gas_is_spec_independent(OPS_LOW[i]));
+        assert!(super::static_gas(OPS_LOW[i], SpecId::FRONTIER) == LOW_COST);
+        i += 1;
+    }
+    i = 0;
+    while i < OPS_MID.len() {
+        assert!(super::static_gas_is_spec_independent(OPS_MID[i]));
+        assert!(super::static_gas(OPS_MID[i], SpecId::FRONTIER) == MID_COST);
+        i += 1;
+    }
+};
+
+#[cfg(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+))]
+pub(crate) type ThreadedRet = ();
+
+#[cfg(not(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+)))]
+pub(crate) type ThreadedRet = Option<(Ip, *mut U256, u64, *mut U256, *mut U256)>;
+
+pub(crate) type ThreadedHandler<W, H> = fn(
+    Ip,
+    *mut Interpreter<W>,
+    *const InstructionTable<W, H>,
+    *mut U256,
+    u64,
+    *mut U256,
+    *mut U256,
+) -> ThreadedRet;
+
+#[cfg(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+))]
+macro_rules! dispatch_next {
+    ($next_ip:expr, $ctx:expr, $tbl:expr, $sp:expr, $gas:expr, $base:expr, $end:expr) => {{
+        let next_ip: Ip = $next_ip;
+        // SAFETY: analysed bytecode is padded with trailing STOP, so `next_ip`
+        // points at an in-bounds opcode byte and `next_ip.add(1)` is valid.
+        let (next_op, next_after) = unsafe { (*next_ip, next_ip.add(1)) };
+        // SAFETY: `$tbl` is a live 256-entry `InstructionTable`; `next_op as usize < 256`.
+        let next_fn = unsafe { (*$tbl).get_unchecked(next_op as usize).threaded_ };
+        become next_fn(next_after, $ctx, $tbl, $sp, $gas, $base, $end)
+    }};
+}
+
+#[cfg(not(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+)))]
+macro_rules! dispatch_next {
+    ($next_ip:expr, $ctx:expr, $tbl:expr, $sp:expr, $gas:expr, $base:expr, $end:expr) => {{
+        let _ = ($ctx, $tbl);
+        return Some(($next_ip, $sp, $gas, $base, $end));
+    }};
+}
+
+#[cfg(all(
+    feature = "push-jump-fusion",
+    target_arch = "riscv64",
+    target_os = "none",
+    not(feature = "jolt-byte-swap")
+))]
+macro_rules! dispatch_next_with_op {
+    ($next_op:expr, $next_ip:expr, $ctx:expr, $tbl:expr, $sp:expr, $gas:expr, $base:expr, $end:expr) => {{
+        let next_op: u8 = $next_op;
+        // SAFETY: caller loaded `next_op == *$next_ip` in padded bytecode.
+        let next_after = unsafe { ($next_ip).add(1) };
+        // SAFETY: `$tbl` is a live 256-entry `InstructionTable`; `next_op as usize < 256`.
+        let next_fn = unsafe { (*$tbl).get_unchecked(next_op as usize).threaded_ };
+        become next_fn(next_after, $ctx, $tbl, $sp, $gas, $base, $end)
+    }};
+}
+
+#[cfg(all(
+    feature = "push-jump-fusion",
+    not(all(
+        target_arch = "riscv64",
+        target_os = "none",
+        not(feature = "jolt-byte-swap")
+    ))
+))]
+macro_rules! dispatch_next_with_op {
+    ($next_op:expr, $next_ip:expr, $ctx:expr, $tbl:expr, $sp:expr, $gas:expr, $base:expr, $end:expr) => {{
+        let _ = ($next_op, $ctx, $tbl);
+        return Some(($next_ip, $sp, $gas, $base, $end));
+    }};
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+))]
+macro_rules! tail_call {
+    ($call:expr) => {
+        become $call
+    };
+}
+
+#[cfg(not(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+)))]
+macro_rules! tail_call {
+    ($call:expr) => {
+        return $call
+    };
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+))]
+macro_rules! halt_return {
+    () => {
+        ()
+    };
+}
+
+#[cfg(not(all(
+    target_arch = "riscv64",
+    target_os = "none",
+    feature = "push-jump-fusion",
+    not(feature = "jolt-byte-swap")
+)))]
+macro_rules! halt_return {
+    () => {
+        None
+    };
+}
+
+/// Charges a compile-time static gas cost (`1..=2047`) using `sub_const` and a
+/// sign-bit check (`addi a4, a4, -COST; bltz a4, .oog` on RV64). Relies on
+/// [`try_run_threaded`] and [`cold_trampoline`] maintaining `0 <= gas <= i64::MAX`.
+macro_rules! charge_static_gas {
+    ($gas:expr, $cost:expr, $ctx:expr, $sp:expr) => {{
+        let new_gas = crate::gas::sub_const::<{ $cost }>($gas);
+        if unlikely((new_gas as i64) < 0) {
+            return halt_oog_threaded($ctx, $sp);
+        }
+        new_gas
+    }};
+}
+
+/// Checks that every slot skipped by a fused or jump-eliding threaded handler
+/// still holds its stock handler. Non-skipped slots replaced via
+/// [`Instruction::new`] automatically carry [`cold_trampoline`] in `threaded_`
+/// and execute their custom handler without falling back to the plain loop.
+#[inline(always)]
+pub(crate) fn matches_threaded<W: InterpreterTypes, H: Host + ?Sized>(
+    table: &InstructionTable<W, H>,
+) -> bool {
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        #[inline(always)]
+        fn same<W: InterpreterTypes, H: Host + ?Sized>(
+            a: ThreadedHandler<W, H>,
+            b: ThreadedHandler<W, H>,
+        ) -> bool {
+            core::ptr::fn_addr_eq(a, b)
+        }
+        fusion::matches(table)
+            && same(table[ADD as usize].threaded_, op_add::<W, H>)
+            && same(table[MUL as usize].threaded_, op_mul::<W, H>)
+            && same(table[SUB as usize].threaded_, op_sub::<W, H>)
+            && same(table[AND as usize].threaded_, op_bitand::<W, H>)
+            && same(table[SHL as usize].threaded_, op_shl::<W, H>)
+            && same(table[SHR as usize].threaded_, op_shr::<W, H>)
+            && same(
+                table[CALLDATALOAD as usize].threaded_,
+                op_calldataload::<W, H>,
+            )
+            && same(table[MLOAD as usize].threaded_, op_mload::<W, H>)
+            && same(table[MSTORE as usize].threaded_, op_mstore::<W, H>)
+            && same(table[PUSH1 as usize].threaded_, op_push1_dispatch::<W, H>)
+            && same(table[DUP1 as usize].threaded_, op_dup::<1, W, H>)
+            && same(table[DUP2 as usize].threaded_, op_dup::<2, W, H>)
+            && same(table[DUP3 as usize].threaded_, op_dup::<3, W, H>)
+            && same(table[SWAP1 as usize].threaded_, op_swap::<1, W, H>)
+            && same(table[SWAP2 as usize].threaded_, op_swap::<2, W, H>)
+    }
+    #[cfg(not(feature = "push-jump-fusion"))]
+    {
+        let dest: fn(Ip, InstructionContext<'_, H, W>) -> Ip = control::jumpdest;
+        core::ptr::fn_addr_eq(table[JUMPDEST as usize].fn_, dest)
+    }
+}
+
+/// Attaches the direct-threaded fast handlers to the default instruction table.
+/// Any slot subsequently overwritten via [`Instruction::new`] or
+/// [`Instruction::unknown`] resets `threaded_` to [`cold_trampoline`].
+pub(crate) const fn attach_fast_handlers<W: InterpreterTypes, H: Host + ?Sized>(
+    mut t: [Instruction<W, H>; 256],
+) -> [Instruction<W, H>; 256] {
+    t[STOP as usize].threaded_ = op_stop::<W, H>;
+    t[ADD as usize].threaded_ = op_add::<W, H>;
+    t[MUL as usize].threaded_ = op_mul::<W, H>;
+    t[SUB as usize].threaded_ = op_sub::<W, H>;
+    t[DIV as usize].threaded_ = op_div::<W, H>;
+    t[SDIV as usize].threaded_ = op_sdiv::<W, H>;
+    t[MOD as usize].threaded_ = op_rem::<W, H>;
+    t[SMOD as usize].threaded_ = op_smod::<W, H>;
+    t[ADDMOD as usize].threaded_ = op_addmod::<W, H>;
+    t[MULMOD as usize].threaded_ = op_mulmod::<W, H>;
+    t[SIGNEXTEND as usize].threaded_ = op_signextend::<W, H>;
+
+    t[SLT as usize].threaded_ = op_slt::<W, H>;
+    t[SGT as usize].threaded_ = op_sgt::<W, H>;
+    t[AND as usize].threaded_ = op_bitand::<W, H>;
+    t[OR as usize].threaded_ = op_bitor::<W, H>;
+    t[XOR as usize].threaded_ = op_bitxor::<W, H>;
+    t[NOT as usize].threaded_ = op_not::<W, H>;
+    t[BYTE as usize].threaded_ = op_byte::<W, H>;
+    t[SHL as usize].threaded_ = op_shl::<W, H>;
+    t[SHR as usize].threaded_ = op_shr::<W, H>;
+    t[SAR as usize].threaded_ = op_sar::<W, H>;
+    t[CLZ as usize].threaded_ = op_clz::<W, H>;
+
+    t[KECCAK256 as usize].threaded_ = op_keccak256::<W, H>;
+
+    t[ADDRESS as usize].threaded_ = op_address::<W, H>;
+    t[CALLER as usize].threaded_ = op_caller::<W, H>;
+    t[CALLVALUE as usize].threaded_ = op_callvalue::<W, H>;
+    t[CALLDATALOAD as usize].threaded_ = op_calldataload::<W, H>;
+    t[CALLDATASIZE as usize].threaded_ = op_calldatasize::<W, H>;
+    t[CODESIZE as usize].threaded_ = op_codesize::<W, H>;
+    t[RETURNDATASIZE as usize].threaded_ = op_returndatasize::<W, H>;
+    t[TIMESTAMP as usize].threaded_ = op_timestamp::<W, H>;
+
+    t[POP as usize].threaded_ = op_pop::<W, H>;
+    t[MLOAD as usize].threaded_ = op_mload::<W, H>;
+    t[MSTORE as usize].threaded_ = op_mstore::<W, H>;
+    t[MSTORE8 as usize].threaded_ = op_mstore8::<W, H>;
+    t[JUMP as usize].threaded_ = op_jump::<W, H>;
+    t[JUMPI as usize].threaded_ = op_jumpi::<W, H>;
+    t[PC as usize].threaded_ = op_pc::<W, H>;
+    t[MSIZE as usize].threaded_ = op_msize::<W, H>;
+    t[GAS as usize].threaded_ = op_gas::<W, H>;
+    t[JUMPDEST as usize].threaded_ = op_jumpdest::<W, H>;
+
+    t[PUSH0 as usize].threaded_ = op_push0::<W, H>;
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        t[PUSH1 as usize].threaded_ = op_push1_dispatch::<W, H>;
+    }
+    #[cfg(not(feature = "push-jump-fusion"))]
+    {
+        t[PUSH1 as usize].threaded_ = op_push::<1, W, H>;
+    }
+    t[PUSH3 as usize].threaded_ = op_push::<3, W, H>;
+    t[PUSH5 as usize].threaded_ = op_push::<5, W, H>;
+    t[PUSH6 as usize].threaded_ = op_push::<6, W, H>;
+    t[PUSH7 as usize].threaded_ = op_push::<7, W, H>;
+    t[PUSH8 as usize].threaded_ = op_push::<8, W, H>;
+    t[PUSH9 as usize].threaded_ = op_push::<9, W, H>;
+    t[PUSH10 as usize].threaded_ = op_push::<10, W, H>;
+    t[PUSH11 as usize].threaded_ = op_push::<11, W, H>;
+    t[PUSH12 as usize].threaded_ = op_push::<12, W, H>;
+    t[PUSH13 as usize].threaded_ = op_push::<13, W, H>;
+    t[PUSH14 as usize].threaded_ = op_push::<14, W, H>;
+    t[PUSH15 as usize].threaded_ = op_push::<15, W, H>;
+    t[PUSH16 as usize].threaded_ = op_push::<16, W, H>;
+    t[PUSH17 as usize].threaded_ = op_push::<17, W, H>;
+    t[PUSH18 as usize].threaded_ = op_push::<18, W, H>;
+    t[PUSH19 as usize].threaded_ = op_push::<19, W, H>;
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        t[PUSH20 as usize].threaded_ = op_push20::<W, H>;
+    }
+    #[cfg(not(feature = "push-jump-fusion"))]
+    {
+        t[PUSH20 as usize].threaded_ = op_push::<20, W, H>;
+    }
+    t[PUSH21 as usize].threaded_ = op_push::<21, W, H>;
+    t[PUSH22 as usize].threaded_ = op_push::<22, W, H>;
+    t[PUSH23 as usize].threaded_ = op_push::<23, W, H>;
+    t[PUSH24 as usize].threaded_ = op_push::<24, W, H>;
+    t[PUSH25 as usize].threaded_ = op_push::<25, W, H>;
+    t[PUSH26 as usize].threaded_ = op_push::<26, W, H>;
+    t[PUSH27 as usize].threaded_ = op_push::<27, W, H>;
+    t[PUSH28 as usize].threaded_ = op_push::<28, W, H>;
+    t[PUSH29 as usize].threaded_ = op_push::<29, W, H>;
+    t[PUSH30 as usize].threaded_ = op_push::<30, W, H>;
+    t[PUSH31 as usize].threaded_ = op_push::<31, W, H>;
+    t[PUSH32 as usize].threaded_ = op_push::<32, W, H>;
+
+    t[DUP1 as usize].threaded_ = op_dup::<1, W, H>;
+    t[DUP2 as usize].threaded_ = op_dup::<2, W, H>;
+    t[DUP3 as usize].threaded_ = op_dup::<3, W, H>;
+    t[DUP4 as usize].threaded_ = op_dup::<4, W, H>;
+    t[DUP5 as usize].threaded_ = op_dup::<5, W, H>;
+    t[DUP6 as usize].threaded_ = op_dup::<6, W, H>;
+    t[DUP7 as usize].threaded_ = op_dup::<7, W, H>;
+    t[DUP8 as usize].threaded_ = op_dup::<8, W, H>;
+    t[DUP9 as usize].threaded_ = op_dup::<9, W, H>;
+    t[DUP10 as usize].threaded_ = op_dup::<10, W, H>;
+    t[DUP11 as usize].threaded_ = op_dup::<11, W, H>;
+    t[DUP12 as usize].threaded_ = op_dup::<12, W, H>;
+    t[DUP13 as usize].threaded_ = op_dup::<13, W, H>;
+    t[DUP14 as usize].threaded_ = op_dup::<14, W, H>;
+    t[DUP15 as usize].threaded_ = op_dup::<15, W, H>;
+    t[DUP16 as usize].threaded_ = op_dup::<16, W, H>;
+
+    t[SWAP1 as usize].threaded_ = op_swap::<1, W, H>;
+    t[SWAP2 as usize].threaded_ = op_swap::<2, W, H>;
+    t[SWAP3 as usize].threaded_ = op_swap::<3, W, H>;
+    t[SWAP4 as usize].threaded_ = op_swap::<4, W, H>;
+    t[SWAP5 as usize].threaded_ = op_swap::<5, W, H>;
+    t[SWAP6 as usize].threaded_ = op_swap::<6, W, H>;
+    t[SWAP7 as usize].threaded_ = op_swap::<7, W, H>;
+    t[SWAP8 as usize].threaded_ = op_swap::<8, W, H>;
+    t[SWAP9 as usize].threaded_ = op_swap::<9, W, H>;
+    t[SWAP10 as usize].threaded_ = op_swap::<10, W, H>;
+    t[SWAP11 as usize].threaded_ = op_swap::<11, W, H>;
+    t[SWAP12 as usize].threaded_ = op_swap::<12, W, H>;
+    t[SWAP13 as usize].threaded_ = op_swap::<13, W, H>;
+    t[SWAP14 as usize].threaded_ = op_swap::<14, W, H>;
+    t[SWAP15 as usize].threaded_ = op_swap::<15, W, H>;
+    t[SWAP16 as usize].threaded_ = op_swap::<16, W, H>;
+
+    t[INVALID as usize].threaded_ = op_invalid::<W, H>;
+
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        t[PUSH2 as usize].threaded_ = op_fusion_push2::<W, H>;
+        t[PUSH4 as usize].threaded_ = op_fusion_push4::<W, H>;
+        t[ISZERO as usize].threaded_ = op_fusion_test_jump::<false, W, H>;
+        t[EQ as usize].threaded_ = op_fusion_test_jump::<true, W, H>;
+        t[LT as usize].threaded_ = op_fusion_cmp_jump::<false, W, H>;
+        t[GT as usize].threaded_ = op_fusion_cmp_jump::<true, W, H>;
+    }
+    #[cfg(not(feature = "push-jump-fusion"))]
+    {
+        t[PUSH2 as usize].threaded_ = op_push::<2, W, H>;
+        t[PUSH4 as usize].threaded_ = op_push::<4, W, H>;
+        t[ISZERO as usize].threaded_ = op_iszero::<W, H>;
+        t[EQ as usize].threaded_ = op_eq::<W, H>;
+        t[LT as usize].threaded_ = op_lt::<W, H>;
+        t[GT as usize].threaded_ = op_gt::<W, H>;
+    }
+
+    t
+}
+
+/// Runs `interpreter` through the direct-threaded entries embedded in `instruction_table`
+/// if its stack exposes raw pointers, `gas <= i64::MAX`, and skipped fusion/JUMPDEST slots
+/// hold stock handlers. Returns `true` when the frame produced an action, `false` to run
+/// (or resume) the plain loop.
+#[inline]
+pub(crate) fn try_run_threaded<W: InterpreterTypes, H: Host + ?Sized>(
+    interpreter: &mut Interpreter<W>,
+    instruction_table: &InstructionTable<W, H>,
+    host: &mut H,
+) -> bool {
+    let gas = interpreter.gas.remaining();
+    if unlikely((gas as i64) < 0) {
+        return false;
+    }
+    let Some((sp, stack_base, stack_end)) = interpreter.stack.raw_ptrs() else {
+        return false;
+    };
+    if !matches_threaded(instruction_table) {
+        return false;
+    }
+
+    let tbl: *const InstructionTable<W, H> = instruction_table;
+    let ip = interpreter.bytecode.ip();
+
+    let host_guard = HostGuard::new(interpreter, host);
+    let ctx: *mut Interpreter<W> = &mut *host_guard.interpreter;
+
+    #[cfg(all(
+        target_arch = "riscv64",
+        target_os = "none",
+        feature = "push-jump-fusion",
+        not(feature = "jolt-byte-swap")
+    ))]
+    {
+        // SAFETY: analysed bytecode is padded with STOP; `tbl` and `host_guard`
+        // remain live for the entire dispatch chain.
+        let (first_op, first_after) = unsafe { (*ip, ip.add(1)) };
+        let first_fn = unsafe { (*tbl).get_unchecked(first_op as usize).threaded_ };
+        first_fn(first_after, ctx, tbl, sp, gas, stack_base, stack_end);
+    }
+
+    #[cfg(not(all(
+        target_arch = "riscv64",
+        target_os = "none",
+        feature = "push-jump-fusion",
+        not(feature = "jolt-byte-swap")
+    )))]
+    {
+        let mut state = Some((ip, sp, gas, stack_base, stack_end));
+        while let Some((cur_ip, cur_sp, cur_gas, cur_base, cur_end)) = state {
+            // SAFETY: analysed bytecode is padded with STOP; `tbl` and `host_guard` are live.
+            let (op, after) = unsafe { (*cur_ip, cur_ip.add(1)) };
+            let handler = unsafe { (*tbl).get_unchecked(op as usize).threaded_ };
+            state = handler(after, ctx, tbl, cur_sp, cur_gas, cur_base, cur_end);
+        }
+    }
+
+    drop(host_guard);
+    interpreter.bytecode.action().is_some()
+}
+
+/// Checks whether at least `k` (`1 <= k <= 17`) words sit below `sp` and returns
+/// `(sp - k, underflow)`. Relies on `Stack::raw_ptrs` enforcing `stack_base >= 17 * 32`,
+/// so `sp.wrapping_sub(k)` cannot wrap below zero.
+#[inline(always)]
+fn check_stack_items(sp: *mut U256, stack_base: *mut U256, k: usize) -> (*mut U256, bool) {
+    debug_assert!((1..=17).contains(&k));
+    let target = sp.wrapping_sub(k);
+    (target, (target as usize) < (stack_base as usize))
+}
+
+#[inline(always)]
+unsafe fn write_u64_word(dst: *mut U256, low: u64) {
+    let out = dst.cast::<u64>();
+    out.write(low);
+    out.add(1).write(0);
+    out.add(2).write(0);
+    out.add(3).write(0);
+}
+
+#[inline(always)]
+unsafe fn reload_state<W: InterpreterTypes>(
+    ctx: *mut Interpreter<W>,
+) -> (*mut U256, u64, *mut U256, *mut U256) {
+    let interp = &mut *ctx;
+    let (sp, base, end) = interp.stack.raw_ptrs().unwrap_unchecked();
+    (sp, interp.gas.remaining(), base, end)
+}
+
+#[cold]
+#[inline(never)]
+fn halt_oog_threaded<W: InterpreterTypes>(ctx: *mut Interpreter<W>, sp: *mut U256) -> ThreadedRet {
+    // SAFETY: `ctx` is uniquely borrowed by the active `run_plain` call; `sp` is valid.
+    let interp = unsafe { &mut *ctx };
+    // SAFETY: fast handlers maintain `base <= sp <= end` with initialized words below `sp`.
+    unsafe { interp.stack.set_raw_top(sp) };
+    let _ = interp.halt_oog();
+    halt_return!()
+}
+
+#[cold]
+#[inline(never)]
+fn halt_underflow_threaded<W: InterpreterTypes>(
+    ctx: *mut Interpreter<W>,
+    sp: *mut U256,
+    gas: u64,
+) -> ThreadedRet {
+    // SAFETY: `ctx` is uniquely borrowed by the active `run_plain` call.
+    let interp = unsafe { &mut *ctx };
+    // SAFETY: fast handlers maintain `base <= sp <= end`.
+    unsafe { interp.stack.set_raw_top(sp) };
+    interp.gas.set_remaining(gas);
+    let _ = interp.halt_underflow();
+    halt_return!()
+}
+
+#[cold]
+#[inline(never)]
+fn halt_overflow_threaded<W: InterpreterTypes>(
+    ctx: *mut Interpreter<W>,
+    sp: *mut U256,
+    gas: u64,
+) -> ThreadedRet {
+    // SAFETY: `ctx` is uniquely borrowed by the active `run_plain` call.
+    let interp = unsafe { &mut *ctx };
+    // SAFETY: fast handlers maintain `base <= sp <= end`.
+    unsafe { interp.stack.set_raw_top(sp) };
+    interp.gas.set_remaining(gas);
+    let _ = interp.halt_overflow();
+    halt_return!()
+}
+
+#[cold]
+#[inline(never)]
+fn halt_result_threaded<W: InterpreterTypes>(
+    ctx: *mut Interpreter<W>,
+    sp: *mut U256,
+    gas: u64,
+    result: InstructionResult,
+) -> ThreadedRet {
+    // SAFETY: `ctx` is uniquely borrowed by the active `run_plain` call.
+    let interp = unsafe { &mut *ctx };
+    // SAFETY: fast handlers maintain `base <= sp <= end`.
+    unsafe { interp.stack.set_raw_top(sp) };
+    interp.gas.set_remaining(gas);
+    let _ = interp.halt(result);
+    halt_return!()
+}
+
+pub(crate) fn cold_trampoline<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`; `ip` was advanced by 1 past the
+    // dispatched opcode; `tbl` and `HostGuard` remain live for the frame.
+    let next_ip = unsafe {
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(sp);
+        interp.gas.set_remaining(gas);
+        let opcode = *ip.sub(1);
+        let instr: Instruction<W, H> = *(*tbl).get_unchecked(opcode as usize);
+        let context = InstructionContext::<H, W>::from_installed(interp);
+        instr.execute(ip, context)
+    };
+    if next_ip.is_null() {
+        return halt_return!();
+    }
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let Some((new_sp, new_base, new_end)) = (unsafe { (*ctx).stack.raw_ptrs() }) else {
+        // Custom handler replaced `stack` with an invalid stack; resume in the plain loop.
+        unsafe { (*ctx).bytecode.set_ip(next_ip) };
+        return halt_return!();
+    };
+    let new_gas = unsafe { (*ctx).gas.remaining() };
+    if unlikely((new_gas as i64) < 0) {
+        // Custom handler raised remaining gas past `i64::MAX`; resume in the plain loop.
+        // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+        unsafe { (*ctx).bytecode.set_ip(next_ip) };
+        return halt_return!();
+    }
+    dispatch_next!(next_ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_stop<W: InterpreterTypes, H: Host + ?Sized>(
+    _ip: Ip,
+    ctx: *mut Interpreter<W>,
+    _tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    halt_result_threaded(ctx, sp, gas, InstructionResult::Stop)
+}
+
+fn op_invalid<W: InterpreterTypes, H: Host + ?Sized>(
+    _ip: Ip,
+    ctx: *mut Interpreter<W>,
+    _tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    halt_result_threaded(ctx, sp, gas, InstructionResult::InvalidFEOpcode)
+}
+
+fn op_pop<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    let sp = unsafe { sp.sub(1) };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_push0<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::SHANGHAI)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, 0);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_push<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ip..ip+N` holds the immediate in padded analysed bytecode; `sp < stack_end`.
+    let (next_ip, sp) = unsafe {
+        crate::interpreter::words::write_be_immediate::<N>(ip, sp);
+        (ip.add(N), sp.add(1))
+    };
+    dispatch_next!(next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+struct Push1Table<W: InterpreterTypes, H: Host + ?Sized>(core::marker::PhantomData<fn(&W, &H)>);
+
+#[cfg(feature = "push-jump-fusion")]
+impl<W: InterpreterTypes, H: Host + ?Sized> Push1Table<W, H> {
+    const TABLE: [ThreadedHandler<W, H>; 256] = {
+        let mut t: [ThreadedHandler<W, H>; 256] = [op_push::<1, W, H>; 256];
+        t[ADD as usize] = op_push1_add::<W, H>;
+        t[MUL as usize] = op_push1_mul::<W, H>;
+        t[SUB as usize] = op_push1_sub::<W, H>;
+        t[LT as usize] = op_push1_cmp::<1, W, H>;
+        t[GT as usize] = op_push1_cmp::<2, W, H>;
+        t[EQ as usize] = op_push1_cmp::<0, W, H>;
+        t[AND as usize] = op_push1_bitand::<W, H>;
+        t[SHL as usize] = op_push1_shl::<W, H>;
+        t[SHR as usize] = op_push1_shr::<W, H>;
+        t[CALLDATALOAD as usize] = op_push1_calldataload::<W, H>;
+        t[MLOAD as usize] = op_push1_mload::<W, H>;
+        t[MSTORE as usize] = op_push1_mstore::<W, H>;
+        t[JUMP as usize] = op_push1_jump::<W, H>;
+        t[JUMPI as usize] = op_push1_jumpi::<W, H>;
+        t[PUSH1 as usize] = op_push1_push1::<W, H>;
+        t[PUSH2 as usize] = op_push1_push2::<W, H>;
+        t[DUP1 as usize] = op_push1_dup1::<W, H>;
+        t[DUP2 as usize] = op_push1_dup::<2, W, H>;
+        t[DUP3 as usize] = op_push1_dup::<3, W, H>;
+        t[SWAP1 as usize] = op_push1_swap1::<W, H>;
+        t[SWAP2 as usize] = op_push1_swap2::<W, H>;
+        t
+    };
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_dispatch<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: `ip` points at PUSH1's immediate byte and `ip + 1` is in padded bytecode.
+    let next_op = unsafe { *ip.add(1) };
+    // SAFETY: `Push1Table::TABLE` has 256 entries; `next_op as usize < 256`.
+    let handler = unsafe { *Push1Table::<W, H>::TABLE.get_unchecked(next_op as usize) };
+    tail_call!(handler(ip, ctx, tbl, sp, gas, stack_base, stack_end))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_add<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `sp > stack_base` checked above; `ip` holds PUSH1's immediate.
+        let ok = unsafe {
+            let imm = *ip as u64;
+            let top = sp.sub(1).cast::<u64>();
+            let l0 = top.read();
+            let (sum, carry) = l0.overflowing_add(imm);
+            if !unlikely(carry) {
+                top.write(sum);
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            // SAFETY: `*(ip + 1) == ADD` (not STOP), so `ip + 2` is in bounds.
+            dispatch_next!(
+                unsafe { ip.add(2) },
+                ctx,
+                tbl,
+                sp,
+                gas_after,
+                stack_base,
+                stack_end
+            );
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_mul<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST + LOW_COST }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `sp > stack_base` checked above; `ip` holds PUSH1's immediate.
+        let ok = unsafe {
+            let top = sp.sub(1).cast::<u64>();
+            if (top.add(1).read() | top.add(2).read() | top.add(3).read()) == 0 {
+                let prod = (top.read() as u128) * (*ip as u128);
+                top.write(prod as u64);
+                top.add(1).write((prod >> 64) as u64);
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            // SAFETY: `*(ip + 1) == MUL` (not STOP), so `ip + 2` is in bounds.
+            dispatch_next!(
+                unsafe { ip.add(2) },
+                ctx,
+                tbl,
+                sp,
+                gas_after,
+                stack_base,
+                stack_end
+            );
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_bitand<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `sp > stack_base` checked above; `ip` holds PUSH1's immediate.
+        unsafe {
+            let imm = *ip as u64;
+            let top = sp.sub(1).cast::<u64>();
+            top.write(top.read() & imm);
+            top.add(1).write(0);
+            top.add(2).write(0);
+            top.add(3).write(0);
+        }
+        // SAFETY: `*(ip + 1) == AND` (not STOP), so `ip + 2` is in bounds.
+        dispatch_next!(
+            unsafe { ip.add(2) },
+            ctx,
+            tbl,
+            sp,
+            gas_after,
+            stack_base,
+            stack_end
+        );
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_sub<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `sp > stack_base` checked above; `ip` holds PUSH1's immediate.
+        let ok = unsafe {
+            let top = sp.sub(1).cast::<u64>();
+            if (top.add(1).read() | top.add(2).read() | top.add(3).read()) == 0 {
+                let imm = *ip as u64;
+                let (diff, borrow) = imm.overflowing_sub(top.read());
+                top.write(diff);
+                if unlikely(borrow) {
+                    top.add(1).write(u64::MAX);
+                    top.add(2).write(u64::MAX);
+                    top.add(3).write(u64::MAX);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            // SAFETY: `*(ip + 1) == SUB` (not STOP), so `ip + 2` is in bounds.
+            dispatch_next!(
+                unsafe { ip.add(2) },
+                ctx,
+                tbl,
+                sp,
+                gas_after,
+                stack_base,
+                stack_end
+            );
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+/// Fused `PUSH1 imm; {EQ=0, LT=1, GT=2}` with 4-op `PUSH2 dst; JUMPI` lookahead.
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_cmp<const KIND: u8, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    if !unlikely(sp == stack_end) && !unlikely(sp == stack_base) {
+        // SAFETY: `sp > stack_base`; `ip` holds PUSH1's immediate and `*(ip + 1)` is EQ/LT/GT
+        // (not STOP), so `ip + 2` is in bounds; if `*(ip + 2) == PUSH2`, `ip + 5` is too.
+        let res = unsafe {
+            let imm = *ip as u64;
+            let l = (*sp.sub(1)).as_limbs();
+            let hi_zero = (l[1] | l[2] | l[3]) == 0;
+            if KIND == 0 {
+                hi_zero && l[0] == imm
+            } else if KIND == 1 {
+                // EVM LT: top < second = imm < x.
+                !hi_zero || imm < l[0]
+            } else {
+                // EVM GT: top > second = imm > x.
+                hi_zero && imm > l[0]
+            }
+        };
+        if unsafe { *ip.add(2) == PUSH2 && *ip.add(5) == JUMPI } {
+            // SAFETY: `ip + 2` is PUSH2 and `ip + 5` is JUMPI (not STOP), so `ip + 6` is in bounds.
+            if let Some((next_ip, new_gas)) =
+                finish_cond_jump_threaded::<
+                    { VERYLOW_COST * 3 + HIGH_COST },
+                    { VERYLOW_COST * 3 + HIGH_COST + DEST_COST },
+                    W,
+                >(ctx, unsafe { ip.add(3) }, unsafe { ip.add(6) }, gas, res)
+            {
+                let new_sp = unsafe { sp.sub(1) };
+                dispatch_next!(next_ip, ctx, tbl, new_sp, new_gas, stack_base, stack_end);
+            }
+        } else {
+            let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+            if !unlikely((gas_after as i64) < 0) {
+                // SAFETY: `sp > stack_base`; `*(ip + 1)` is not STOP.
+                unsafe { write_u64_word(sp.sub(1), u64::from(res)) };
+                dispatch_next!(
+                    unsafe { ip.add(2) },
+                    ctx,
+                    tbl,
+                    sp,
+                    gas_after,
+                    stack_base,
+                    stack_end
+                );
+            }
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_jump<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    const COST: u64 = VERYLOW_COST + MID_COST + DEST_COST;
+    let new_gas = crate::gas::sub_const::<COST>(gas);
+    if !unlikely((new_gas as i64) < 0) && !unlikely(sp == stack_end) {
+        // SAFETY: `ip` holds PUSH1's immediate; `ctx` is uniquely borrowed by `run_plain`.
+        let offset = unsafe { *ip as usize };
+        let bc = unsafe { &mut (*ctx).bytecode };
+        if bc.is_valid_legacy_jump(offset) {
+            // SAFETY: valid JUMPDEST in padded bytecode has at least one byte after it.
+            let next_ip = unsafe { bc.jump_target(offset).add(1) };
+            dispatch_next!(next_ip, ctx, tbl, sp, new_gas, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_jumpi<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    if !unlikely(sp == stack_end) && !unlikely(sp == stack_base) {
+        // SAFETY: `sp > stack_base`; `*(ip + 1) == JUMPI` (not STOP), so `ip + 2` is in bounds.
+        let taken = unsafe { !(*sp.sub(1)).is_zero() };
+        if taken {
+            const TAKEN_COST: u64 = VERYLOW_COST + HIGH_COST + DEST_COST;
+            let new_gas = crate::gas::sub_const::<TAKEN_COST>(gas);
+            let offset = unsafe { *ip as usize };
+            let bc = unsafe { &mut (*ctx).bytecode };
+            if bc.is_valid_legacy_jump(offset) && !unlikely((new_gas as i64) < 0) {
+                let next_ip = unsafe { bc.jump_target(offset).add(1) };
+                let new_sp = unsafe { sp.sub(1) };
+                dispatch_next!(next_ip, ctx, tbl, new_sp, new_gas, stack_base, stack_end);
+            }
+        } else {
+            const FALL_COST: u64 = VERYLOW_COST + HIGH_COST;
+            let new_gas = crate::gas::sub_const::<FALL_COST>(gas);
+            if !unlikely((new_gas as i64) < 0) {
+                let new_sp = unsafe { sp.sub(1) };
+                dispatch_next!(
+                    unsafe { ip.add(2) },
+                    ctx,
+                    tbl,
+                    new_sp,
+                    new_gas,
+                    stack_base,
+                    stack_end
+                );
+            }
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_push1<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: `*(ip + 1) == PUSH1`, so `ip + 2` is its immediate and `ip + 3` is in padded bytecode.
+    let op3 = unsafe { *ip.add(3) };
+    if op3 == MSTORE {
+        let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 3 }>(gas);
+        if !unlikely((gas_after as i64) < 0)
+            && !unlikely((stack_end as usize) - (sp as usize) < 2 * core::mem::size_of::<U256>())
+        {
+            let offset = unsafe { *ip.add(2) as usize };
+            let fits = unsafe {
+                let interp = &*ctx;
+                crate::interpreter::memory_fits_word(&interp.gas, &interp.memory, offset)
+            };
+            if !unlikely(!fits) {
+                // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated;
+                // `*(ip + 3) == MSTORE` (not STOP), so `ip + 4` is in bounds.
+                unsafe {
+                    let val = U256::from_limbs([*ip as u64, 0, 0, 0]);
+                    (*ctx).memory.set_u256_ref(offset, &val);
+                }
+                dispatch_next!(
+                    unsafe { ip.add(4) },
+                    ctx,
+                    tbl,
+                    sp,
+                    gas_after,
+                    stack_base,
+                    stack_end
+                );
+            }
+        }
+    } else {
+        // When `op3` is itself a fused PUSH1 follow-up (other than PUSH1), fall back so
+        // the second PUSH1 fuses with `op3` instead of stealing a higher-value fusion.
+        let op3_handler = unsafe { *Push1Table::<W, H>::TABLE.get_unchecked(op3 as usize) };
+        let op3_is_plain =
+            core::ptr::fn_addr_eq(op3_handler, op_push::<1, W, H> as ThreadedHandler<W, H>)
+                || op3 == PUSH1;
+        if op3_is_plain {
+            let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+            if !unlikely((gas_after as i64) < 0)
+                && !unlikely(
+                    (stack_end as usize) - (sp as usize) < 2 * core::mem::size_of::<U256>(),
+                )
+            {
+                // SAFETY: 2 free stack slots checked above; `ip + 3` is in padded bytecode.
+                let (next_ip, new_sp) = unsafe {
+                    write_u64_word(sp, *ip as u64);
+                    write_u64_word(sp.add(1), *ip.add(2) as u64);
+                    (ip.add(3), sp.add(2))
+                };
+                dispatch_next_with_op!(
+                    op3, next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end
+                );
+            }
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_push2<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // Fused `PUSH1 imm; PUSH2 target; JUMP [+ JUMPDEST]` (common Solidity internal call / return).
+    // SAFETY: `*(ip + 1) == PUSH2`, so `ip + 2..ip + 4` are its immediates and `ip + 4` is in bounds.
+    if unsafe { *ip.add(4) } == JUMP
+        && !unlikely((stack_end as usize) - (sp as usize) < 2 * core::mem::size_of::<U256>())
+    {
+        const COST: u64 = VERYLOW_COST * 2 + MID_COST + DEST_COST;
+        let new_gas = crate::gas::sub_const::<COST>(gas);
+        let offset = unsafe { ((*ip.add(2) as usize) << 8) | (*ip.add(3) as usize) };
+        let bc = unsafe { &mut (*ctx).bytecode };
+        if bc.is_valid_legacy_jump(offset) && !unlikely((new_gas as i64) < 0) {
+            // SAFETY: valid JUMPDEST in padded bytecode; `sp < stack_end`.
+            let (next_ip, new_sp) = unsafe {
+                write_u64_word(sp, *ip as u64);
+                (bc.jump_target(offset).add(1), sp.add(1))
+            };
+            dispatch_next!(next_ip, ctx, tbl, new_sp, new_gas, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_dup<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    const { assert!(N >= 2 && N <= 16) };
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    let (src_word, underflow) = if N == 2 {
+        (sp.wrapping_sub(1), sp == stack_base)
+    } else {
+        check_stack_items(sp, stack_base, N - 1)
+    };
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely((stack_end as usize) - (sp as usize) < 2 * core::mem::size_of::<U256>())
+        && !unlikely(underflow)
+    {
+        // SAFETY: at least `N - 1` words below `sp` and 2 free slots at `sp..stack_end`;
+        // `*(ip + 1) == DUP{N}` (not STOP).
+        let (next_ip, new_sp) = unsafe {
+            let src = src_word.cast::<u64>();
+            let dst = sp.add(1).cast::<u64>();
+            dst.write(src.read());
+            dst.add(1).write(src.add(1).read());
+            dst.add(2).write(src.add(2).read());
+            dst.add(3).write(src.add(3).read());
+            write_u64_word(sp, *ip as u64);
+            (ip.add(2), sp.add(2))
+        };
+        dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_swap2<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    let (slot, underflow) = check_stack_items(sp, stack_base, 2);
+    if !unlikely((gas_after as i64) < 0) && !unlikely(sp == stack_end) && !unlikely(underflow) {
+        // SAFETY: at least 2 words below `sp`, `sp < stack_end`, and `*(ip + 1) == SWAP2` (not STOP).
+        let (next_ip, new_sp) = unsafe {
+            let src = slot.cast::<u64>();
+            let dst = sp.cast::<u64>();
+            let l0 = src.read();
+            let l1 = src.add(1).read();
+            let l2 = src.add(2).read();
+            let l3 = src.add(3).read();
+            dst.write(l0);
+            dst.add(1).write(l1);
+            dst.add(2).write(l2);
+            dst.add(3).write(l3);
+            write_u64_word(slot, *ip as u64);
+            (ip.add(2), sp.add(1))
+        };
+        dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_shl<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+        && !unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::CONSTANTINOPLE))
+    {
+        // SAFETY: `sp > stack_base` checked above; `*ip < 256`.
+        unsafe {
+            shl_in_place(sp.sub(1), *ip as u32);
+        }
+        // SAFETY: `*(ip + 1) == SHL` (not STOP), so `ip + 2` is in bounds.
+        dispatch_next!(
+            unsafe { ip.add(2) },
+            ctx,
+            tbl,
+            sp,
+            gas_after,
+            stack_base,
+            stack_end
+        );
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_shr<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+        && !unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::CONSTANTINOPLE))
+    {
+        // SAFETY: `sp > stack_base` checked above; `*ip < 256`.
+        unsafe {
+            shr_in_place(sp.sub(1), *ip as u32);
+        }
+        // SAFETY: `*(ip + 1) == SHR` (not STOP), so `ip + 2` is in bounds.
+        dispatch_next!(
+            unsafe { ip.add(2) },
+            ctx,
+            tbl,
+            sp,
+            gas_after,
+            stack_base,
+            stack_end
+        );
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+#[cold]
+#[inline(never)]
+unsafe fn copy_calldata_partial(base_ptr: *const u8, offset: usize, len: usize, dst: *mut U256) {
+    let mut word = B256::ZERO;
+    let count = len - offset;
+    core::ptr::copy_nonoverlapping(base_ptr.add(offset), word.as_mut_ptr(), count);
+    crate::interpreter::words::read_u256_be_into(word.as_slice(), 0, dst);
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_calldataload<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0) && !unlikely(sp == stack_end) {
+        // SAFETY: `sp < stack_end`; `ip` holds PUSH1's immediate; `ctx` is uniquely borrowed.
+        let done = unsafe {
+            let offset = *ip as usize;
+            let interp = &*ctx;
+            let slice_opt: Option<(*const u8, usize)> = match interp.input.input() {
+                CallInput::Bytes(bytes) => Some((bytes.as_ptr(), bytes.len())),
+                CallInput::SharedBuffer(range) => {
+                    interp.memory.global_raw_bytes().and_then(|(p, l)| {
+                        if range.start <= range.end && range.end <= l {
+                            Some((p.add(range.start), range.end - range.start))
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            if let Some((base_ptr, len)) = slice_opt {
+                if offset >= len {
+                    write_u64_word(sp, 0);
+                } else if len - offset >= 32 {
+                    crate::interpreter::words::read_u256_be_into(
+                        core::slice::from_raw_parts(base_ptr, len),
+                        offset,
+                        sp,
+                    );
+                } else {
+                    copy_calldata_partial(base_ptr, offset, len, sp);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if done {
+            // SAFETY: `sp < stack_end` and `*(ip + 1) == CALLDATALOAD` (not STOP).
+            let (next_ip, new_sp) = unsafe { (ip.add(2), sp.add(1)) };
+            dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_mload<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0) && !unlikely(sp == stack_end) {
+        // SAFETY: `ip` holds PUSH1's immediate; `ctx` is uniquely borrowed.
+        let offset = unsafe { *ip as usize };
+        let fits = unsafe {
+            let interp = &*ctx;
+            crate::interpreter::memory_fits_word(&interp.gas, &interp.memory, offset)
+        };
+        if !unlikely(!fits) {
+            // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated;
+            // `sp < stack_end` and `*(ip + 1) == MLOAD` (not STOP).
+            let (next_ip, new_sp) = unsafe {
+                let val = (*ctx).memory.get_u256(offset);
+                sp.write(val);
+                (ip.add(2), sp.add(1))
+            };
+            dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_mstore<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `ip` holds PUSH1's immediate; `ctx` is uniquely borrowed.
+        let offset = unsafe { *ip as usize };
+        let fits = unsafe {
+            let interp = &*ctx;
+            crate::interpreter::memory_fits_word(&interp.gas, &interp.memory, offset)
+        };
+        if !unlikely(!fits) {
+            // SAFETY: `sp > stack_base`, `memory_fits_word` guarantees `[offset, offset + 32)`
+            // is allocated, and `*(ip + 1) == MSTORE` (not STOP).
+            let (next_ip, new_sp) = unsafe {
+                let new_sp = sp.sub(1);
+                (*ctx).memory.set_u256_ref(offset, &*new_sp);
+                (ip.add(2), new_sp)
+            };
+            dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_dup1<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely((stack_end as usize) - (sp as usize) < 2 * core::mem::size_of::<U256>())
+    {
+        // SAFETY: at least 2 free slots sit at `sp..stack_end`; `*(ip + 1) == DUP1` (not STOP).
+        let (next_ip, new_sp) = unsafe {
+            let imm = *ip as u64;
+            write_u64_word(sp, imm);
+            write_u64_word(sp.add(1), imm);
+            (ip.add(2), sp.add(2))
+        };
+        dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push1_swap1<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+    if !unlikely((gas_after as i64) < 0)
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `sp > stack_base`, `sp < stack_end`, and `*(ip + 1) == SWAP1` (not STOP).
+        let (next_ip, new_sp) = unsafe {
+            let src = sp.sub(1).cast::<u64>();
+            let dst = sp.cast::<u64>();
+            let l0 = src.read();
+            let l1 = src.add(1).read();
+            let l2 = src.add(2).read();
+            let l3 = src.add(3).read();
+            dst.write(l0);
+            dst.add(1).write(l1);
+            dst.add(2).write(l2);
+            dst.add(3).write(l3);
+            write_u64_word(sp.sub(1), *ip as u64);
+            (ip.add(2), sp.add(1))
+        };
+        dispatch_next!(next_ip, ctx, tbl, new_sp, gas_after, stack_base, stack_end);
+    }
+    tail_call!(op_push::<1, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push20<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // Fast path for Solidity's 20-byte address mask (`0xff..ff`): skip byte-swapping and
+    // fuse directly when followed by `AND`.
+    // SAFETY: `ip..ip+20` holds the PUSH20 immediate and `ip+20` is in padded bytecode.
+    let all_ff = unsafe {
+        let w0 = ip.cast::<u64>().read_unaligned();
+        let w1 = ip.add(8).cast::<u64>().read_unaligned();
+        (w0 & w1) == u64::MAX && ip.add(16).cast::<u32>().read_unaligned() == u32::MAX
+    };
+    if all_ff {
+        // SAFETY: `ip + 20` is in padded bytecode.
+        if unsafe { *ip.add(20) } == AND {
+            let gas_after = crate::gas::sub_const::<{ VERYLOW_COST * 2 }>(gas);
+            if !unlikely((gas_after as i64) < 0)
+                && !unlikely(sp == stack_end)
+                && !unlikely(sp == stack_base)
+            {
+                // SAFETY: `sp > stack_base`; `*(ip + 20) == AND` (not STOP).
+                unsafe {
+                    let top = sp.sub(1).cast::<u64>();
+                    top.add(2).write(top.add(2).read() & 0xffff_ffff);
+                    top.add(3).write(0);
+                }
+                dispatch_next!(
+                    unsafe { ip.add(21) },
+                    ctx,
+                    tbl,
+                    sp,
+                    gas_after,
+                    stack_base,
+                    stack_end
+                );
+            }
+        }
+        let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+        if unlikely(sp == stack_end) {
+            return halt_overflow_threaded(ctx, sp, gas);
+        }
+        // SAFETY: `sp < stack_end`; `ip + 20` is in padded bytecode.
+        let (next_ip, sp) = unsafe {
+            let out = sp.cast::<u64>();
+            out.write(u64::MAX);
+            out.add(1).write(u64::MAX);
+            out.add(2).write(0xffff_ffff);
+            out.add(3).write(0);
+            (ip.add(20), sp.add(1))
+        };
+        dispatch_next!(next_ip, ctx, tbl, sp, gas, stack_base, stack_end);
+    }
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ip..ip+20` holds the immediate in padded analysed bytecode; `sp < stack_end`.
+    let (next_ip, sp) = unsafe {
+        crate::interpreter::words::write_be_immediate::<20>(ip, sp);
+        (ip.add(20), sp.add(1))
+    };
+    dispatch_next!(next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_dup<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (src_word, underflow) = if N == 1 {
+        (sp.wrapping_sub(1), sp == stack_base)
+    } else {
+        check_stack_items(sp, stack_base, N)
+    };
+    // REVM's `stack::dup` reports `StackOverflow` on both overflow and underflow.
+    if unlikely(sp == stack_end) || unlikely(underflow) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp < stack_end` and at least `N` initialized words sit below `sp`.
+    let sp = unsafe {
+        let src = src_word.cast::<u64>();
+        let dst = sp.cast::<u64>();
+        dst.write(src.read());
+        dst.add(1).write(src.add(1).read());
+        dst.add(2).write(src.add(2).read());
+        dst.add(3).write(src.add(3).read());
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_swap<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (b_word, underflow) = check_stack_items(sp, stack_base, N + 1);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least `N + 1` initialized words sit below `sp`; `sp-1` and `b_word` are disjoint.
+    // Swapping two limbs at a time keeps peak live scratch registers within RV64's 8 temporaries.
+    unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = b_word.cast::<u64>();
+        let a0 = a.read();
+        let a1 = a.add(1).read();
+        let b0 = b.read();
+        let b1 = b.add(1).read();
+        a.write(b0);
+        a.add(1).write(b1);
+        b.write(a0);
+        b.add(1).write(a1);
+        let a2 = a.add(2).read();
+        let a3 = a.add(3).read();
+        let b2 = b.add(2).read();
+        let b3 = b.add(3).read();
+        a.add(2).write(b2);
+        a.add(3).write(b3);
+        b.add(2).write(a2);
+        b.add(3).write(a3);
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_add<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let hi = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        a.add(1).read()
+            | a.add(2).read()
+            | a.add(3).read()
+            | b.add(1).read()
+            | b.add(2).read()
+            | b.add(3).read()
+    };
+    if unlikely(hi != 0) {
+        tail_call!(op_add_wide::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `hi == 0` guarantees `b[2]` and `b[3]` are already zero.
+    let sp = unsafe {
+        let a0 = sp.sub(1).cast::<u64>().read();
+        let b = dst.cast::<u64>();
+        let (sum, carry) = a0.overflowing_add(b.read());
+        b.write(sum);
+        b.add(1).write(carry as u64);
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_add_wide<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked gas and at least 2 words below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).read();
+        let dst = sp.sub(2);
+        dst.write(a.wrapping_add(dst.read()));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_sub<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // 128-bit fast path handles both 64-bit and 128-bit operands (including underflow
+    // borrows) within RV64's 8 scratch registers with zero spills.
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let hi = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        a.add(2).read() | a.add(3).read() | b.add(2).read() | b.add(3).read()
+    };
+    if unlikely(hi != 0) {
+        tail_call!(op_sub_wide::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `hi == 0` guarantees `b[2]` and `b[3]` are zero; overwrite only on borrow.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        let a0 = a.read();
+        let b0 = b.read();
+        let a1 = a.add(1).read();
+        let b1 = b.add(1).read();
+        let (d0, borrow0) = a0.overflowing_sub(b0);
+        let (t1, c1a) = a1.overflowing_sub(b1);
+        let (d1, c1b) = t1.overflowing_sub(borrow0 as u64);
+        b.write(d0);
+        b.add(1).write(d1);
+        if unlikely(c1a | c1b) {
+            b.add(2).write(u64::MAX);
+            b.add(3).write(u64::MAX);
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_sub_wide<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked gas and at least 2 words below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).read();
+        let dst = sp.sub(2);
+        dst.write(a.wrapping_sub(dst.read()));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_mul<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let hi = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        a.add(1).read()
+            | a.add(2).read()
+            | a.add(3).read()
+            | b.add(1).read()
+            | b.add(2).read()
+            | b.add(3).read()
+    };
+    if unlikely(hi != 0) {
+        tail_call!(op_mul_wide::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `hi == 0` guarantees `b[2]` and `b[3]` are already zero.
+    let sp = unsafe {
+        let a0 = sp.sub(1).cast::<u64>().read();
+        let b = dst.cast::<u64>();
+        let prod = (a0 as u128) * (b.read() as u128);
+        b.write(prod as u64);
+        b.add(1).write((prod >> 64) as u64);
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_mul_wide<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // 128x128 -> 256-bit exact product covers ~88% of wide MUL calls without spills;
+    // wider operands tail-call `op_mul_slow`.
+    // SAFETY: caller checked gas and at least 2 words below `sp`.
+    let is_128 = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = sp.sub(2).cast::<u64>();
+        (a.add(2).read() | a.add(3).read() | b.add(2).read() | b.add(3).read()) == 0
+    };
+    if unlikely(!is_128) {
+        tail_call!(op_mul_slow::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `a[2..4] == 0` and `b[2..4] == 0`.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = sp.sub(2).cast::<u64>();
+        let a0 = a.read() as u128;
+        let a1 = a.add(1).read() as u128;
+        let b0 = b.read() as u128;
+        let b1 = b.add(1).read() as u128;
+        let p00 = a0 * b0;
+        b.write(p00 as u64);
+        let p01 = a0 * b1;
+        let p10 = a1 * b0;
+        let (mid, c1) = p01.overflowing_add(p10);
+        let (mid, c2) = mid.overflowing_add(p00 >> 64);
+        b.add(1).write(mid as u64);
+        let hi = a1 * b1 + (mid >> 64) + ((u128::from(c1) + u128::from(c2)) << 64);
+        b.add(2).write(hi as u64);
+        b.add(3).write((hi >> 64) as u64);
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_mul_slow<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked gas and at least 2 words below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = sp.sub(2).cast::<u64>();
+        let a1 = a.add(1).read();
+        let a2 = a.add(2).read();
+        let a3 = a.add(3).read();
+        if (a1 | a2 | a3) == 0 {
+            let w = a.read() as u128;
+            let p0 = (b.read() as u128) * w;
+            let p1 = (b.add(1).read() as u128) * w + (p0 >> 64);
+            let p2 = (b.add(2).read() as u128) * w + (p1 >> 64);
+            let p3 = b
+                .add(3)
+                .read()
+                .wrapping_mul(w as u64)
+                .wrapping_add((p2 >> 64) as u64);
+            b.write(p0 as u64);
+            b.add(1).write(p1 as u64);
+            b.add(2).write(p2 as u64);
+            b.add(3).write(p3);
+        } else {
+            let b1 = b.add(1).read();
+            let b2 = b.add(2).read();
+            let b3 = b.add(3).read();
+            if (b1 | b2 | b3) == 0 {
+                let w = b.read() as u128;
+                let p0 = (a.read() as u128) * w;
+                let p1 = (a1 as u128) * w + (p0 >> 64);
+                let p2 = (a2 as u128) * w + (p1 >> 64);
+                let p3 = a3.wrapping_mul(w as u64).wrapping_add((p2 >> 64) as u64);
+                b.write(p0 as u64);
+                b.add(1).write(p1 as u64);
+                b.add(2).write(p2 as u64);
+                b.add(3).write(p3);
+            } else {
+                let a_val = sp.sub(1).read();
+                let dst = sp.sub(2);
+                dst.write(a_val.wrapping_mul(dst.read()));
+            }
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_div<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 words below `sp`; flush `new_sp`/`gas` so only `(ip, ctx, tbl)`
+    // cross the `div-hints` verifier call in callee-saved registers.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let new_sp = sp.sub(1);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        arithmetic::div_word_ref(&*new_sp, &mut *dst);
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_sdiv<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let new_sp = sp.sub(1);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        dst.write(i256::i256_div(new_sp.read(), dst.read()));
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_rem<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let new_sp = sp.sub(1);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        arithmetic::rem_word(&*new_sp, &mut *dst);
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_smod<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let new_sp = sp.sub(1);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        dst.write(i256::i256_mod(new_sp.read(), dst.read()));
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_addmod<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, MID_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 3);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 3 initialized words sit below `sp`.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let op1 = sp.sub(1);
+        let op2 = sp.sub(2);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(op2);
+        interp.gas.set_remaining(gas);
+        arithmetic::add_mod(&*op1, &*op2, &mut *dst);
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_mulmod<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, MID_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 3);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 3 initialized words sit below `sp`.
+    let (new_sp, new_gas, new_base, new_end) = unsafe {
+        let op1 = sp.sub(1);
+        let op2 = sp.sub(2);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(op2);
+        interp.gas.set_remaining(gas);
+        arithmetic::mul_mod(&*op1, &*op2, &mut *dst);
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_signextend<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let ext = (*sp.sub(1)).as_limbs();
+        if (ext[1] | ext[2] | ext[3]) == 0 && ext[0] < 31 {
+            let e = ext[0] as usize;
+            let limb_idx = e >> 3;
+            let shift = 56 - ((e & 7) << 3);
+            let x = dst.cast::<u64>();
+            let shifted = (x.add(limb_idx).read() << shift) as i64;
+            let sext = (shifted >> shift) as u64;
+            let fill = (shifted >> 63) as u64;
+            x.add(limb_idx).write(sext);
+            let mut j = limb_idx + 1;
+            while j < 4 {
+                x.add(j).write(fill);
+                j += 1;
+            }
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[inline(always)]
+fn slt_words(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    if a[3] != b[3] {
+        (a[3] as i64) < (b[3] as i64)
+    } else if a[2] != b[2] {
+        a[2] < b[2]
+    } else if a[1] != b[1] {
+        a[1] < b[1]
+    } else {
+        a[0] < b[0]
+    }
+}
+
+fn op_slt<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let res = slt_words((*sp.sub(1)).as_limbs(), (*dst).as_limbs());
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_sgt<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let res = slt_words((*dst).as_limbs(), (*sp.sub(1)).as_limbs());
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_bitand<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        b.write(a.read() & b.read());
+        b.add(1).write(a.add(1).read() & b.add(1).read());
+        b.add(2).write(a.add(2).read() & b.add(2).read());
+        b.add(3).write(a.add(3).read() & b.add(3).read());
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_bitor<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        b.write(a.read() | b.read());
+        b.add(1).write(a.add(1).read() | b.add(1).read());
+        b.add(2).write(a.add(2).read() | b.add(2).read());
+        b.add(3).write(a.add(3).read() | b.add(3).read());
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_bitxor<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let a = sp.sub(1).cast::<u64>();
+        let b = dst.cast::<u64>();
+        b.write(a.read() ^ b.read());
+        b.add(1).write(a.add(1).read() ^ b.add(1).read());
+        b.add(2).write(a.add(2).read() ^ b.add(2).read());
+        b.add(3).write(a.add(3).read() ^ b.add(3).read());
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_not<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    unsafe {
+        let w = sp.sub(1).cast::<u64>();
+        w.write(!w.read());
+        w.add(1).write(!w.add(1).read());
+        w.add(2).write(!w.add(2).read());
+        w.add(3).write(!w.add(3).read());
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_byte<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let idx = (*sp.sub(1)).as_limbs();
+        let val = if (idx[1] | idx[2] | idx[3]) == 0 && idx[0] < 32 {
+            let le_idx = 31 - (idx[0] as usize);
+            let limb = dst.cast::<u64>().add(le_idx >> 3).read();
+            (limb >> ((le_idx & 7) << 3)) & 0xff
+        } else {
+            0
+        };
+        write_u64_word(dst, val);
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[inline(always)]
+unsafe fn shl_in_place(dst: *mut U256, shift: u32) {
+    debug_assert!(shift < 256);
+    let w = shift >> 6;
+    let b = shift & 63;
+    let out = dst.cast::<u64>();
+    if w == 0 {
+        if b != 0 {
+            let inv = 64 - b;
+            let d3 = out.add(3).read();
+            let d2 = out.add(2).read();
+            out.add(3).write((d3 << b) | (d2 >> inv));
+            let d1 = out.add(1).read();
+            out.add(2).write((d2 << b) | (d1 >> inv));
+            let d0 = out.read();
+            out.add(1).write((d1 << b) | (d0 >> inv));
+            out.write(d0 << b);
+        }
+    } else if w == 1 {
+        let d2 = out.add(2).read();
+        let d1 = out.add(1).read();
+        let d0 = out.read();
+        if b == 0 {
+            out.add(3).write(d2);
+            out.add(2).write(d1);
+            out.add(1).write(d0);
+        } else {
+            let inv = 64 - b;
+            out.add(3).write((d2 << b) | (d1 >> inv));
+            out.add(2).write((d1 << b) | (d0 >> inv));
+            out.add(1).write(d0 << b);
+        }
+        out.write(0);
+    } else if w == 2 {
+        let d1 = out.add(1).read();
+        let d0 = out.read();
+        if b == 0 {
+            out.add(3).write(d1);
+            out.add(2).write(d0);
+        } else {
+            let inv = 64 - b;
+            out.add(3).write((d1 << b) | (d0 >> inv));
+            out.add(2).write(d0 << b);
+        }
+        out.add(1).write(0);
+        out.write(0);
+    } else {
+        let d0 = out.read();
+        out.add(3).write(d0 << b);
+        out.add(2).write(0);
+        out.add(1).write(0);
+        out.write(0);
+    }
+}
+
+#[inline(always)]
+unsafe fn shr_in_place(dst: *mut U256, shift: u32) {
+    debug_assert!(shift < 256);
+    // Check word_shift in mainnet frequency order (3: ~50%, 2: ~24%, 1: ~23%, 0: ~3%),
+    // loading only the needed limbs so RV64 stays spill-free.
+    let w = shift >> 6;
+    let b = shift & 63;
+    let out = dst.cast::<u64>();
+    if w == 3 {
+        let d3 = out.add(3).read();
+        out.write(d3 >> b);
+        out.add(1).write(0);
+        out.add(2).write(0);
+        out.add(3).write(0);
+    } else if w == 2 {
+        let d2 = out.add(2).read();
+        let d3 = out.add(3).read();
+        if b == 0 {
+            out.write(d2);
+            out.add(1).write(d3);
+        } else {
+            let inv = 64 - b;
+            out.write((d2 >> b) | (d3 << inv));
+            out.add(1).write(d3 >> b);
+        }
+        out.add(2).write(0);
+        out.add(3).write(0);
+    } else if w == 1 {
+        let d1 = out.add(1).read();
+        let d2 = out.add(2).read();
+        let d3 = out.add(3).read();
+        if b == 0 {
+            out.write(d1);
+            out.add(1).write(d2);
+            out.add(2).write(d3);
+        } else {
+            let inv = 64 - b;
+            out.write((d1 >> b) | (d2 << inv));
+            out.add(1).write((d2 >> b) | (d3 << inv));
+            out.add(2).write(d3 >> b);
+        }
+        out.add(3).write(0);
+    } else if b != 0 {
+        let inv = 64 - b;
+        let d0 = out.read();
+        let d1 = out.add(1).read();
+        out.write((d0 >> b) | (d1 << inv));
+        let d2 = out.add(2).read();
+        out.add(1).write((d1 >> b) | (d2 << inv));
+        let d3 = out.add(3).read();
+        out.add(2).write((d2 >> b) | (d3 << inv));
+        out.add(3).write(d3 >> b);
+    }
+}
+
+fn op_shl<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::CONSTANTINOPLE)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let s = (*sp.sub(1)).as_limbs();
+        if unlikely((s[1] | s[2] | s[3]) != 0 || s[0] >= 256) {
+            write_u64_word(dst, 0);
+        } else {
+            shl_in_place(dst, s[0] as u32);
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_shr<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::CONSTANTINOPLE)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let s = (*sp.sub(1)).as_limbs();
+        if unlikely((s[1] | s[2] | s[3]) != 0 || s[0] >= 256) {
+            write_u64_word(dst, 0);
+        } else {
+            shr_in_place(dst, s[0] as u32);
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_sar<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::CONSTANTINOPLE)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let s = (*sp.sub(1)).as_limbs();
+        let out = dst.cast::<u64>();
+        if unlikely((s[1] | s[2] | s[3]) != 0 || s[0] >= 256) {
+            let fill = ((out.add(3).read() as i64) >> 63) as u64;
+            out.write(fill);
+            out.add(1).write(fill);
+            out.add(2).write(fill);
+            out.add(3).write(fill);
+        } else {
+            let shift = s[0] as u32;
+            let w = shift >> 6;
+            let b = shift & 63;
+            if w == 0 {
+                if b != 0 {
+                    let inv = 64 - b;
+                    let d0 = out.read();
+                    let d1 = out.add(1).read();
+                    out.write((d0 >> b) | (d1 << inv));
+                    let d2 = out.add(2).read();
+                    out.add(1).write((d1 >> b) | (d2 << inv));
+                    let d3 = out.add(3).read();
+                    out.add(2).write((d2 >> b) | (d3 << inv));
+                    out.add(3).write(((d3 as i64) >> b) as u64);
+                }
+            } else if w == 1 {
+                let d1 = out.add(1).read();
+                let d2 = out.add(2).read();
+                let d3 = out.add(3).read();
+                let fill = ((d3 as i64) >> 63) as u64;
+                if b == 0 {
+                    out.write(d1);
+                    out.add(1).write(d2);
+                    out.add(2).write(d3);
+                } else {
+                    let inv = 64 - b;
+                    out.write((d1 >> b) | (d2 << inv));
+                    out.add(1).write((d2 >> b) | (d3 << inv));
+                    out.add(2).write(((d3 as i64) >> b) as u64);
+                }
+                out.add(3).write(fill);
+            } else if w == 2 {
+                let d2 = out.add(2).read();
+                let d3 = out.add(3).read();
+                let fill = ((d3 as i64) >> 63) as u64;
+                if b == 0 {
+                    out.write(d2);
+                    out.add(1).write(d3);
+                } else {
+                    let inv = 64 - b;
+                    out.write((d2 >> b) | (d3 << inv));
+                    out.add(1).write(((d3 as i64) >> b) as u64);
+                }
+                out.add(2).write(fill);
+                out.add(3).write(fill);
+            } else {
+                let d3 = out.add(3).read();
+                let fill = ((d3 as i64) >> 63) as u64;
+                out.write(((d3 as i64) >> b) as u64);
+                out.add(1).write(fill);
+                out.add(2).write(fill);
+                out.add(3).write(fill);
+            }
+        }
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_clz<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, LOW_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::OSAKA)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    unsafe {
+        let top = sp.sub(1);
+        write_u64_word(top, (*top).leading_zeros() as u64);
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_keccak256<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, KECCAK256_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 words sit below `sp`; matches `popn_top!([offset], top, interp)`.
+    let new_sp = unsafe { sp.sub(1) };
+    let len_limbs = unsafe { (*dst).as_limbs() };
+    if unlikely(
+        (len_limbs[0] > usize::MAX as u64) | ((len_limbs[1] | len_limbs[2] | len_limbs[3]) != 0),
+    ) {
+        return halt_result_threaded(ctx, new_sp, gas, InstructionResult::InvalidOperandOOG);
+    }
+    let len = len_limbs[0] as usize;
+    // SAFETY: `ctx` and `HostGuard` remain live across the frame.
+    let dyn_cost = unsafe {
+        (*(*ctx).host.as_ptr::<H>())
+            .gas_params()
+            .keccak256_cost(len)
+    };
+    if unlikely(gas < dyn_cost) {
+        return halt_oog_threaded(ctx, new_sp);
+    }
+    let gas = gas - dyn_cost;
+    if unlikely(len == 0) {
+        // SAFETY: `dst` points at the top stack slot.
+        unsafe { dst.write(KECCAK_EMPTY_U256) };
+        dispatch_next!(ip, ctx, tbl, new_sp, gas, stack_base, stack_end);
+    }
+    let from_limbs = unsafe { (*new_sp).as_limbs() };
+    if unlikely(
+        (from_limbs[0] > usize::MAX as u64)
+            | ((from_limbs[1] | from_limbs[2] | from_limbs[3]) != 0),
+    ) {
+        return halt_result_threaded(ctx, new_sp, gas, InstructionResult::InvalidOperandOOG);
+    }
+    let from = from_limbs[0] as usize;
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`; flush `new_sp`/`gas` before
+    // resizing memory and calling `keccak256`.
+    let (res_sp, res_gas, res_base, res_end) = unsafe {
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        let gas_params = (*interp.host.as_ptr::<H>()).gas_params();
+        if !interp.resize_memory(gas_params, from, len) {
+            return halt_return!();
+        }
+        let hash = interp.memory.keccak256_slice(from, len);
+        crate::interpreter::words::read_u256_be_dense_into(hash.as_slice(), 0, dst);
+        reload_state(ctx)
+    };
+    dispatch_next!(ip, ctx, tbl, res_sp, res_gas, res_base, res_end)
+}
+
+fn op_address<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `Address` is 20 bytes; `sp < stack_end`.
+    let sp = unsafe {
+        let addr = (*ctx).input.target_address();
+        crate::interpreter::words::write_be_immediate::<20>(addr.as_ptr(), sp);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_caller<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `Address` is 20 bytes; `sp < stack_end`.
+    let sp = unsafe {
+        let addr = (*ctx).input.caller_address();
+        crate::interpreter::words::write_be_immediate::<20>(addr.as_ptr(), sp);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_callvalue<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `sp < stack_end`.
+    let sp = unsafe {
+        sp.write((*ctx).input.call_value());
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_timestamp<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` and `HostGuard` are live; `sp < stack_end`.
+    let sp = unsafe {
+        sp.write((*(*ctx).host.as_ptr::<H>()).timestamp());
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_calldataload_partial<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked gas and `sp > stack_base`.
+    unsafe {
+        let top_ptr = sp.sub(1);
+        let offset = u256_as_usize_saturated(&*top_ptr);
+        let interp = &*ctx;
+        let mut word = B256::ZERO;
+        let bytes = interp.input.input().as_bytes_memory(&interp.memory);
+        if let Some(tail) = bytes.get(offset..) {
+            let count = 32.min(tail.len());
+            word[..count].copy_from_slice(&tail[..count]);
+        }
+        crate::interpreter::words::read_u256_be_into(word.as_slice(), 0, top_ptr);
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_calldataload_shared_fallback<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked gas, `sp > stack_base`, and `CallInput::SharedBuffer`.
+    unsafe {
+        let top_ptr = sp.sub(1);
+        let offset = u256_as_usize_saturated(&*top_ptr);
+        let interp = &*ctx;
+        if let CallInput::SharedBuffer(range) = interp.input.input() {
+            let len = range.len();
+            if offset >= len {
+                write_u64_word(top_ptr, 0);
+            } else if len - offset >= 32 {
+                top_ptr.write(interp.memory.get_u256_global(range.start + offset));
+            } else {
+                tail_call!(op_calldataload_partial::<W, H>(
+                    ip, ctx, tbl, sp, gas, stack_base, stack_end
+                ));
+            }
+        }
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_calldataload<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above; `ctx` is uniquely borrowed.
+    unsafe {
+        let top_ptr = sp.sub(1);
+        let offset = u256_as_usize_saturated(&*top_ptr);
+        let interp = &*ctx;
+        let (base_ptr, len): (*const u8, usize) = match interp.input.input() {
+            CallInput::Bytes(bytes) => (bytes.as_ptr(), bytes.len()),
+            CallInput::SharedBuffer(range) => {
+                let Some((buf_ptr, buf_len)) = interp.memory.global_raw_bytes() else {
+                    tail_call!(op_calldataload_shared_fallback::<W, H>(
+                        ip, ctx, tbl, sp, gas, stack_base, stack_end
+                    ));
+                };
+                if unlikely(range.start > range.end || range.end > buf_len) {
+                    tail_call!(op_calldataload_shared_fallback::<W, H>(
+                        ip, ctx, tbl, sp, gas, stack_base, stack_end
+                    ));
+                }
+                (buf_ptr.add(range.start), range.end - range.start)
+            }
+        };
+        if offset >= len {
+            write_u64_word(top_ptr, 0);
+        } else if len - offset >= 32 {
+            let slice = core::slice::from_raw_parts(base_ptr, len);
+            crate::interpreter::words::read_u256_be_into(slice, offset, top_ptr);
+        } else {
+            tail_call!(op_calldataload_partial::<W, H>(
+                ip, ctx, tbl, sp, gas, stack_base, stack_end
+            ));
+        }
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_calldatasize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, (*ctx).input.input().len() as u64);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_codesize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, (*ctx).bytecode.bytecode_len() as u64);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_returndatasize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    if unlikely(!unsafe { (*ctx).spec_id() }.is_enabled_in(SpecId::BYZANTIUM)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::NotActivated);
+    }
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, (*ctx).return_data.buffer().len() as u64);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_pc<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ip` points one byte past the PC opcode; `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, ((*ctx).bytecode.pc_of(ip) - 1) as u64);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_msize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ctx` is uniquely borrowed; `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, (*ctx).memory.size() as u64);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_gas<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, BASE_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp < stack_end`.
+    let sp = unsafe {
+        write_u64_word(sp, gas);
+        sp.add(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_mload<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    let top_ptr = unsafe { sp.sub(1) };
+    // SAFETY: `top_ptr` points at an initialized stack word.
+    let limbs = unsafe { (*top_ptr).as_limbs() };
+    if unlikely((limbs[0] > usize::MAX as u64) | ((limbs[1] | limbs[2] | limbs[3]) != 0)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::InvalidOperandOOG);
+    }
+    let offset = limbs[0] as usize;
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let fits = unsafe {
+        let interp = &*ctx;
+        crate::interpreter::memory_fits_word(&interp.gas, &interp.memory, offset)
+    };
+    if unlikely(!fits) {
+        tail_call!(op_mload_resize::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated; `top_ptr` is valid.
+    unsafe {
+        let val = (*ctx).memory.get_u256(offset);
+        top_ptr.write(val);
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn resize_and_mload<W: InterpreterTypes, H: Host + ?Sized>(
+    interp: &mut Interpreter<W>,
+    offset: usize,
+) -> bool {
+    // SAFETY: `HostGuard` keeps `host` live for the entire `run_plain` call.
+    let host = unsafe { &mut *interp.host.as_ptr::<H>() };
+    if !interp.resize_memory(host.gas_params(), offset, 32) {
+        return false;
+    }
+    // SAFETY: caller verified `sp > stack_base` and `try_run_threaded` verified `raw_ptrs().is_some()`.
+    unsafe {
+        let top_ptr = interp.stack.raw_ptrs().unwrap_unchecked().0.sub(1);
+        top_ptr.write(interp.memory.get_u256(offset));
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn op_mload_resize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked `sp > stack_base` and `offset` fits in `usize`.
+    let ok = unsafe {
+        let offset = (*sp.sub(1)).as_limbs()[0] as usize;
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(sp);
+        interp.gas.set_remaining(gas);
+        resize_and_mload::<W, H>(interp, offset)
+    };
+    if !ok {
+        return halt_return!();
+    }
+    let (new_sp, new_gas, new_base, new_end) = unsafe { reload_state(ctx) };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+fn op_mstore<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (new_sp, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let limbs = unsafe { (*sp.sub(1)).as_limbs() };
+    if unlikely((limbs[0] > usize::MAX as u64) | ((limbs[1] | limbs[2] | limbs[3]) != 0)) {
+        // Matches stock `memory::mstore`: pops 2 items before halting `InvalidOperandOOG`.
+        return halt_result_threaded(ctx, new_sp, gas, InstructionResult::InvalidOperandOOG);
+    }
+    let offset = limbs[0] as usize;
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let fits = unsafe {
+        let interp = &*ctx;
+        crate::interpreter::memory_fits_word(&interp.gas, &interp.memory, offset)
+    };
+    if unlikely(!fits) {
+        tail_call!(op_mstore_resize::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `new_sp` points at the value word and `[offset, offset + 32)` is allocated.
+    unsafe {
+        (*ctx).memory.set_u256_ref(offset, &*new_sp);
+    }
+    dispatch_next!(ip, ctx, tbl, new_sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn resize_and_mstore<W: InterpreterTypes, H: Host + ?Sized>(
+    interp: &mut Interpreter<W>,
+    offset: usize,
+) -> bool {
+    // SAFETY: `HostGuard` keeps `host` live for the entire `run_plain` call.
+    let host = unsafe { &mut *interp.host.as_ptr::<H>() };
+    if !interp.resize_memory(host.gas_params(), offset, 32) {
+        return false;
+    }
+    // SAFETY: `new_sp` points at the popped value word still resident in `Stack`'s
+    // fixed buffer (`resize_memory` never touches `Stack`).
+    unsafe {
+        let val_ptr = interp.stack.raw_ptrs().unwrap_unchecked().0;
+        interp.memory.set_u256_ref(offset, &*val_ptr);
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn op_mstore_resize_cold<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked at least 2 words below `sp` and `offset` fits in `usize`.
+    let ok = unsafe {
+        let offset = (*sp.sub(1)).as_limbs()[0] as usize;
+        let new_sp = sp.sub(2);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        resize_and_mstore::<W, H>(interp, offset)
+    };
+    if !ok {
+        return halt_return!();
+    }
+    let (new_sp, new_gas, new_base, new_end) = unsafe { reload_state(ctx) };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+#[cold]
+#[inline(never)]
+fn op_mstore_resize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // Inline fast path for in-capacity memory expansion with standard gas params (3, 512).
+    // Updating `words_num`/`expansion_cost`/`gas` right after expansion releases all gas
+    // temporaries before `write_u256_be_ptr`, keeping RV64 spill-free.
+    // SAFETY: caller checked at least 2 words below `sp`, `offset` fits in `usize`, and
+    // `memory_fits_word` returned `false`.
+    let fast_res: Option<(*mut U256, u64)> = unsafe {
+        let offset = (*sp.sub(1)).as_limbs()[0] as usize;
+        // `(offset as u64) >> 36 == 0` guarantees `(offset as isize) >= 0`, `offset + 31`
+        // cannot overflow, `new_words <= (1 << 31) + 1`, `new_words^2 < u64::MAX`, and
+        // (because `memory_fits_word` was false) `new_words > old_words`.
+        if ((offset as u64) >> 36) == 0 {
+            let new_words = ((offset + 31) >> 5) + 1;
+            let interp = &mut *ctx;
+            #[cfg(not(feature = "memory_limit"))]
+            debug_assert!(new_words > interp.gas.memory().words_num);
+            let gas_table = (*interp.host.as_ptr::<H>()).gas_params();
+            let linear = gas_table.get(context_interface::cfg::GasId::memory_linear_cost());
+            let quad = gas_table.get(context_interface::cfg::GasId::memory_quadratic_reduction());
+            if linear == 3 && quad == 512 {
+                let w = new_words as u64;
+                let new_cost = (w << 1) + w + ((w * w) >> 9);
+                let old_cost = interp.gas.memory().expansion_cost;
+                if let Some(delta) = new_cost.checked_sub(old_cost) {
+                    if gas >= delta {
+                        if let Some(dst) = interp.memory.try_expand_for_u256(offset, new_words << 5)
+                        {
+                            let mem_gas = interp.gas.memory_mut();
+                            mem_gas.words_num = new_words;
+                            mem_gas.expansion_cost = new_cost;
+                            let new_sp = sp.sub(2);
+                            let new_gas = gas - delta;
+                            crate::interpreter::words::write_u256_be_ptr(dst, &*new_sp);
+                            Some((new_sp, new_gas))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((new_sp, new_gas)) = fast_res {
+        dispatch_next!(ip, ctx, tbl, new_sp, new_gas, stack_base, stack_end);
+    }
+    tail_call!(op_mstore_resize_cold::<W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
+}
+
+fn op_mstore8<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (new_sp, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let limbs = unsafe { (*sp.sub(1)).as_limbs() };
+    if unlikely((limbs[0] > usize::MAX as u64) | ((limbs[1] | limbs[2] | limbs[3]) != 0)) {
+        return halt_result_threaded(ctx, new_sp, gas, InstructionResult::InvalidOperandOOG);
+    }
+    let offset = limbs[0] as usize;
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let fits = unsafe {
+        let interp = &*ctx;
+        crate::interpreter::memory_fits_byte(&interp.gas, &interp.memory, offset)
+    };
+    if unlikely(!fits) {
+        tail_call!(op_mstore8_resize::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    // SAFETY: `new_sp` points at the value word and `offset` is allocated.
+    unsafe {
+        let byte = (*new_sp).as_limbs()[0] as u8;
+        (*ctx).memory.set_byte_fast(offset, byte);
+    }
+    dispatch_next!(ip, ctx, tbl, new_sp, gas, stack_base, stack_end)
+}
+
+#[cold]
+#[inline(never)]
+fn resize_and_mstore8<W: InterpreterTypes, H: Host + ?Sized>(
+    interp: &mut Interpreter<W>,
+    offset: usize,
+) -> bool {
+    // SAFETY: `HostGuard` keeps `host` live for the entire `run_plain` call.
+    let host = unsafe { &mut *interp.host.as_ptr::<H>() };
+    if !interp.resize_memory(host.gas_params(), offset, 1) {
+        return false;
+    }
+    // SAFETY: `new_sp` points at the popped value word still resident in `Stack`.
+    unsafe {
+        let val_ptr = interp.stack.raw_ptrs().unwrap_unchecked().0;
+        let byte = (*val_ptr).as_limbs()[0] as u8;
+        interp.memory.set_byte_fast(offset, byte);
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn op_mstore8_resize<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    _stack_base: *mut U256,
+    _stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: caller checked at least 2 words below `sp` and `offset` fits in `usize`.
+    let ok = unsafe {
+        let offset = (*sp.sub(1)).as_limbs()[0] as usize;
+        let new_sp = sp.sub(2);
+        let interp = &mut *ctx;
+        interp.stack.set_raw_top(new_sp);
+        interp.gas.set_remaining(gas);
+        resize_and_mstore8::<W, H>(interp, offset)
+    };
+    if !ok {
+        return halt_return!();
+    }
+    let (new_sp, new_gas, new_base, new_end) = unsafe { reload_state(ctx) };
+    dispatch_next!(ip, ctx, tbl, new_sp, new_gas, new_base, new_end)
+}
+
+#[inline(always)]
+fn u256_as_usize_saturated(word: &U256) -> usize {
+    let limbs = word.as_limbs();
+    if (limbs[1] | limbs[2] | limbs[3]) != 0 || limbs[0] > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        limbs[0] as usize
+    }
+}
+
+fn op_jump<W: InterpreterTypes, H: Host + ?Sized>(
+    _ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, MID_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    let sp = unsafe { sp.sub(1) };
+    // SAFETY: `sp` points at the popped target word.
+    let target = u256_as_usize_saturated(unsafe { &*sp });
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let bc = unsafe { &mut (*ctx).bytecode };
+    if unlikely(!bc.is_valid_legacy_jump(target)) {
+        return halt_result_threaded(ctx, sp, gas, InstructionResult::InvalidJump);
+    }
+    // Every valid legacy jump target is a stock JUMPDEST (verified by `matches_threaded`).
+    // Charging JUMPDEST's 1 gas inline skips one dispatch while preserving exact OOG order.
+    let gas = charge_static_gas!(gas, DEST_COST, ctx, sp);
+    // SAFETY: `target` is a valid JUMPDEST in padded bytecode, so `+ 1` is in bounds.
+    let next_ip = unsafe { bc.jump_target(target).add(1) };
+    dispatch_next!(next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+fn op_jumpi<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, HIGH_COST, ctx, sp);
+    let (new_sp, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let (target_word, cond_nonzero) = unsafe { (sp.sub(1).read(), !(*new_sp).is_zero()) };
+    if !cond_nonzero {
+        dispatch_next!(ip, ctx, tbl, new_sp, gas, stack_base, stack_end);
+    }
+    let target = u256_as_usize_saturated(&target_word);
+    // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+    let bc = unsafe { &mut (*ctx).bytecode };
+    if unlikely(!bc.is_valid_legacy_jump(target)) {
+        return halt_result_threaded(ctx, new_sp, gas, InstructionResult::InvalidJump);
+    }
+    let gas = charge_static_gas!(gas, DEST_COST, ctx, new_sp);
+    // SAFETY: `target` is a valid JUMPDEST in padded bytecode, so `+ 1` is in bounds.
+    let next_ip = unsafe { bc.jump_target(target).add(1) };
+    dispatch_next!(next_ip, ctx, tbl, new_sp, gas, stack_base, stack_end)
+}
+
+fn op_jumpdest<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, DEST_COST, ctx, sp);
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(not(feature = "push-jump-fusion"))]
+fn op_iszero<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_base) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `sp > stack_base` checked above.
+    unsafe {
+        let top = sp.sub(1);
+        write_u64_word(top, u64::from((*top).is_zero()));
+    }
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(not(feature = "push-jump-fusion"))]
+fn op_eq<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let res = bitwise::equal_word(&*sp.sub(1), &*dst);
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(not(feature = "push-jump-fusion"))]
+fn op_lt<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let res = bitwise::less_word(&*sp.sub(1), &*dst);
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(not(feature = "push-jump-fusion"))]
+fn op_gt<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: at least 2 initialized words sit below `sp`.
+    let sp = unsafe {
+        let res = bitwise::less_word(&*dst, &*sp.sub(1));
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+#[inline(always)]
+fn finish_cond_jump_threaded<
+    const FALLTHROUGH_COST: u64,
+    const TAKEN_COST: u64,
+    W: InterpreterTypes,
+>(
+    ctx: *mut Interpreter<W>,
+    push2_imm_ip: Ip,
+    fallthrough_ip: Ip,
+    gas: u64,
+    taken: bool,
+) -> Option<(Ip, u64)> {
+    if taken {
+        // SAFETY: caller verified PUSH2 precedes `push2_imm_ip`.
+        let offset = unsafe { ((*push2_imm_ip as usize) << 8) | (*push2_imm_ip.add(1) as usize) };
+        // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+        let bc = unsafe { &mut (*ctx).bytecode };
+        let new_gas = crate::gas::sub_const::<TAKEN_COST>(gas);
+        if unlikely(!bc.is_valid_legacy_jump(offset)) || unlikely((new_gas as i64) < 0) {
+            return None;
+        }
+        // SAFETY: `offset` is a valid JUMPDEST in padded bytecode, so `+ 1` is in bounds.
+        Some((unsafe { bc.jump_target(offset).add(1) }, new_gas))
+    } else {
+        let new_gas = crate::gas::sub_const::<FALLTHROUGH_COST>(gas);
+        if unlikely((new_gas as i64) < 0) {
+            None
+        } else {
+            Some((fallthrough_ip, new_gas))
+        }
+    }
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_fusion_push2<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: `ip..ip+2` are PUSH2 immediates and one more byte follows in padded bytecode.
+    let next_op = unsafe { *ip.add(2) };
+    let diff = next_op.wrapping_sub(JUMP);
+    if diff <= 1 {
+        if diff == 0 {
+            if !unlikely(sp == stack_end) {
+                // SAFETY: `ip..ip+2` are PUSH2 immediates.
+                let offset = unsafe { ((*ip as usize) << 8) | (*ip.add(1) as usize) };
+                // SAFETY: `ctx` is uniquely borrowed by `run_plain`.
+                let bc = unsafe { &mut (*ctx).bytecode };
+                const COST: u64 = VERYLOW_COST + MID_COST + DEST_COST;
+                let new_gas = crate::gas::sub_const::<COST>(gas);
+                if bc.is_valid_legacy_jump(offset) && !unlikely((new_gas as i64) < 0) {
+                    // SAFETY: valid JUMPDEST in padded bytecode has at least one byte after it.
+                    let next_ip = unsafe { bc.jump_target(offset).add(1) };
+                    dispatch_next!(next_ip, ctx, tbl, sp, new_gas, stack_base, stack_end);
+                }
+            }
+        } else if !unlikely(sp == stack_end) && !unlikely(sp == stack_base) {
+            // SAFETY: `sp > stack_base` checked above.
+            let taken = unsafe { !(*sp.sub(1)).is_zero() };
+            // SAFETY: `ip.add(2)` is JUMPI (not STOP), so `ip.add(3)` is in bounds.
+            if let Some((next_ip, new_gas)) =
+                finish_cond_jump_threaded::<
+                    { VERYLOW_COST + HIGH_COST },
+                    { VERYLOW_COST + HIGH_COST + DEST_COST },
+                    W,
+                >(ctx, ip, unsafe { ip.add(3) }, gas, taken)
+            {
+                // SAFETY: `sp > stack_base` checked above.
+                let sp = unsafe { sp.sub(1) };
+                dispatch_next!(next_ip, ctx, tbl, sp, new_gas, stack_base, stack_end);
+            }
+        }
+    }
+    // Unfused PUSH2 fallback: preserves exact OOG/overflow/error ordering and reuses `next_op`.
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ip..ip+2` are PUSH2 immediates; `sp < stack_end`.
+    let (next_ip, sp) = unsafe {
+        crate::interpreter::words::write_be_immediate::<2>(ip, sp);
+        (ip.add(2), sp.add(1))
+    };
+    dispatch_next_with_op!(next_op, next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_fusion_push4<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: `ip..ip+4` are PUSH4 immediates and `ip+4` is in padded bytecode.
+    let cmp_op = unsafe { *ip.add(4) };
+    if (cmp_op == EQ || cmp_op == LT || cmp_op == GT)
+        // SAFETY: `cmp_op` is not STOP, so `ip+5` is in bounds; if PUSH2, `ip+8` is too.
+        && unsafe { *ip.add(5) == PUSH2 && *ip.add(8) == JUMPI }
+        && !unlikely(sp == stack_end)
+        && !unlikely(sp == stack_base)
+    {
+        // SAFETY: `ip..ip+4` are PUSH4 immediates.
+        let sel = unsafe {
+            ((*ip as u64) << 24)
+                | ((*ip.add(1) as u64) << 16)
+                | ((*ip.add(2) as u64) << 8)
+                | (*ip.add(3) as u64)
+        };
+        // SAFETY: `sp > stack_base` checked above.
+        let l = unsafe { (*sp.sub(1)).as_limbs() };
+        let hi_zero = (l[1] | l[2] | l[3]) == 0;
+        let taken = if cmp_op == EQ {
+            hi_zero && l[0] == sel
+        } else if cmp_op == LT {
+            !hi_zero || sel < l[0]
+        } else {
+            hi_zero && sel > l[0]
+        };
+        // SAFETY: `ip+5` is PUSH2 and `ip+8` is JUMPI (not STOP), so `ip+9` is in bounds.
+        if let Some((next_ip, new_gas)) =
+            finish_cond_jump_threaded::<
+                { VERYLOW_COST + VERYLOW_COST + VERYLOW_COST + HIGH_COST },
+                { VERYLOW_COST + VERYLOW_COST + VERYLOW_COST + HIGH_COST + DEST_COST },
+                W,
+            >(ctx, unsafe { ip.add(6) }, unsafe { ip.add(9) }, gas, taken)
+        {
+            // SAFETY: `sp > stack_base` checked above.
+            let sp = unsafe { sp.sub(1) };
+            dispatch_next!(next_ip, ctx, tbl, sp, new_gas, stack_base, stack_end);
+        }
+    }
+    // Unfused PUSH4 fallback.
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `ip..ip+4` are PUSH4 immediates; `sp < stack_end`.
+    let (next_ip, sp) = unsafe {
+        crate::interpreter::words::write_be_immediate::<4>(ip, sp);
+        (ip.add(4), sp.add(1))
+    };
+    dispatch_next_with_op!(cmp_op, next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_fusion_test_jump<const EQUAL: bool, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let (dst, underflow) = if EQUAL {
+        check_stack_items(sp, stack_base, 2)
+    } else {
+        (sp.wrapping_sub(1), sp == stack_base)
+    };
+    // SAFETY: ISZERO/EQ is not STOP so `*ip` is in bounds; if PUSH2, `ip+3` is too.
+    let next_op = unsafe { *ip };
+    if next_op == PUSH2
+        && unsafe { *ip.add(3) == JUMPI }
+        && !unlikely(sp == stack_end)
+        && !unlikely(underflow)
+    {
+        // SAFETY: `!underflow` guarantees `1` or `2` initialized words sit below `sp`.
+        let taken = unsafe {
+            let top = &*sp.sub(1);
+            if EQUAL {
+                bitwise::equal_word(top, &*dst)
+            } else {
+                top.is_zero()
+            }
+        };
+        // SAFETY: `ip` is PUSH2 and `ip+3` is JUMPI (not STOP), so `ip+4` is in bounds.
+        if let Some((next_ip, new_gas)) =
+            finish_cond_jump_threaded::<
+                { VERYLOW_COST + VERYLOW_COST + HIGH_COST },
+                { VERYLOW_COST + VERYLOW_COST + HIGH_COST + DEST_COST },
+                W,
+            >(ctx, unsafe { ip.add(1) }, unsafe { ip.add(4) }, gas, taken)
+        {
+            dispatch_next!(next_ip, ctx, tbl, dst, new_gas, stack_base, stack_end);
+        }
+    }
+    // Unfused ISZERO / EQ fallback.
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    let sp = if EQUAL {
+        // SAFETY: `!underflow` verified at least 2 words below `sp`.
+        unsafe {
+            let res = bitwise::equal_word(&*sp.sub(1), &*dst);
+            write_u64_word(dst, u64::from(res));
+            sp.sub(1)
+        }
+    } else {
+        // SAFETY: `!underflow` verified `sp > stack_base`.
+        unsafe {
+            write_u64_word(dst, u64::from((*dst).is_zero()));
+            sp
+        }
+    };
+    dispatch_next_with_op!(next_op, ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_fusion_cmp_jump<const GREATER: bool, W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    let (dst, underflow) = check_stack_items(sp, stack_base, 2);
+    // SAFETY: LT/GT is not STOP so `*ip` is in bounds; if PUSH2, `ip+3` is too.
+    let next_op = unsafe { *ip };
+    if next_op == PUSH2
+        && unsafe { *ip.add(3) == JUMPI }
+        && !unlikely(sp == stack_end)
+        && !unlikely(underflow)
+    {
+        // SAFETY: `!underflow` checked above.
+        let taken = unsafe {
+            let top = &*sp.sub(1);
+            let second = &*dst;
+            if GREATER {
+                bitwise::less_word(second, top)
+            } else {
+                bitwise::less_word(top, second)
+            }
+        };
+        // SAFETY: `ip` is PUSH2 and `ip+3` is JUMPI (not STOP), so `ip+4` is in bounds.
+        if let Some((next_ip, new_gas)) =
+            finish_cond_jump_threaded::<
+                { VERYLOW_COST + VERYLOW_COST + HIGH_COST },
+                { VERYLOW_COST + VERYLOW_COST + HIGH_COST + DEST_COST },
+                W,
+            >(ctx, unsafe { ip.add(1) }, unsafe { ip.add(4) }, gas, taken)
+        {
+            dispatch_next!(next_ip, ctx, tbl, dst, new_gas, stack_base, stack_end);
+        }
+    }
+    // Unfused LT / GT fallback.
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(underflow) {
+        return halt_underflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: `!underflow` checked above.
+    let sp = unsafe {
+        let a = &*sp.sub(1);
+        let res = if GREATER {
+            bitwise::less_word(&*dst, a)
+        } else {
+            bitwise::less_word(a, &*dst)
+        };
+        write_u64_word(dst, u64::from(res));
+        sp.sub(1)
+    };
+    dispatch_next_with_op!(next_op, ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        host::DummyHost,
+        instructions::instruction_table,
+        interpreter::{EthInterpreter, ExtBytecode, InputsImpl, SharedMemory},
+        interpreter_action::{FrameInput, InterpreterAction},
+        Gas,
+    };
+    use bytecode::Bytecode;
+    use primitives::{Address, Bytes};
+    use std::vec;
+    use std::vec::Vec;
+
+    fn assert_threaded_matches_step_full(
+        code: &[u8],
+        stack: &[U256],
+        gas: u64,
+        spec: SpecId,
+        inputs: InputsImpl,
+        mem_builder: impl Fn() -> SharedMemory,
+        table: &InstructionTable<EthInterpreter, DummyHost>,
+    ) -> (InterpreterAction, Interpreter<EthInterpreter>) {
+        let build = || {
+            let mut interp = Interpreter::<EthInterpreter>::new(
+                mem_builder(),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                inputs.clone(),
+                false,
+                spec,
+                gas,
+            );
+            for &v in stack {
+                assert!(interp.stack.push(v));
+            }
+            interp.gas = Gas::new_with_regular_gas_and_reservoir(gas, 777);
+            interp.gas.set_refund(-7);
+            interp.gas.set_state_gas_spent(123);
+            interp
+        };
+
+        let mut threaded = build();
+        let mut reference = build();
+        let mut host_t = DummyHost::new(spec);
+        let mut host_r = DummyHost::new(spec);
+
+        let ran = try_run_threaded(&mut threaded, table, &mut host_t);
+        assert!(
+            ran,
+            "try_run_threaded unexpectedly declined: code={code:x?}"
+        );
+        let threaded_action = threaded.take_next_action();
+
+        let mut steps = 0usize;
+        while reference.bytecode.is_not_end() {
+            reference.step(table, &mut host_r);
+            steps += 1;
+            assert!(steps < 500, "reference stepped too long: code={code:x?}");
+        }
+        let ref_action = reference.take_next_action();
+
+        assert_eq!(
+            threaded_action,
+            ref_action,
+            "action mismatch: code={code:x?} depth={} gas={gas} spec={spec:?}",
+            stack.len()
+        );
+        assert_eq!(
+            threaded.gas,
+            reference.gas,
+            "gas mismatch: code={code:x?} depth={} gas={gas}",
+            stack.len()
+        );
+        assert_eq!(
+            threaded.stack.data(),
+            reference.stack.data(),
+            "stack mismatch: code={code:x?} depth={} gas={gas}",
+            stack.len()
+        );
+        assert_eq!(
+            &*threaded.memory.context_memory(),
+            &*reference.memory.context_memory(),
+            "memory mismatch: code={code:x?} depth={} gas={gas}",
+            stack.len()
+        );
+        (threaded_action, threaded)
+    }
+
+    fn assert_parity(code: &[u8], stack: &[U256], gas: u64, spec: SpecId) {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let _ = assert_threaded_matches_step_full(
+            code,
+            stack,
+            gas,
+            spec,
+            InputsImpl::default(),
+            SharedMemory::new,
+            &table,
+        );
+    }
+
+    #[test]
+    fn threaded_oog_and_gas_observability() {
+        let cases: &[(&[u8], &[U256])] = &[
+            (&[POP, GAS, STOP], &[U256::from(1)]),
+            (&[PUSH0, GAS, STOP], &[]),
+            (&[PUSH1, 7, ADD, GAS, STOP], &[U256::from(3)]),
+            (&[PUSH1, 7, SUB, GAS, STOP], &[U256::from(10)]),
+            (&[PUSH1, 7, MUL, GAS, STOP], &[U256::from(9)]),
+            (&[PUSH1, 0x0f, AND, GAS, STOP], &[U256::from(0xff)]),
+            (&[PUSH1, 4, SHL, GAS, STOP], &[U256::from(0x12)]),
+            (&[PUSH1, 4, SHR, GAS, STOP], &[U256::from(0x120)]),
+            (&[PUSH1, 0, MLOAD, GAS, STOP], &[]),
+            (&[PUSH1, 0, MSTORE, GAS, STOP], &[U256::from(0xab)]),
+            (&[PUSH1, 0x2a, PUSH1, 0, MSTORE, GAS, STOP], &[]),
+            (&[PUSH1, 0x2a, PUSH1, 0x10, POP, GAS, STOP], &[]),
+            (&[PUSH1, 5, DUP1, GAS, STOP], &[]),
+            (&[PUSH1, 5, DUP2, GAS, STOP], &[U256::from(9)]),
+            (
+                &[PUSH1, 5, DUP3, GAS, STOP],
+                &[U256::from(8), U256::from(9)],
+            ),
+            (&[PUSH1, 5, SWAP1, GAS, STOP], &[U256::from(9)]),
+            (
+                &[PUSH1, 5, SWAP2, GAS, STOP],
+                &[U256::from(8), U256::from(9)],
+            ),
+            (&[PUSH1, 4, JUMP, GAS, JUMPDEST, GAS, STOP], &[]),
+            (
+                &[PUSH1, 5, JUMPI, GAS, STOP, JUMPDEST, GAS, STOP],
+                &[U256::from(1)],
+            ),
+            (
+                &[PUSH1, 5, JUMPI, GAS, STOP, JUMPDEST, GAS, STOP],
+                &[U256::ZERO],
+            ),
+            (
+                &[PUSH1, 9, PUSH2, 0, 7, JUMP, GAS, JUMPDEST, GAS, STOP],
+                &[],
+            ),
+            (
+                &[
+                    PUSH1, 7, EQ, PUSH2, 0, 9, JUMPI, GAS, STOP, JUMPDEST, GAS, STOP,
+                ],
+                &[U256::from(7)],
+            ),
+            (
+                &[
+                    PUSH1, 7, LT, PUSH2, 0, 9, JUMPI, GAS, STOP, JUMPDEST, GAS, STOP,
+                ],
+                &[U256::from(9)],
+            ),
+            (
+                &[
+                    PUSH1, 7, GT, PUSH2, 0, 9, JUMPI, GAS, STOP, JUMPDEST, GAS, STOP,
+                ],
+                &[U256::from(3)],
+            ),
+            (&[PUSH2, 0, 5, JUMP, GAS, JUMPDEST, GAS, STOP], &[]),
+            (
+                &[
+                    PUSH4, 0xde, 0xad, 0xbe, 0xef, EQ, PUSH2, 0, 12, JUMPI, GAS, STOP, JUMPDEST,
+                    GAS, STOP,
+                ],
+                &[U256::from(0xdead_beef_u64)],
+            ),
+            (
+                &[
+                    PUSH20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, AND, GAS, STOP,
+                ],
+                &[U256::MAX],
+            ),
+            (&[MSTORE8, GAS, STOP], &[U256::from(0x7f), U256::ZERO]),
+            (&[KECCAK256, GAS, STOP], &[U256::from(32), U256::ZERO]),
+        ];
+        for &(code, stack) in cases {
+            for gas in 0..=45 {
+                assert_parity(code, stack, gas, SpecId::OSAKA);
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_stack_overflow_and_underflow_at_boundaries() {
+        let one_slot_pushers: &[&[u8]] = &[
+            &[PUSH0, STOP],
+            &[PUSH1, 1, STOP],
+            &[
+                PUSH32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 1, STOP,
+            ],
+            &[
+                PUSH20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, STOP,
+            ],
+            &[
+                PUSH20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, AND, STOP,
+            ],
+            &[DUP1, STOP],
+            &[DUP16, STOP],
+            &[ADDRESS, STOP],
+            &[CALLER, STOP],
+            &[CALLVALUE, STOP],
+            &[CALLDATASIZE, STOP],
+            &[CODESIZE, STOP],
+            &[RETURNDATASIZE, STOP],
+            &[PC, STOP],
+            &[MSIZE, STOP],
+            &[GAS, STOP],
+            &[TIMESTAMP, STOP],
+            &[PUSH1, 1, ADD, STOP],
+            &[PUSH1, 1, SUB, STOP],
+            &[PUSH1, 1, MUL, STOP],
+            &[PUSH1, 1, AND, STOP],
+            &[PUSH1, 1, SHL, STOP],
+            &[PUSH1, 1, SHR, STOP],
+            &[PUSH1, 0, CALLDATALOAD, STOP],
+            &[PUSH1, 0, MLOAD, STOP],
+            &[PUSH1, 0, MSTORE, STOP],
+            &[PUSH1, 1, SWAP1, STOP],
+            &[PUSH1, 1, SWAP2, STOP],
+            &[PUSH1, 4, JUMP, STOP, JUMPDEST, STOP],
+            &[PUSH1, 4, JUMPI, STOP, JUMPDEST, STOP],
+            &[PUSH1, 1, EQ, PUSH2, 0, 8, JUMPI, STOP, JUMPDEST, STOP],
+            &[PUSH2, 0, 5, JUMP, STOP, JUMPDEST, STOP],
+            &[ISZERO, PUSH2, 0, 6, JUMPI, STOP, JUMPDEST, STOP],
+            &[EQ, PUSH2, 0, 6, JUMPI, STOP, JUMPDEST, STOP],
+            &[LT, PUSH2, 0, 6, JUMPI, STOP, JUMPDEST, STOP],
+            &[GT, PUSH2, 0, 6, JUMPI, STOP, JUMPDEST, STOP],
+            &[PUSH1, 1, DUP1, STOP],
+            &[PUSH1, 1, DUP2, STOP],
+            &[PUSH1, 1, DUP3, STOP],
+            &[PUSH1, 1, PUSH1, 2, STOP],
+            &[PUSH1, 1, PUSH1, 0, MSTORE, STOP],
+            &[PUSH1, 1, PUSH2, 0, 6, JUMP, JUMPDEST, STOP],
+        ];
+        for &code in one_slot_pushers {
+            for depth in [1022, 1023, 1024] {
+                let stack = vec![U256::from(1); depth];
+                assert_parity(code, &stack, 50_000, SpecId::OSAKA);
+            }
+        }
+
+        let underflow_ops: &[&[u8]] = &[
+            &[POP, STOP],
+            &[ISZERO, STOP],
+            &[NOT, STOP],
+            &[CLZ, STOP],
+            &[MLOAD, STOP],
+            &[CALLDATALOAD, STOP],
+            &[JUMP, STOP],
+            &[ADD, STOP],
+            &[SUB, STOP],
+            &[MUL, STOP],
+            &[DIV, STOP],
+            &[SDIV, STOP],
+            &[MOD, STOP],
+            &[SMOD, STOP],
+            &[SIGNEXTEND, STOP],
+            &[LT, STOP],
+            &[GT, STOP],
+            &[SLT, STOP],
+            &[SGT, STOP],
+            &[EQ, STOP],
+            &[AND, STOP],
+            &[OR, STOP],
+            &[XOR, STOP],
+            &[BYTE, STOP],
+            &[SHL, STOP],
+            &[SHR, STOP],
+            &[SAR, STOP],
+            &[MSTORE, STOP],
+            &[MSTORE8, STOP],
+            &[JUMPI, STOP],
+            &[KECCAK256, STOP],
+            &[ADDMOD, STOP],
+            &[MULMOD, STOP],
+            &[DUP1, STOP],
+            &[DUP2, STOP],
+            &[DUP16, STOP],
+            &[SWAP1, STOP],
+            &[SWAP2, STOP],
+            &[SWAP16, STOP],
+            &[PUSH1, 1, ADD, STOP],
+            &[PUSH1, 1, SUB, STOP],
+            &[PUSH1, 1, MUL, STOP],
+            &[PUSH1, 1, AND, STOP],
+            &[PUSH1, 1, SHL, STOP],
+            &[PUSH1, 1, SHR, STOP],
+            &[PUSH1, 0, MSTORE, STOP],
+            &[PUSH1, 1, DUP2, STOP],
+            &[PUSH1, 1, DUP3, STOP],
+            &[PUSH1, 1, SWAP1, STOP],
+            &[PUSH1, 1, SWAP2, STOP],
+            &[PUSH1, 4, JUMPI, STOP, JUMPDEST, STOP],
+            &[PUSH1, 1, EQ, PUSH2, 0, 8, JUMPI, STOP, JUMPDEST, STOP],
+            &[
+                PUSH20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, AND, STOP,
+            ],
+        ];
+        for &code in underflow_ops {
+            for depth in [0, 1, 2, 15, 16] {
+                let stack = vec![U256::from(1); depth];
+                assert_parity(code, &stack, 50_000, SpecId::OSAKA);
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_invalid_jumpdest_and_jump_edges() {
+        let cases: &[(&[u8], &[U256])] = &[
+            // Target inside PUSH1 data (offset 6 is JUMPDEST byte inside PUSH1 immediate).
+            (&[PUSH1, 6, JUMP, STOP, STOP, PUSH1, JUMPDEST, STOP], &[]),
+            (
+                &[PUSH1, 6, JUMPI, STOP, STOP, PUSH1, JUMPDEST, STOP],
+                &[U256::from(1)],
+            ),
+            (&[PUSH1, 9, PUSH2, 0, 7, JUMP, PUSH1, JUMPDEST, STOP], &[]),
+            (
+                &[
+                    PUSH1, 7, EQ, PUSH2, 0, 9, JUMPI, STOP, PUSH1, JUMPDEST, STOP,
+                ],
+                &[U256::from(7)],
+            ),
+            // Out-of-bounds, non-JUMPDEST, and JUMPDEST at very last byte.
+            (&[PUSH1, 200, JUMP, STOP], &[]),
+            (&[PUSH1, 3, JUMP, STOP], &[]),
+            (&[PUSH1, 3, JUMP, JUMPDEST], &[]),
+            (&[PUSH1, 3, JUMPI, JUMPDEST], &[U256::from(1)]),
+            (&[JUMP, STOP], &[U256::MAX]),
+            (&[JUMPI, STOP], &[U256::from(1), U256::MAX]),
+            (&[JUMPI, STOP], &[U256::ZERO, U256::MAX]),
+            // OOG specifically on the elided JUMPDEST (8 for JUMP, 1 for JUMPDEST).
+            (&[JUMP, STOP, JUMPDEST, STOP], &[U256::from(2)]),
+            (
+                &[JUMPI, STOP, JUMPDEST, STOP],
+                &[U256::from(1), U256::from(2)],
+            ),
+        ];
+        for &(code, stack) in cases {
+            for gas in [0, 8, 9, 10, 11, 12, 14, 15, 20, 100] {
+                assert_parity(code, stack, gas, SpecId::OSAKA);
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_call_63_64_gas_forwarding() {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        // Mix fast, fused, and memory ops before yielding through cold_trampoline into CALL:
+        // PUSH1 1; ADD (6) + PUSH1 0; MSTORE (6 + 3 mem) + PUSH2 13; JUMP+JUMPDEST (12) + CALL (100).
+        let code = [
+            PUSH1, 1, ADD, PUSH1, 0, MSTORE, PUSH2, 0, 11, JUMP, STOP, JUMPDEST, CALL, STOP,
+        ];
+        let values = [
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::MAX,
+            U256::from(41),
+        ];
+        for rem_before_63_64 in [0_u64, 1, 63, 64, 65, 127, 128, 1000] {
+            let initial_gas = 127 + rem_before_63_64;
+            let (action, interp) = assert_threaded_matches_step_full(
+                &code,
+                &values,
+                initial_gas,
+                SpecId::OSAKA,
+                InputsImpl::default(),
+                SharedMemory::new,
+                &table,
+            );
+            let expected_forwarded = rem_before_63_64 - rem_before_63_64 / 64;
+            match action {
+                InterpreterAction::NewFrame(FrameInput::Call(call)) => {
+                    assert_eq!(call.gas_limit, expected_forwarded);
+                    assert_eq!(interp.gas.remaining(), rem_before_63_64 / 64);
+                }
+                other => panic!("expected Call frame, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_unaligned_push_mload_mstore_calldataload() {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+
+        // PUSH1..PUSH32 at every alignment 0..8 via leading JUMPDESTs.
+        for n in 1usize..=32 {
+            for pad in 0usize..8 {
+                let mut code = vec![JUMPDEST; pad];
+                code.push(PUSH1 + (n as u8) - 1);
+                for i in 0..n {
+                    code.push(((i * 37 + pad * 11 + n) as u8) | 1);
+                }
+                code.push(STOP);
+                assert_parity(&code, &[], 10_000, SpecId::OSAKA);
+            }
+        }
+
+        // PUSH20 all-0xff standalone, followed by AND, and non-0xff PUSH20 + AND.
+        let mut ff_and = vec![PUSH20];
+        ff_and.extend_from_slice(&[0xff; 20]);
+        ff_and.extend_from_slice(&[AND, STOP]);
+        let mut non_ff_and = ff_and.clone();
+        non_ff_and[10] = 0xfe;
+        for val in [
+            U256::ZERO,
+            U256::MAX,
+            U256::from_limbs([0x11, 0x22, 0xdead_beef_1234_5678, 0x9999]),
+        ] {
+            assert_parity(&ff_and, &[val], 10_000, SpecId::OSAKA);
+            assert_parity(&non_ff_and, &[val], 10_000, SpecId::OSAKA);
+        }
+
+        // Unaligned & aligned MSTORE/MLOAD/MSTORE8/PUSH1+PUSH1+MSTORE, gap zeroing,
+        // over-4KiB reallocation, InvalidOperandOOG, and reused child memory.
+        let mem_val = U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 5 + 3));
+        for off in [0usize, 1, 7, 15, 31, 32, 33, 64, 96, 5000] {
+            let mut code = vec![MSTORE, PUSH1, 0, MLOAD, STOP];
+            assert_parity(&code, &[mem_val, U256::from(off)], 500_000, SpecId::OSAKA);
+            code = vec![
+                PUSH1,
+                0x5a,
+                PUSH1,
+                (off & 0x7f) as u8,
+                MSTORE,
+                PUSH1,
+                (off & 0x7f) as u8,
+                MLOAD,
+                STOP,
+            ];
+            assert_parity(&code, &[], 50_000, SpecId::OSAKA);
+        }
+        assert_parity(
+            &[MSTORE, STOP],
+            &[mem_val, U256::MAX],
+            50_000,
+            SpecId::OSAKA,
+        );
+        assert_parity(&[MLOAD, STOP], &[U256::MAX], 50_000, SpecId::OSAKA);
+        assert_parity(
+            &[MSTORE8, STOP],
+            &[U256::from(0xab), U256::MAX],
+            50_000,
+            SpecId::OSAKA,
+        );
+
+        // Reused child memory: parent writes non-zero bytes, child frees them, next child
+        // expands with aligned MSTORE at offset 64 (leaving gap [0..64) that must be zeroed).
+        let make_reused_child = || {
+            let mut root = SharedMemory::new();
+            root.resize(128);
+            root.set(0, &[0xee; 128]);
+            let mut child = root.new_child_context();
+            child.resize(128);
+            child.set(0, &[0xcc; 128]);
+            root.free_child_context();
+            root.new_child_context()
+        };
+        let child_code = [
+            MSTORE, PUSH1, 0, MLOAD, PUSH1, 32, MLOAD, PUSH1, 64, MLOAD, STOP,
+        ];
+        let _ = assert_threaded_matches_step_full(
+            &child_code,
+            &[mem_val, U256::from(64)],
+            50_000,
+            SpecId::OSAKA,
+            InputsImpl::default(),
+            make_reused_child,
+            &table,
+        );
+
+        // CALLDATALOAD + PUSH1+CALLDATALOAD across Bytes and SharedBuffer (full, partial, OOB).
+        let calldata: Vec<u8> = (0u8..53)
+            .map(|i| i.wrapping_mul(13).wrapping_add(7))
+            .collect();
+        let bytes_inputs = InputsImpl {
+            target_address: Address::repeat_byte(0x11),
+            caller_address: Address::repeat_byte(0x22),
+            input: CallInput::Bytes(Bytes::from(calldata.clone())),
+            call_value: U256::from(0x1234_5678u64),
+            ..InputsImpl::default()
+        };
+        for off in [0usize, 1, 7, 20, 21, 32, 52, 53, 100] {
+            let _ = assert_threaded_matches_step_full(
+                &[CALLDATALOAD, STOP],
+                &[U256::from(off)],
+                50_000,
+                SpecId::OSAKA,
+                bytes_inputs.clone(),
+                SharedMemory::new,
+                &table,
+            );
+            let _ = assert_threaded_matches_step_full(
+                &[PUSH1, off as u8, CALLDATALOAD, STOP],
+                &[],
+                50_000,
+                SpecId::OSAKA,
+                bytes_inputs.clone(),
+                SharedMemory::new,
+                &table,
+            );
+        }
+        let _ = assert_threaded_matches_step_full(
+            &[CALLDATALOAD, STOP],
+            &[U256::MAX],
+            50_000,
+            SpecId::OSAKA,
+            bytes_inputs,
+            SharedMemory::new,
+            &table,
+        );
+        let shared_inputs = InputsImpl {
+            input: CallInput::SharedBuffer(5..5 + calldata.len()),
+            ..InputsImpl::default()
+        };
+        let make_shared_mem = || {
+            let mut m = SharedMemory::new();
+            m.resize(96);
+            m.set(5, &calldata);
+            m.new_child_context()
+        };
+        for off in [0usize, 3, 21, 35, 53] {
+            let _ = assert_threaded_matches_step_full(
+                &[CALLDATALOAD, STOP],
+                &[U256::from(off)],
+                50_000,
+                SpecId::OSAKA,
+                shared_inputs.clone(),
+                make_shared_mem,
+                &table,
+            );
+            let _ = assert_threaded_matches_step_full(
+                &[PUSH1, off as u8, CALLDATALOAD, STOP],
+                &[],
+                50_000,
+                SpecId::OSAKA,
+                shared_inputs.clone(),
+                make_shared_mem,
+                &table,
+            );
+        }
+    }
+
+    #[test]
+    fn threaded_arithmetic_bitwise_shifts_and_keccak() {
+        let vals = [
+            U256::ZERO,
+            U256::from(1),
+            U256::from(u64::MAX),
+            U256::from_limbs([u64::MAX, u64::MAX, 0, 0]),
+            U256::from_limbs([1, 2, 3, 0]),
+            U256::from_limbs([
+                0x0123_4567_89ab_cdef,
+                0xfedc_ba98_7654_3210,
+                0x8000,
+                1u64 << 63,
+            ]),
+            U256::MAX,
+        ];
+        // ADD, SUB, MUL, DIV, SDIV, MOD, SMOD, SLT, SGT, LT, GT, EQ, AND, OR, XOR.
+        for op in [
+            ADD, SUB, MUL, DIV, SDIV, MOD, SMOD, SLT, SGT, LT, GT, EQ, AND, OR, XOR,
+        ] {
+            for &a in &vals {
+                for &b in &vals {
+                    assert_parity(&[op, STOP], &[b, a], 50_000, SpecId::OSAKA);
+                }
+            }
+        }
+        // PUSH1 + ADD/SUB/MUL carry, borrow, and wide fallbacks.
+        for op in [ADD, SUB, MUL] {
+            for &x in &vals {
+                assert_parity(&[PUSH1, 0xff, op, STOP], &[x], 50_000, SpecId::OSAKA);
+                assert_parity(&[PUSH1, 0x00, op, STOP], &[x], 50_000, SpecId::OSAKA);
+            }
+        }
+        // ADDMOD, MULMOD.
+        for op in [ADDMOD, MULMOD] {
+            for &m in &[U256::ZERO, U256::from(1), U256::from(97), U256::MAX] {
+                assert_parity(&[op, STOP], &[m, vals[5], vals[3]], 50_000, SpecId::OSAKA);
+            }
+        }
+        // SIGNEXTEND, BYTE, CLZ, NOT, ISZERO.
+        for e in [0u64, 1, 7, 8, 15, 24, 30, 31, 32, 100] {
+            for &x in &[
+                U256::from_limbs([0x80, 0, 0, 0]),
+                U256::from_limbs([0x7f, 0x8000_0000_0000_0000, 0x80, 0]),
+                vals[5],
+            ] {
+                assert_parity(
+                    &[SIGNEXTEND, STOP],
+                    &[x, U256::from(e)],
+                    50_000,
+                    SpecId::OSAKA,
+                );
+                assert_parity(&[BYTE, STOP], &[x, U256::from(e)], 50_000, SpecId::OSAKA);
+            }
+        }
+        for &x in &vals {
+            assert_parity(&[CLZ, STOP], &[x], 50_000, SpecId::OSAKA);
+            assert_parity(&[NOT, STOP], &[x], 50_000, SpecId::OSAKA);
+            assert_parity(&[ISZERO, STOP], &[x], 50_000, SpecId::OSAKA);
+        }
+        // SHL, SHR, SAR across all word/bit shift quadrants and >= 256, plus PUSH1+{SHL,SHR}.
+        for shift in [0u64, 1, 7, 63, 64, 65, 127, 128, 191, 192, 255, 256, 1000] {
+            for &x in &[vals[5], U256::from(1), U256::MAX] {
+                for op in [SHL, SHR, SAR] {
+                    assert_parity(&[op, STOP], &[x, U256::from(shift)], 50_000, SpecId::OSAKA);
+                }
+                if shift < 256 {
+                    assert_parity(
+                        &[PUSH1, shift as u8, SHL, STOP],
+                        &[x],
+                        50_000,
+                        SpecId::OSAKA,
+                    );
+                    assert_parity(
+                        &[PUSH1, shift as u8, SHR, STOP],
+                        &[x],
+                        50_000,
+                        SpecId::OSAKA,
+                    );
+                }
+            }
+        }
+        // KECCAK256: empty, non-empty with resize, and InvalidOperandOOG.
+        assert_parity(
+            &[KECCAK256, STOP],
+            &[U256::ZERO, U256::MAX],
+            50_000,
+            SpecId::OSAKA,
+        );
+        assert_parity(
+            &[
+                PUSH1, 0x42, PUSH1, 0, MSTORE, PUSH1, 32, PUSH1, 0, KECCAK256, STOP,
+            ],
+            &[],
+            50_000,
+            SpecId::OSAKA,
+        );
+        assert_parity(
+            &[KECCAK256, STOP],
+            &[U256::MAX, U256::ZERO],
+            50_000,
+            SpecId::OSAKA,
+        );
+        assert_parity(
+            &[KECCAK256, STOP],
+            &[U256::from(32), U256::MAX],
+            50_000,
+            SpecId::OSAKA,
+        );
+    }
+
+    #[test]
+    fn threaded_spec_gating_and_push1_push1_precedence() {
+        assert_parity(&[PUSH0, STOP], &[], 50_000, SpecId::MERGE);
+        assert_parity(
+            &[SHL, STOP],
+            &[U256::from(1), U256::from(2)],
+            50_000,
+            SpecId::BYZANTIUM,
+        );
+        assert_parity(
+            &[SHR, STOP],
+            &[U256::from(1), U256::from(2)],
+            50_000,
+            SpecId::BYZANTIUM,
+        );
+        assert_parity(
+            &[SAR, STOP],
+            &[U256::from(1), U256::from(2)],
+            50_000,
+            SpecId::BYZANTIUM,
+        );
+        assert_parity(
+            &[PUSH1, 2, SHL, STOP],
+            &[U256::from(1)],
+            50_000,
+            SpecId::BYZANTIUM,
+        );
+        assert_parity(
+            &[PUSH1, 2, SHR, STOP],
+            &[U256::from(1)],
+            50_000,
+            SpecId::BYZANTIUM,
+        );
+        assert_parity(
+            &[RETURNDATASIZE, STOP],
+            &[],
+            50_000,
+            SpecId::SPURIOUS_DRAGON,
+        );
+        assert_parity(&[CLZ, STOP], &[U256::from(1)], 50_000, SpecId::PRAGUE);
+
+        // PUSH1 a; PUSH1 b; op3 across plain, MSTORE (both fits and resize), and fused op3.
+        assert_parity(&[PUSH1, 3, PUSH1, 4, STOP], &[], 50_000, SpecId::OSAKA);
+        assert_parity(
+            &[PUSH1, 3, PUSH1, 4, PUSH1, 5, STOP],
+            &[],
+            50_000,
+            SpecId::OSAKA,
+        );
+        assert_parity(&[PUSH1, 3, PUSH1, 4, ADD, STOP], &[], 50_000, SpecId::OSAKA);
+        assert_parity(&[PUSH1, 3, PUSH1, 4, SHL, STOP], &[], 50_000, SpecId::OSAKA);
+        assert_parity(
+            &[
+                PUSH1, 9, PUSH1, 0, MSTORE, PUSH1, 7, PUSH1, 0, MSTORE, PUSH1, 0, MLOAD, STOP,
+            ],
+            &[],
+            50_000,
+            SpecId::OSAKA,
+        );
+    }
+
+    fn custom_halt(_: Ip, ctx: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
+        ctx.into_interpreter()
+            .halt(InstructionResult::InvalidFEOpcode)
+    }
+
+    fn custom_bump_gas(ip: Ip, ctx: InstructionContext<'_, DummyHost, EthInterpreter>) -> Ip {
+        ctx.into_interpreter().gas.set_remaining(u64::MAX - 5);
+        ip
+    }
+
+    #[test]
+    fn threaded_custom_table_and_gas_fallback() {
+        // Non-skipped slot override stays in threaded mode and runs custom handler via trampoline.
+        let mut custom_not = instruction_table::<EthInterpreter, DummyHost>();
+        custom_not[NOT as usize] = Instruction::new(custom_halt);
+        assert!(matches_threaded(&custom_not));
+        let (act, _) = assert_threaded_matches_step_full(
+            &[PUSH1, 1, NOT, STOP],
+            &[],
+            10_000,
+            SpecId::OSAKA,
+            InputsImpl::default(),
+            SharedMemory::new,
+            &custom_not,
+        );
+        assert_eq!(
+            act.instruction_result(),
+            Some(InstructionResult::InvalidFEOpcode)
+        );
+
+        // Every skipped slot checked by `matches_threaded` must decline threaded dispatch.
+        #[cfg(feature = "push-jump-fusion")]
+        let gated_slots: &[u8] = &[
+            PUSH2,
+            PUSH4,
+            JUMP,
+            JUMPI,
+            JUMPDEST,
+            ISZERO,
+            EQ,
+            LT,
+            GT,
+            ADD,
+            MUL,
+            SUB,
+            AND,
+            SHL,
+            SHR,
+            CALLDATALOAD,
+            MLOAD,
+            MSTORE,
+            PUSH1,
+            DUP1,
+            DUP2,
+            DUP3,
+            SWAP1,
+            SWAP2,
+        ];
+        #[cfg(not(feature = "push-jump-fusion"))]
+        let gated_slots: &[u8] = &[JUMPDEST];
+        for &op in gated_slots {
+            let mut tbl = instruction_table::<EthInterpreter, DummyHost>();
+            tbl[op as usize] = Instruction::new(custom_halt);
+            assert!(
+                !matches_threaded(&tbl),
+                "overriding gated slot {op:#x} must disable threaded dispatch"
+            );
+            let mut interp = Interpreter::<EthInterpreter>::new(
+                SharedMemory::new(),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[STOP]))),
+                InputsImpl::default(),
+                false,
+                SpecId::OSAKA,
+                10_000,
+            );
+            assert!(!try_run_threaded(
+                &mut interp,
+                &tbl,
+                &mut DummyHost::new(SpecId::OSAKA),
+            ));
+        }
+
+        // Initial gas > i64::MAX declines threaded dispatch without mutating state.
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let mut high_gas = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[PUSH1, 1, STOP]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            u64::MAX - 10,
+        );
+        assert!(!try_run_threaded(
+            &mut high_gas,
+            &table,
+            &mut DummyHost::new(SpecId::OSAKA),
+        ));
+        assert_eq!(high_gas.bytecode.pc(), 0);
+        assert!(high_gas.stack.is_empty());
+
+        // Cold handler raising remaining gas past i64::MAX yields cleanly to plain loop.
+        let mut bump_tbl = instruction_table::<EthInterpreter, DummyHost>();
+        bump_tbl[XOR as usize] = Instruction::new(custom_bump_gas);
+        assert!(matches_threaded(&bump_tbl));
+        let mut interp = Interpreter::<EthInterpreter>::new(
+            SharedMemory::new(),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[
+                XOR, PUSH1, 9, STOP,
+            ]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            1_000,
+        );
+        assert!(!try_run_threaded(
+            &mut interp,
+            &bump_tbl,
+            &mut DummyHost::new(SpecId::OSAKA),
+        ));
+        assert_eq!(interp.bytecode.pc(), 1);
+        assert_eq!(interp.gas.remaining(), u64::MAX - 5);
+        let act = interp.run_plain(&bump_tbl, &mut DummyHost::new(SpecId::OSAKA));
+        assert_eq!(act.instruction_result(), Some(InstructionResult::Stop));
+        assert_eq!(interp.stack.data(), &[U256::from(9)]);
+    }
+
+    #[cfg(feature = "memory_limit")]
+    #[test]
+    fn threaded_memory_limit_oog() {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let make_limited = || SharedMemory::new_with_memory_limit(64);
+        let cases: &[(&[u8], &[U256])] = &[
+            (&[MSTORE, STOP], &[U256::from(1), U256::from(64)]),
+            (&[MSTORE, STOP], &[U256::from(1), U256::from(33)]),
+            (&[PUSH1, 64, MSTORE, STOP], &[U256::from(1)]),
+            (&[PUSH1, 1, PUSH1, 64, MSTORE, STOP], &[]),
+            (&[MLOAD, STOP], &[U256::from(64)]),
+            (&[MSTORE8, STOP], &[U256::from(1), U256::from(64)]),
+            (&[KECCAK256, STOP], &[U256::from(96), U256::ZERO]),
+        ];
+        for &(code, stack) in cases {
+            let (act, _) = assert_threaded_matches_step_full(
+                code,
+                stack,
+                100_000,
+                SpecId::OSAKA,
+                InputsImpl::default(),
+                make_limited,
+                &table,
+            );
+            assert_eq!(
+                act.instruction_result(),
+                Some(InstructionResult::MemoryLimitOOG),
+                "code={code:x?}"
+            );
+        }
+    }
+}

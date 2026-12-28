@@ -205,6 +205,25 @@ impl StackTr for Stack {
     fn push_slice(&mut self, slice: &[u8]) -> bool {
         self.push_slice_(slice)
     }
+
+    #[inline(always)]
+    fn raw_ptrs(&mut self) -> Option<(*mut U256, *mut U256, *mut U256)> {
+        let top = self.top;
+        let base = self.base;
+        let end = self.end;
+        // Reject `Stack::invalid()` (dangling `base == end`) and any address too
+        // low for non-wrapping `sp.wrapping_sub(K)` (`K <= 17`) underflow checks.
+        if base == end || (base as usize) < 17 * WORD_SIZE {
+            return None;
+        }
+        Some((top, base, end))
+    }
+
+    #[inline(always)]
+    unsafe fn set_raw_top(&mut self, top: *mut U256) {
+        debug_assert!(self.base <= top && top <= self.end);
+        self.top = top;
+    }
 }
 
 impl Stack {

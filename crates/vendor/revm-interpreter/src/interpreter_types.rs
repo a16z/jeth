@@ -149,6 +149,50 @@ pub trait MemoryTr {
         self.set(offset, &value.to_be_bytes::<32>());
     }
 
+    /// Writes `*value` as a 32-byte big-endian word at `offset` without copying
+    /// the 32-byte word by value.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn set_u256_ref(&mut self, offset: usize, value: &U256) {
+        self.set_u256(offset, *value);
+    }
+
+    /// Writes a single byte at `offset` (MSTORE8) assuming `offset < size()`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn set_byte_fast(&mut self, offset: usize, value: u8) {
+        self.set(offset, &[value]);
+    }
+
+    /// Expands memory to `new_size` in existing capacity without reallocating and returns
+    /// the destination pointer for a 32-byte `MSTORE` at `offset`.
+    ///
+    /// When `offset` is 32-byte aligned at the top of the new region, the final 32 bytes
+    /// are left for the caller to overwrite immediately with `words::write_u256_be_ptr`.
+    /// Returns `None` if reallocation, `memory_limit`, alignment, or custom handling is needed.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn try_expand_for_u256(&mut self, offset: usize, new_size: usize) -> Option<*mut u8> {
+        let _ = (offset, new_size);
+        None
+    }
+
+    /// Computes Keccak-256 over `[offset, offset + len)` without a `RefCell` guard in release
+    /// builds. Callers must resize memory for `[offset, offset + len)` first.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn keccak256_slice(&self, offset: usize, len: usize) -> B256 {
+        primitives::keccak256(self.slice_len(offset, len).as_ref())
+    }
+
+    /// Returns `(ptr, len)` to the backing global memory buffer in release builds for
+    /// `SharedMemory` so `CALLDATALOAD` can avoid `RefCell` overhead; `None` otherwise.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn global_raw_bytes(&self) -> Option<(*const u8, usize)> {
+        None
+    }
+
     /// Resizes memory to new size
     ///
     /// # Note
@@ -305,6 +349,23 @@ pub trait StackTr {
     /// Returns `true` if duplicate was successful, `false` if stack underflow.
     #[must_use]
     fn dup(&mut self, n: usize) -> bool;
+
+    /// Returns `(top, base, end)` raw pointers for register-carried dispatch on
+    /// concrete [`crate::Stack`]; custom stacks return `None`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn raw_ptrs(&mut self) -> Option<(*mut U256, *mut U256, *mut U256)> {
+        None
+    }
+
+    /// Updates the raw `top` pointer after register-carried dispatch.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `base <= top <= end` and all words in `[base, top)` are initialized.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn set_raw_top(&mut self, _top: *mut U256) {}
 }
 
 /// Returns return data.

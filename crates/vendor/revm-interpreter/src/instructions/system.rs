@@ -27,9 +27,10 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
     } else {
         let from = as_usize_or_fail!(interpreter, offset);
         resize_memory!(interpreter, host.gas_params(), from, len);
-        primitives::keccak256(interpreter.memory.slice_len(from, len).as_ref())
+        interpreter.memory.keccak256_slice(from, len)
     };
-    *top = hash.into();
+    // SAFETY: `hash` is 32 bytes and disjoint from stack slot `top`.
+    unsafe { crate::interpreter::words::read_u256_be_dense_into(hash.as_slice(), 0, top) };
     ip
 }
 
@@ -49,7 +50,6 @@ pub fn address<WIRE: InterpreterTypes, H: ?Sized>(
 /// Implements the CALLER instruction.
 ///
 /// Pushes the caller's address onto the stack.
-#[inline(always)]
 pub fn caller<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -105,7 +105,6 @@ pub fn codecopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
 /// Implements the CALLDATALOAD instruction.
 ///
 /// Loads 32 bytes of input data from the specified offset.
-#[inline(always)]
 pub fn calldataload<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -183,7 +182,6 @@ fn calldataload_partial<M: MemoryTr, S: StackTr>(
 /// Implements the CALLDATASIZE instruction.
 ///
 /// Pushes the size of input data onto the stack.
-#[inline(always)]
 pub fn calldatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -242,7 +240,6 @@ pub fn calldatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
 }
 
 /// EIP-211: New opcodes: RETURNDATASIZE and RETURNDATACOPY
-#[inline(always)]
 pub fn returndatasize<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -295,7 +292,6 @@ pub fn returndatacopy<WIRE: InterpreterTypes, H: Host + ?Sized>(
 /// Pushes the amount of remaining gas onto the stack.
 /// Returns `gas_left` only (excluding the state gas reservoir) per EIP-8037.
 /// On mainnet (no state gas), this is equivalent to returning `remaining`.
-#[inline(always)]
 pub fn gas<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,

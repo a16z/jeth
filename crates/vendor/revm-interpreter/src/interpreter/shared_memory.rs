@@ -1,6 +1,6 @@
 use super::MemoryTr;
 use crate::InstructionResult;
-use context_interface::cfg::GasParams;
+use context_interface::cfg::{GasId, GasParams};
 use core::{
     cell::{Ref, RefCell, RefMut},
     cmp::min,
@@ -103,6 +103,100 @@ impl MemoryTr for SharedMemory {
     #[inline(always)]
     fn set_u256(&mut self, offset: usize, value: U256) {
         self.set_u256(offset, value);
+    }
+
+    #[inline(always)]
+    fn set_u256_ref(&mut self, offset: usize, value: &U256) {
+        super::words::write_u256_be(self.context_bytes_mut(), offset, value);
+    }
+
+    #[inline(always)]
+    fn set_byte_fast(&mut self, offset: usize, value: u8) {
+        let bytes = self.context_bytes_mut();
+        debug_assert!(offset < bytes.len());
+        // SAFETY: callers check `memory_fits_byte` or `resize_memory(_, offset, 1)`.
+        unsafe { *bytes.get_unchecked_mut(offset) = value };
+    }
+
+    #[inline(always)]
+    fn try_expand_for_u256(&mut self, offset: usize, new_size: usize) -> Option<*mut u8> {
+        #[cfg(feature = "memory_limit")]
+        if self.limit_reached(offset, 32) {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        let mut guard = self.buffer().dbg_borrow_mut();
+        #[cfg(debug_assertions)]
+        let buffer: &mut Vec<u8> = &mut guard;
+        // SAFETY: same invariant as `context_bytes_mut`: no live `Ref`/`RefMut`
+        // exists on the shared buffer across a `MemoryTr` call.
+        #[cfg(not(debug_assertions))]
+        let buffer: &mut Vec<u8> = unsafe { &mut *self.buffer().as_ptr() };
+
+        let my_checkpoint = self.my_checkpoint;
+        let new_len = my_checkpoint.checked_add(new_size)?;
+        let old_len = buffer.len();
+        let base = buffer.as_mut_ptr();
+        if new_len <= old_len
+            || new_len > buffer.capacity()
+            || ((old_len | new_len) & 31) != 0
+            || (base as usize & 7) != 0
+        {
+            return None;
+        }
+        // When `offset` is 32-byte aligned at the top of the new region, the caller
+        // immediately overwrites `[new_len - 32, new_len)`, so only `[old_len, new_len - 32)`
+        // needs zeroing. Both `old_len` and `new_len` are 32-byte multiples with
+        // `old_len < new_len`, so `old_len <= new_len - 32`.
+        let zero_end = if (offset & 31) == 0 && offset + 32 == new_size {
+            new_len - 32
+        } else {
+            new_len
+        };
+        // SAFETY: `old_len <= zero_end <= new_len <= capacity`, all 32-byte multiples,
+        // `base` is 8-byte aligned, and `offset + 32 <= new_size`.
+        unsafe {
+            let mut dst = base.add(old_len).cast::<u64>();
+            let end = base.add(zero_end).cast::<u64>();
+            while dst != end {
+                dst.write_volatile(0);
+                dst.add(1).write_volatile(0);
+                dst.add(2).write_volatile(0);
+                dst.add(3).write_volatile(0);
+                dst = dst.add(4);
+            }
+            buffer.set_len(new_len);
+            Some(buffer.as_mut_ptr().add(my_checkpoint + offset))
+        }
+    }
+
+    #[inline(always)]
+    fn keccak256_slice(&self, offset: usize, len: usize) -> B256 {
+        #[cfg(debug_assertions)]
+        {
+            primitives::keccak256(self.slice_len(offset, len).as_ref())
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let bytes = self.context_bytes();
+            // SAFETY: callers resize memory for `[offset, offset + len)` first.
+            primitives::keccak256(unsafe { bytes.get_unchecked(offset..offset + len) })
+        }
+    }
+
+    #[inline(always)]
+    fn global_raw_bytes(&self) -> Option<(*const u8, usize)> {
+        #[cfg(debug_assertions)]
+        {
+            None
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let buf = self.buffer.as_ref()?;
+            // SAFETY: no live `RefMut` on the shared buffer across a `MemoryTr` call.
+            let vec = unsafe { &*buf.as_ptr() };
+            Some((vec.as_ptr(), vec.len()))
+        }
     }
 
     fn size(&self) -> usize {
@@ -298,7 +392,14 @@ impl SharedMemory {
     /// Returns the length of the current memory range.
     #[inline]
     pub fn len(&self) -> usize {
-        self.full_len() - self.my_checkpoint
+        #[cfg(debug_assertions)]
+        {
+            self.full_len() - self.my_checkpoint
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            self.context_bytes().len()
+        }
     }
 
     fn full_len(&self) -> usize {
@@ -314,17 +415,26 @@ impl SharedMemory {
     /// Resizes the memory in-place so that `len` is equal to `new_len`.
     #[inline]
     pub fn resize(&mut self, new_size: usize) {
-        let mut buffer = self.buffer().dbg_borrow_mut();
+        #[cfg(debug_assertions)]
+        let mut guard = self.buffer().dbg_borrow_mut();
+        #[cfg(debug_assertions)]
+        let buffer: &mut Vec<u8> = &mut guard;
+        // SAFETY: same invariant as `context_bytes_mut`: no live `Ref`/`RefMut`
+        // exists on the shared buffer across a `MemoryTr` call.
+        #[cfg(not(debug_assertions))]
+        let buffer: &mut Vec<u8> = unsafe { &mut *self.buffer().as_ptr() };
+
         let new_len = self.my_checkpoint + new_size;
         let old_len = buffer.len();
         if new_len > old_len && (old_len | new_len) & 31 == 0 {
-            buffer.reserve(new_len - old_len);
+            if new_len > buffer.capacity() {
+                reserve_cold(buffer, new_len - old_len);
+            }
             let base = buffer.as_mut_ptr();
             if base as usize & 7 == 0 {
-                // SAFETY: reserve provides the full range, its endpoints are
-                // multiples of 32, and the allocation is checked for word
-                // alignment. Initialize every newly visible byte before
-                // setting the length, including storage reused after a child.
+                // SAFETY: capacity >= new_len, endpoints are multiples of 32,
+                // and base is 8-byte aligned. Initialize every newly visible
+                // byte before setting the length, including reused child slots.
                 unsafe {
                     let mut dst = base.add(old_len).cast::<u64>();
                     let end = base.add(new_len).cast::<u64>();
@@ -340,7 +450,7 @@ impl SharedMemory {
                 return;
             }
         }
-        buffer.resize(new_len, 0);
+        resize_unaligned_cold(buffer, new_len);
     }
 
     /// Returns a byte slice of the memory region at the given offset.
@@ -670,8 +780,10 @@ pub(crate) fn memory_fits_word<Memory: MemoryTr>(
     }
     #[cfg(not(feature = "memory_limit"))]
     let _ = memory;
-    let (end, ovf) = offset.overflowing_add(31);
-    !ovf && (end >> 5) < gas.memory().words_num
+    // `words_num <= isize::MAX / 32`, so any offset with the sign bit set cannot fit;
+    // checking `(offset as isize) >= 0` compiles to a single `bltz` and rules out
+    // `offset + 31` overflow without loading `usize::MAX - 31`.
+    (offset as isize) >= 0 && ((offset + 31) >> 5) < gas.memory().words_num
 }
 
 /// Returns `true` when `[offset, offset + 1)` fits in already-allocated memory
@@ -715,13 +827,40 @@ pub fn resize_memory<Memory: MemoryTr>(
 
 #[cold]
 #[inline(never)]
+fn reserve_cold(buffer: &mut Vec<u8>, additional: usize) {
+    buffer.reserve(additional);
+}
+
+#[cold]
+#[inline(never)]
+fn resize_unaligned_cold(buffer: &mut Vec<u8>, new_len: usize) {
+    buffer.resize(new_len, 0);
+}
+
+#[inline(always)]
+fn memory_cost_fast(gas_table: &GasParams, new_num_words: usize) -> u64 {
+    let len = new_num_words as u64;
+    let linear = gas_table.get(GasId::memory_linear_cost());
+    let quad = gas_table.get(GasId::memory_quadratic_reduction());
+    // For len <= u32::MAX with standard (linear=3, quad=512), 3*len < 2^34,
+    // len*len <= (2^32 - 1)^2 < 2^64, and their sum < 2^56, so none of the
+    // operations can overflow and division by 512 is an exact shift by 9.
+    if (len >> 32) == 0 && linear == 3 && quad == 512 {
+        (len << 1) + len + ((len * len) >> 9)
+    } else {
+        gas_table.memory_cost(new_num_words)
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn resize_memory_cold<Memory: MemoryTr>(
     gas: &mut crate::Gas,
     memory: &mut Memory,
     gas_table: &GasParams,
     new_num_words: usize,
 ) -> Result<(), InstructionResult> {
-    let cost = gas_table.memory_cost(new_num_words);
+    let cost = memory_cost_fast(gas_table, new_num_words);
     let cost = unsafe {
         gas.memory_mut()
             .set_words_num(new_num_words, cost)

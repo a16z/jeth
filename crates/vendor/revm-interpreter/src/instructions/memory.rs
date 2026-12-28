@@ -5,10 +5,20 @@ use primitives::U256;
 
 use crate::{InstructionContext, Ip};
 
+#[cold]
+#[inline(never)]
+fn resize_memory_for_op<WIRE: InterpreterTypes, H: Host + ?Sized>(
+    context: &mut InstructionContext<'_, H, WIRE>,
+    offset: usize,
+    len: usize,
+) -> bool {
+    let (mut interpreter, host) = context.split_mut();
+    interpreter.resize_memory(host.gas_params(), offset, len)
+}
+
 /// Implements the MLOAD instruction.
 ///
 /// Loads a 32-byte word from memory.
-#[inline(always)]
 pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
@@ -22,7 +32,10 @@ pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     let top = unsafe { interpreter.stack.peek_unchecked(0) };
     let offset = as_usize_or_fail!(interpreter, top);
     if !crate::interpreter::memory_fits_word(interpreter.gas, interpreter.memory, offset) {
-        return mload_resize(ip, context, offset);
+        if !resize_memory_for_op(&mut context, offset, 32) {
+            return core::ptr::null();
+        }
+        interpreter = context.interpreter();
     }
     let val = interpreter.memory.get_u256(offset);
     // SAFETY: `has_items(1)` checked above and the stack has not been modified.
@@ -31,25 +44,9 @@ pub fn mload<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip
 }
 
-#[cold]
-#[inline(never)]
-fn mload_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
-    ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
-    offset: usize,
-) -> Ip {
-    let (mut interpreter, host) = context.split();
-    resize_memory!(interpreter, host.gas_params(), offset, 32);
-    // SAFETY: caller checked `has_items(1)`.
-    let ([], top) = unsafe { interpreter.stack.popn_top_unchecked::<0>() };
-    *top = interpreter.memory.get_u256(offset);
-    ip
-}
-
 /// Implements the MSTORE instruction.
 ///
 /// Stores a 32-byte word to memory.
-#[inline(always)]
 pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
     ip: Ip,
     mut context: InstructionContext<'_, H, WIRE>,
@@ -67,28 +64,15 @@ pub fn mstore<WIRE: InterpreterTypes, H: Host + ?Sized>(
         return interpreter.halt(crate::InstructionResult::InvalidOperandOOG);
     }
     let offset = limbs[0] as usize;
+    let Some([_, value]) = interpreter.stack.popn::<2>() else {
+        return interpreter.halt_underflow();
+    };
     if !crate::interpreter::memory_fits_word(interpreter.gas, interpreter.memory, offset) {
-        return mstore_resize(ip, context, offset);
+        if !resize_memory_for_op(&mut context, offset, 32) {
+            return core::ptr::null();
+        }
+        interpreter = context.interpreter();
     }
-    let Some([_, value]) = interpreter.stack.popn::<2>() else {
-        return interpreter.halt_underflow();
-    };
-    interpreter.memory.set_u256(offset, value);
-    ip
-}
-
-#[cold]
-#[inline(never)]
-fn mstore_resize<WIRE: InterpreterTypes, H: Host + ?Sized>(
-    ip: Ip,
-    context: InstructionContext<'_, H, WIRE>,
-    offset: usize,
-) -> Ip {
-    let (mut interpreter, host) = context.split();
-    let Some([_, value]) = interpreter.stack.popn::<2>() else {
-        return interpreter.halt_underflow();
-    };
-    resize_memory!(interpreter, host.gas_params(), offset, 32);
     interpreter.memory.set_u256(offset, value);
     ip
 }

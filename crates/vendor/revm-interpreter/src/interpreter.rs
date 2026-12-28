@@ -95,14 +95,14 @@ impl HostPtr {
     }
 }
 
-struct HostGuard<'a, IW: InterpreterTypes> {
-    interpreter: &'a mut Interpreter<IW>,
+pub(crate) struct HostGuard<'a, IW: InterpreterTypes> {
+    pub(crate) interpreter: &'a mut Interpreter<IW>,
     prev: HostPtr,
 }
 
 impl<'a, IW: InterpreterTypes> HostGuard<'a, IW> {
     #[inline(always)]
-    fn new<H: ?Sized>(interpreter: &'a mut Interpreter<IW>, host: &mut H) -> Self {
+    pub(crate) fn new<H: ?Sized>(interpreter: &'a mut Interpreter<IW>, host: &mut H) -> Self {
         let prev = interpreter.host.raw_copy();
         interpreter.host = HostPtr::from_mut(host);
         Self { interpreter, prev }
@@ -649,6 +649,15 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
         instruction_table: &InstructionTable<IW, H>,
         host: &mut H,
     ) -> InterpreterAction {
+        #[cfg(all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        ))]
+        if crate::instructions::threaded::try_run_threaded(self, instruction_table, host) {
+            return self.take_next_action();
+        }
         #[cfg(feature = "push-jump-fusion")]
         {
             self.fuse_push_jumps =
