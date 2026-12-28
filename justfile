@@ -72,3 +72,26 @@ rv64-guest:
     mkdir -p "$CARGO_TARGET_DIR/elf"
     crates/rv64-guest/build.sh "$CARGO_TARGET_DIR/elf/guest"
     crates/rv64-guest/build.sh --custom0-keccak --xbigint "$CARGO_TARGET_DIR/elf/guest-xbigint"
+
+# Build and run the bare-metal RV64IM BLS12-381 field self-test in the block emulator.
+rv64-bls12-381-selftest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/crates/rv64-guest/target}
+    scout=${JETH_RV64_SCOUT:-$HOME/gpu-floor/bin/segment_scout-591b5a83}
+    test -x "$scout" || { echo "missing RV64 emulator: $scout (set JETH_RV64_SCOUT)" >&2; exit 1; }
+    if [ -z "${JETH_GUEST_LAYOUT:-}" ] && [ -z "${JETH_GUEST_LAYOUT_FILE:-}" ]; then
+        export JETH_GUEST_LAYOUT_FILE=$HOME/gpu-floor/jobs/jeth-gate-next/layout.json
+    fi
+    if ! command -v llvm-ar >/dev/null 2>&1 && command -v llvm-ar-18 >/dev/null 2>&1; then
+        export AR_riscv64imac_unknown_none_elf=${AR_riscv64imac_unknown_none_elf:-llvm-ar-18}
+    fi
+    if ! command -v llvm-nm >/dev/null 2>&1 && command -v llvm-nm-18 >/dev/null 2>&1; then
+        export NM=${NM:-llvm-nm-18}
+    fi
+    mkdir -p "$CARGO_TARGET_DIR/elf"
+    crates/rv64-guest/build.sh --custom0-keccak --xbigint "$CARGO_TARGET_DIR/elf/guest-xbigint"
+    elf=$CARGO_TARGET_DIR/riscv64imac-unknown-none-elf/release/bls12_381_selftest
+    empty=$(mktemp)
+    trap 'rm -f "$empty"' EXIT
+    "$scout" "$elf" --producer interpreter --log-t 26 --profile-mask 63 --jeth "$empty"

@@ -94,6 +94,11 @@ pub trait FpConfig<const N: usize>: Send + Sync + 'static + Sized {
     /// this range.
     fn from_bigint(other: BigInt<N>) -> Option<Fp<Self, N>>;
 
+    /// True only for `MontBackend<T, 6>` with the BLS12-381 base field modulus
+    /// when software acceleration is selected.
+    #[doc(hidden)]
+    const BLS12_381_FQ_SW: bool = false;
+
     /// Convert a field element to an integer in the range `0..(Self::MODULUS -
     /// 1)`.
     fn into_bigint(other: Fp<Self, N>) -> BigInt<N>;
@@ -185,8 +190,14 @@ impl<P: FpConfig<N>, const N: usize> AdditiveGroup for Fp<P, N> {
     type Scalar = Self;
     const ZERO: Self = P::ZERO;
 
-    #[inline]
+    #[inline(always)]
     fn double(&self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_double(self) {
+                return res;
+            }
+        }
         let mut temp = *self;
         temp.double_in_place();
         temp
@@ -290,8 +301,14 @@ impl<P: FpConfig<N>, const N: usize> Field for Fp<P, N> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn square(&self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_square(self) {
+                return res;
+            }
+        }
         let mut temp = *self;
         temp.square_in_place();
         temp
@@ -335,10 +352,92 @@ impl<P: FpConfig<N>, const N: usize> Field for Fp<P, N> {
         }
     }
 
+    #[inline]
+    fn sqrt(&self) -> Option<Self> {
+        #[cfg(not(feature = "jolt-bls12-381-inline"))]
+        if P::BLS12_381_FQ_SW {
+            return crate::bls12_381_sw::fq_sqrt(self);
+        }
+        match Self::SQRT_PRECOMP {
+            Some(tv) => tv.sqrt(self),
+            None => unimplemented!(),
+        }
+    }
+
     /// Fp is already a "BasePrimeField", so it's just mul by self
     #[inline]
     fn mul_by_base_prime_field(&self, elem: &Self::BasePrimeField) -> Self {
         *self * elem
+    }
+
+    const IS_BLS12_381_FQ_SW: bool = P::BLS12_381_FQ_SW;
+
+    #[cfg(not(feature = "jolt-bls12-381-inline"))]
+    #[inline(always)]
+    fn is_bls12_381_neg_one(&self) -> bool {
+        P::BLS12_381_FQ_SW && crate::bls12_381_sw::is_minus_one(&self.0 .0)
+    }
+
+    #[inline(always)]
+    fn add_by_ref(&self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_add(self, other) {
+                return res;
+            }
+        }
+        let mut result = *self;
+        result.add_assign(other);
+        result
+    }
+
+    #[inline(always)]
+    fn sub_by_ref(&self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_sub(self, other) {
+                return res;
+            }
+        }
+        let mut result = *self;
+        result.sub_assign(other);
+        result
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[inline(always)]
+    fn bls12_381_fq2_mul(a: (&Self, &Self), b: (&Self, &Self)) -> Option<(Self, Self)> {
+        if !P::BLS12_381_FQ_SW {
+            return None;
+        }
+        crate::bls12_381_sw::fp_fq2_mul(a, b)
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[inline(always)]
+    fn bls12_381_fq2_mul_assign(a: (&mut Self, &mut Self), b: (&Self, &Self)) -> bool {
+        if !P::BLS12_381_FQ_SW {
+            return false;
+        }
+        crate::bls12_381_sw::fp_fq2_mul_assign(a, b)
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[inline(always)]
+    fn bls12_381_fq2_square(a: (&Self, &Self)) -> Option<(Self, Self)> {
+        if !P::BLS12_381_FQ_SW {
+            return None;
+        }
+        crate::bls12_381_sw::fp_fq2_square(a)
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[inline(always)]
+    fn bls12_381_fq2_square_in_place(a: (&mut Self, &mut Self)) -> bool {
+        if !P::BLS12_381_FQ_SW {
+            return false;
+        }
+        crate::bls12_381_sw::fp_fq2_square_in_place(a)
     }
 }
 
@@ -355,6 +454,7 @@ impl<P: FpConfig<N>, const N: usize> PrimeField for Fp<P, N> {
         P::from_bigint(r)
     }
 
+    #[inline]
     fn into_bigint(self) -> BigInt<N> {
         P::into_bigint(self)
     }
@@ -689,8 +789,14 @@ impl<P: FpConfig<N>, const N: usize> Neg for Fp<P, N> {
 impl<'a, P: FpConfig<N>, const N: usize> Add<&'a Fp<P, N>> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn add(mut self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_add(&self, other) {
+                return res;
+            }
+        }
         self.add_assign(other);
         self
     }
@@ -699,8 +805,14 @@ impl<'a, P: FpConfig<N>, const N: usize> Add<&'a Fp<P, N>> for Fp<P, N> {
 impl<'a, P: FpConfig<N>, const N: usize> Sub<&'a Fp<P, N>> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn sub(mut self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_sub(&self, other) {
+                return res;
+            }
+        }
         self.sub_assign(other);
         self
     }
@@ -709,8 +821,14 @@ impl<'a, P: FpConfig<N>, const N: usize> Sub<&'a Fp<P, N>> for Fp<P, N> {
 impl<'a, P: FpConfig<N>, const N: usize> Mul<&'a Fp<P, N>> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn mul(mut self, other: &Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_mul(&self, other) {
+                return res;
+            }
+        }
         self.mul_assign(other);
         self
     }
@@ -731,8 +849,14 @@ impl<'a, P: FpConfig<N>, const N: usize> Div<&'a Fp<P, N>> for Fp<P, N> {
 impl<'a, 'b, P: FpConfig<N>, const N: usize> Add<&'b Fp<P, N>> for &'a Fp<P, N> {
     type Output = Fp<P, N>;
 
-    #[inline]
+    #[inline(always)]
     fn add(self, other: &'b Fp<P, N>) -> Fp<P, N> {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_add(self, other) {
+                return res;
+            }
+        }
         let mut result = *self;
         result.add_assign(other);
         result
@@ -742,8 +866,14 @@ impl<'a, 'b, P: FpConfig<N>, const N: usize> Add<&'b Fp<P, N>> for &'a Fp<P, N> 
 impl<'a, 'b, P: FpConfig<N>, const N: usize> Sub<&'b Fp<P, N>> for &'a Fp<P, N> {
     type Output = Fp<P, N>;
 
-    #[inline]
+    #[inline(always)]
     fn sub(self, other: &Fp<P, N>) -> Fp<P, N> {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_sub(self, other) {
+                return res;
+            }
+        }
         let mut result = *self;
         result.sub_assign(other);
         result
@@ -753,8 +883,14 @@ impl<'a, 'b, P: FpConfig<N>, const N: usize> Sub<&'b Fp<P, N>> for &'a Fp<P, N> 
 impl<'a, 'b, P: FpConfig<N>, const N: usize> Mul<&'b Fp<P, N>> for &'a Fp<P, N> {
     type Output = Fp<P, N>;
 
-    #[inline]
+    #[inline(always)]
     fn mul(self, other: &Fp<P, N>) -> Fp<P, N> {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_mul(self, other) {
+                return res;
+            }
+        }
         let mut result = *self;
         result.mul_assign(other);
         result
@@ -790,8 +926,14 @@ impl<'a, P: FpConfig<N>, const N: usize> SubAssign<&'a Self> for Fp<P, N> {
 impl<P: FpConfig<N>, const N: usize> core::ops::Add<Self> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn add(mut self, other: Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_add(&self, &other) {
+                return res;
+            }
+        }
         self.add_assign(&other);
         self
     }
@@ -801,8 +943,14 @@ impl<P: FpConfig<N>, const N: usize> core::ops::Add<Self> for Fp<P, N> {
 impl<'a, P: FpConfig<N>, const N: usize> core::ops::Add<&'a mut Self> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn add(mut self, other: &'a mut Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_add(&self, other) {
+                return res;
+            }
+        }
         self.add_assign(&*other);
         self
     }
@@ -812,8 +960,14 @@ impl<'a, P: FpConfig<N>, const N: usize> core::ops::Add<&'a mut Self> for Fp<P, 
 impl<P: FpConfig<N>, const N: usize> core::ops::Sub<Self> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn sub(mut self, other: Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_sub(&self, &other) {
+                return res;
+            }
+        }
         self.sub_assign(&other);
         self
     }
@@ -823,8 +977,14 @@ impl<P: FpConfig<N>, const N: usize> core::ops::Sub<Self> for Fp<P, N> {
 impl<'a, P: FpConfig<N>, const N: usize> core::ops::Sub<&'a mut Self> for Fp<P, N> {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn sub(mut self, other: &'a mut Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_sub(&self, other) {
+                return res;
+            }
+        }
         self.sub_assign(&*other);
         self
     }
@@ -897,6 +1057,12 @@ impl<P: FpConfig<N>, const N: usize> core::ops::Mul<Self> for Fp<P, N> {
 
     #[inline(always)]
     fn mul(mut self, other: Self) -> Self {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if P::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_mul(&self, &other) {
+                return res;
+            }
+        }
         self.mul_assign(&other);
         self
     }

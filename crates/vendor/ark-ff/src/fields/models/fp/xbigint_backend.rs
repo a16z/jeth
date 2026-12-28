@@ -22,6 +22,9 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
     /// The modulus of the field.
     const MODULUS: crate::BigInt<N> = T::MODULUS;
 
+    #[cfg(not(feature = "jolt-bls12-381-inline"))]
+    const BLS12_381_FQ_SW: bool = N == 6 && crate::bls12_381_sw::is_modulus(&T::MODULUS.0);
+
     /// A multiplicative generator of the field.
     /// `Self::GENERATOR` is an element having multiplicative order
     /// `Self::MODULUS - 1`.
@@ -42,19 +45,39 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
     const LARGE_SUBGROUP_ROOT_OF_UNITY: Option<Fp<Self, N>> = T::LARGE_SUBGROUP_ROOT_OF_UNITY;
     const SQRT_PRECOMP: Option<crate::SqrtPrecomputation<Fp<Self, N>>> = T::SQRT_PRECOMP;
 
+    #[inline]
     fn add_assign(a: &mut Fp<Self, N>, b: &Fp<Self, N>) {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_add_assign(a, b) {
+            return;
+        }
         T::add_assign(a, b)
     }
 
+    #[inline]
     fn sub_assign(a: &mut Fp<Self, N>, b: &Fp<Self, N>) {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_sub_assign(a, b) {
+            return;
+        }
         T::sub_assign(a, b)
     }
 
+    #[inline]
     fn double_in_place(a: &mut Fp<Self, N>) {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_double_in_place(a) {
+            return;
+        }
         T::double_in_place(a)
     }
 
+    #[inline]
     fn neg_in_place(a: &mut Fp<Self, N>) {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_neg_in_place(a) {
+            return;
+        }
         T::neg_in_place(a)
     }
 
@@ -83,9 +106,14 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
         if Self::JOLT_BLS12_381_FQ {
             return crate::jolt_bls12_381::mul_assign(a, b);
         }
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_mul_assign(a, b) {
+            return;
+        }
         T::mul_assign(a, b)
     }
 
+    #[inline]
     fn sum_of_products<const M: usize>(a: &[Fp<Self, N>; M], b: &[Fp<Self, N>; M]) -> Fp<Self, N> {
         #[cfg(all(feature = "xbigint-bn254", any(target_arch = "riscv64", feature = "std")))]
         if Self::xbigint_bn254_active() {
@@ -103,6 +131,12 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
         if Self::JOLT_BLS12_381_FQ && M == 2 {
             return crate::jolt_bls12_381::sum_of_products_2(a, b);
         }
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && M == 2 {
+            if let Some(res) = crate::bls12_381_sw::fp_sum_of_products_2(a, b) {
+                return res;
+            }
+        }
         T::sum_of_products(a, b)
     }
 
@@ -114,17 +148,27 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
             a.0 = crate::xbigint_bn254::mont_mul(&a.0, &a.0);
             return;
         }
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW && crate::bls12_381_sw::fp_square_in_place(a) {
+            return;
+        }
         T::square_in_place(a)
     }
 
+    #[inline]
     fn inverse(a: &Fp<Self, N>) -> Option<Fp<Self, N>> {
         #[cfg(all(feature = "xbigint-bn254", any(target_arch = "riscv64", feature = "std")))]
         if Self::xbigint_bn254_active() {
             return crate::xbigint_bn254::mont_inverse(&a.0, &T::R2).map(Fp::new_unchecked);
         }
+        #[cfg(not(feature = "jolt-bls12-381-inline"))]
+        if Self::BLS12_381_FQ_SW {
+            return crate::bls12_381_sw::inverse(a);
+        }
         T::inverse(a)
     }
 
+    #[inline]
     fn from_bigint(r: BigInt<N>) -> Option<Fp<Self, N>> {
         T::from_bigint(r)
     }
@@ -132,6 +176,12 @@ impl<T: MontConfig<N>, const N: usize> FpConfig<N> for MontBackend<T, N> {
     #[inline]
     #[allow(clippy::modulo_one)]
     fn into_bigint(a: Fp<Self, N>) -> BigInt<N> {
+        #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+        if Self::BLS12_381_FQ_SW {
+            if let Some(res) = crate::bls12_381_sw::fp_into_bigint(a) {
+                return res;
+            }
+        }
         T::into_bigint(a)
     }
 }
