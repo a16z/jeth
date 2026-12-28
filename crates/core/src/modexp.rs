@@ -12,9 +12,9 @@ use core::cmp::Ordering;
 const MAX_STACK_LIMBS: usize = 128;
 /// Mid-tier stack capacity (36 * 8 = 288 bytes) avoiding 1 KiB zeroing on 256..288-byte inputs.
 const MID_STACK_LIMBS: usize = 36;
-/// Limb count above which equal-length multiplication uses subtractive Karatsuba.
+/// Minimum limb count at which equal-length multiplication uses subtractive Karatsuba.
 const KARATSUBA_MUL_THRESHOLD: usize = 20;
-/// Limb count above which squaring uses subtractive Karatsuba.
+/// Minimum limb count at which squaring uses subtractive Karatsuba.
 const KARATSUBA_SQ_THRESHOLD: usize = 24;
 /// Scratch limbs for 1-level Karatsuba at `MID_STACK_LIMBS` (`4 * 18 + 1 = 73`).
 const KARATSUBA_MID_SCRATCH: usize = 96;
@@ -395,168 +395,150 @@ fn addmul_4(dst: &mut [u64], src: &[u64], m0: u64, m1: u64, m2: u64, m3: u64) ->
     [c0, c1, c2, c3]
 }
 
-/// RV64IM 2x-unrolled 4-limb multiply-add (9.125 instructions per 64x64 product).
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
-fn addmul_4(dst: &mut [u64], src: &[u64], m0: u64, m1: u64, m2: u64, m3: u64) -> [u64; 4] {
-    let len = src.len();
-    assert!(dst.len() >= len);
-    if len == 0 {
-        return [0; 4];
-    }
-    let mut dst_ptr = dst.as_mut_ptr();
-    let mut src_ptr = src.as_ptr();
-    let mut rem = len;
-    let mut c0 = 0u64;
-    let mut c1 = 0u64;
-    let mut c2 = 0u64;
-    let mut c3 = 0u64;
-    // SAFETY: `dst` and `src` are valid non-overlapping slices of length at least `len`;
-    // the loop accesses strictly `0..len` elements and uses only RV64IM instructions.
-    unsafe {
+macro_rules! rv64_mul4_asm {
+    (@emit [$( [ $($part:literal),+ ], )*]; $($ops:tt)*) => {
         core::arch::asm!(
-            "andi {k}, {rem}, 1",
-            "beqz {k}, 2f",
-            "ld {a}, 0({src})",
-            "ld {d}, 0({dst})",
-            "mul {lo}, {a}, {m0}",
-            "mulhu {hi}, {a}, {m0}",
-            "add {s}, {d}, {c0}",
-            "sltu {k}, {s}, {d}",
-            "add {d}, {s}, {lo}",
-            "sltu {s}, {d}, {s}",
-            "sd {d}, 0({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {m1}",
-            "mulhu {d}, {a}, {m1}",
-            "add {s}, {lo}, {c1}",
-            "sltu {k}, {s}, {lo}",
-            "add {c0}, {s}, {hi}",
-            "sltu {s}, {c0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m2}",
-            "mulhu {d}, {a}, {m2}",
-            "add {s}, {lo}, {c2}",
-            "sltu {k}, {s}, {lo}",
-            "add {c1}, {s}, {hi}",
-            "sltu {s}, {c1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m3}",
-            "mulhu {d}, {a}, {m3}",
-            "add {s}, {lo}, {c3}",
-            "sltu {k}, {s}, {lo}",
-            "add {c2}, {s}, {hi}",
-            "sltu {s}, {c2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {c3}, {d}, {s}",
-            "addi {src}, {src}, 8",
-            "addi {dst}, {dst}, 8",
-            "addi {rem}, {rem}, -1",
-            "2:",
-            "beqz {rem}, 4f",
-            "slli {k}, {rem}, 3",
-            "add {rem}, {src}, {k}",
-            "3:",
-            "ld {a}, 0({src})",
-            "ld {d}, 0({dst})",
-            "mul {lo}, {a}, {m0}",
-            "mulhu {hi}, {a}, {m0}",
-            "add {s}, {d}, {c0}",
-            "sltu {k}, {s}, {d}",
-            "add {d}, {s}, {lo}",
-            "sltu {s}, {d}, {s}",
-            "sd {d}, 0({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {m1}",
-            "mulhu {d}, {a}, {m1}",
-            "add {s}, {lo}, {c1}",
-            "sltu {k}, {s}, {lo}",
-            "add {c0}, {s}, {hi}",
-            "sltu {s}, {c0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m2}",
-            "mulhu {d}, {a}, {m2}",
-            "add {s}, {lo}, {c2}",
-            "sltu {k}, {s}, {lo}",
-            "add {c1}, {s}, {hi}",
-            "sltu {s}, {c1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m3}",
-            "mulhu {d}, {a}, {m3}",
-            "add {s}, {lo}, {c3}",
-            "sltu {k}, {s}, {lo}",
-            "add {c2}, {s}, {hi}",
-            "sltu {s}, {c2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {c3}, {d}, {s}",
-            "ld {a}, 8({src})",
-            "ld {d}, 8({dst})",
-            "mul {lo}, {a}, {m0}",
-            "mulhu {hi}, {a}, {m0}",
-            "add {s}, {d}, {c0}",
-            "sltu {k}, {s}, {d}",
-            "add {d}, {s}, {lo}",
-            "sltu {s}, {d}, {s}",
-            "sd {d}, 8({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {m1}",
-            "mulhu {d}, {a}, {m1}",
-            "add {s}, {lo}, {c1}",
-            "sltu {k}, {s}, {lo}",
-            "add {c0}, {s}, {hi}",
-            "sltu {s}, {c0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m2}",
-            "mulhu {d}, {a}, {m2}",
-            "add {s}, {lo}, {c2}",
-            "sltu {k}, {s}, {lo}",
-            "add {c1}, {s}, {hi}",
-            "sltu {s}, {c1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {m3}",
-            "mulhu {d}, {a}, {m3}",
-            "add {s}, {lo}, {c3}",
-            "sltu {k}, {s}, {lo}",
-            "add {c2}, {s}, {hi}",
-            "sltu {s}, {c2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {c3}, {d}, {s}",
-            "addi {src}, {src}, 16",
-            "addi {dst}, {dst}, 16",
-            "bne {src}, {rem}, 3b",
-            "4:",
-            src = inout(reg) src_ptr,
-            dst = inout(reg) dst_ptr,
-            rem = inout(reg) rem,
-            m0 = in(reg) m0,
-            m1 = in(reg) m1,
-            m2 = in(reg) m2,
-            m3 = in(reg) m3,
-            c0 = inout(reg) c0,
-            c1 = inout(reg) c1,
-            c2 = inout(reg) c2,
-            c3 = inout(reg) c3,
-            a = out(reg) _,
-            d = out(reg) _,
-            lo = out(reg) _,
-            hi = out(reg) _,
-            s = out(reg) _,
-            k = out(reg) _,
-            options(nostack),
-        );
-    }
-    let _ = (src_ptr, dst_ptr, rem);
-    [c0, c1, c2, c3]
+            $( concat!($($part),+), )*
+            $($ops)*
+        )
+    };
+    (@run []; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@emit [$($out,)*]; $($ops)*)
+    };
+    (@run [raw [ $($line:literal),* $(,)? ], $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@run [$($rest)*]; [$($out,)* $( [$line], )*]; $($ops)*)
+    };
+    (@run [step(add, $off:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@run [upper, $($rest)*]; [
+            $($out,)*
+            ["ld {a}, ", $off, "({src})"],
+            ["ld {d}, ", $off, "({dst})"],
+            ["mul {lo}, {a}, {m0}"],
+            ["mulhu {hi}, {a}, {m0}"],
+            ["add {s}, {d}, {c0}"],
+            ["sltu {k}, {s}, {d}"],
+            ["add {d}, {s}, {lo}"],
+            ["sltu {s}, {d}, {s}"],
+            ["sd {d}, ", $off, "({dst})"],
+        ]; $($ops)*)
+    };
+    (@run [step(sub, $off:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@run [upper, $($rest)*]; [
+            $($out,)*
+            ["ld {a}, ", $off, "({src})"],
+            ["ld {d}, ", $off, "({dst})"],
+            ["mul {lo}, {a}, {m0}"],
+            ["mulhu {hi}, {a}, {m0}"],
+            ["add {s}, {lo}, {c0}"],
+            ["sltu {k}, {s}, {lo}"],
+            ["sub {lo}, {d}, {s}"],
+            ["sltu {s}, {d}, {s}"],
+            ["sd {lo}, ", $off, "({dst})"],
+        ]; $($ops)*)
+    };
+    (@run [upper, $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@run [
+            lane("{m1}", "{c1}", "{c0}", "{hi}"),
+            lane("{m2}", "{c2}", "{c1}", "{hi}"),
+            lane("{m3}", "{c3}", "{c2}", "{c3}"),
+            $($rest)*
+        ]; [
+            $($out,)*
+            ["add {hi}, {hi}, {k}"],
+            ["add {hi}, {hi}, {s}"],
+        ]; $($ops)*)
+    };
+    (@run [lane($m:literal, $c_in:literal, $c_out:literal, $hi_out:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mul4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["mul {lo}, {a}, ", $m],
+            ["mulhu {d}, {a}, ", $m],
+            ["add {s}, {lo}, ", $c_in],
+            ["sltu {k}, {s}, {lo}"],
+            ["add ", $c_out, ", {s}, {hi}"],
+            ["sltu {s}, ", $c_out, ", {s}"],
+            ["add {d}, {d}, {k}"],
+            ["add ", $hi_out, ", {d}, {s}"],
+        ]; $($ops)*)
+    };
 }
+
+/// Defines a 2x-unrolled RV64IM 4-limb multiply-add or multiply-subtract kernel
+/// (9.125 instructions per 64x64 product).
+#[cfg(target_arch = "riscv64")]
+macro_rules! define_mul4_rv64 {
+    ($name:ident, $op:ident) => {
+        #[inline(never)]
+        fn $name(dst: &mut [u64], src: &[u64], m0: u64, m1: u64, m2: u64, m3: u64) -> [u64; 4] {
+            let len = src.len();
+            assert!(dst.len() >= len);
+            if len == 0 {
+                return [0; 4];
+            }
+            let mut dst_ptr = dst.as_mut_ptr();
+            let mut src_ptr = src.as_ptr();
+            let mut rem = len;
+            let mut c0 = 0u64;
+            let mut c1 = 0u64;
+            let mut c2 = 0u64;
+            let mut c3 = 0u64;
+            // SAFETY: `dst` and `src` are valid non-overlapping slices of length at least `len`;
+            // the loop accesses strictly `0..len` elements and uses only RV64IM instructions.
+            unsafe {
+                rv64_mul4_asm!(@run [
+                    raw [
+                        "andi {k}, {rem}, 1",
+                        "beqz {k}, 2f",
+                    ],
+                    step($op, "0"),
+                    raw [
+                        "addi {src}, {src}, 8",
+                        "addi {dst}, {dst}, 8",
+                        "addi {rem}, {rem}, -1",
+                        "2:",
+                        "beqz {rem}, 4f",
+                        "slli {k}, {rem}, 3",
+                        "add {rem}, {src}, {k}",
+                        "3:",
+                    ],
+                    step($op, "0"),
+                    step($op, "8"),
+                    raw [
+                        "addi {src}, {src}, 16",
+                        "addi {dst}, {dst}, 16",
+                        "bne {src}, {rem}, 3b",
+                        "4:",
+                    ],
+                ]; [];
+                    src = inout(reg) src_ptr,
+                    dst = inout(reg) dst_ptr,
+                    rem = inout(reg) rem,
+                    m0 = in(reg) m0,
+                    m1 = in(reg) m1,
+                    m2 = in(reg) m2,
+                    m3 = in(reg) m3,
+                    c0 = inout(reg) c0,
+                    c1 = inout(reg) c1,
+                    c2 = inout(reg) c2,
+                    c3 = inout(reg) c3,
+                    a = out(reg) _,
+                    d = out(reg) _,
+                    lo = out(reg) _,
+                    hi = out(reg) _,
+                    s = out(reg) _,
+                    k = out(reg) _,
+                    options(nostack),
+                );
+            }
+            let _ = (src_ptr, dst_ptr, rem);
+            [c0, c1, c2, c3]
+        }
+    };
+}
+
+#[cfg(target_arch = "riscv64")]
+define_mul4_rv64!(addmul_4, add);
 
 /// Computes `dst[..n] -= src[..n] * mul`, returning the borrow limb out.
 #[inline]
@@ -613,168 +595,8 @@ fn submul_4(dst: &mut [u64], src: &[u64], q0: u64, q1: u64, q2: u64, q3: u64) ->
     [b0, b1, b2, b3]
 }
 
-/// RV64IM 2x-unrolled 4-limb multiply-subtract (9.125 instructions per 64x64 product).
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
-fn submul_4(dst: &mut [u64], src: &[u64], q0: u64, q1: u64, q2: u64, q3: u64) -> [u64; 4] {
-    let len = src.len();
-    assert!(dst.len() >= len);
-    if len == 0 {
-        return [0; 4];
-    }
-    let mut dst_ptr = dst.as_mut_ptr();
-    let mut src_ptr = src.as_ptr();
-    let mut rem = len;
-    let mut b0 = 0u64;
-    let mut b1 = 0u64;
-    let mut b2 = 0u64;
-    let mut b3 = 0u64;
-    // SAFETY: `dst` and `src` are valid non-overlapping slices of length at least `len`;
-    // the loop accesses strictly `0..len` elements and uses only RV64IM instructions.
-    unsafe {
-        core::arch::asm!(
-            "andi {k}, {rem}, 1",
-            "beqz {k}, 2f",
-            "ld {a}, 0({src})",
-            "ld {d}, 0({dst})",
-            "mul {lo}, {a}, {q0}",
-            "mulhu {hi}, {a}, {q0}",
-            "add {s}, {lo}, {b0}",
-            "sltu {k}, {s}, {lo}",
-            "sub {lo}, {d}, {s}",
-            "sltu {s}, {d}, {s}",
-            "sd {lo}, 0({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {q1}",
-            "mulhu {d}, {a}, {q1}",
-            "add {s}, {lo}, {b1}",
-            "sltu {k}, {s}, {lo}",
-            "add {b0}, {s}, {hi}",
-            "sltu {s}, {b0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q2}",
-            "mulhu {d}, {a}, {q2}",
-            "add {s}, {lo}, {b2}",
-            "sltu {k}, {s}, {lo}",
-            "add {b1}, {s}, {hi}",
-            "sltu {s}, {b1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q3}",
-            "mulhu {d}, {a}, {q3}",
-            "add {s}, {lo}, {b3}",
-            "sltu {k}, {s}, {lo}",
-            "add {b2}, {s}, {hi}",
-            "sltu {s}, {b2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {b3}, {d}, {s}",
-            "addi {src}, {src}, 8",
-            "addi {dst}, {dst}, 8",
-            "addi {rem}, {rem}, -1",
-            "2:",
-            "beqz {rem}, 4f",
-            "slli {k}, {rem}, 3",
-            "add {rem}, {src}, {k}",
-            "3:",
-            "ld {a}, 0({src})",
-            "ld {d}, 0({dst})",
-            "mul {lo}, {a}, {q0}",
-            "mulhu {hi}, {a}, {q0}",
-            "add {s}, {lo}, {b0}",
-            "sltu {k}, {s}, {lo}",
-            "sub {lo}, {d}, {s}",
-            "sltu {s}, {d}, {s}",
-            "sd {lo}, 0({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {q1}",
-            "mulhu {d}, {a}, {q1}",
-            "add {s}, {lo}, {b1}",
-            "sltu {k}, {s}, {lo}",
-            "add {b0}, {s}, {hi}",
-            "sltu {s}, {b0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q2}",
-            "mulhu {d}, {a}, {q2}",
-            "add {s}, {lo}, {b2}",
-            "sltu {k}, {s}, {lo}",
-            "add {b1}, {s}, {hi}",
-            "sltu {s}, {b1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q3}",
-            "mulhu {d}, {a}, {q3}",
-            "add {s}, {lo}, {b3}",
-            "sltu {k}, {s}, {lo}",
-            "add {b2}, {s}, {hi}",
-            "sltu {s}, {b2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {b3}, {d}, {s}",
-            "ld {a}, 8({src})",
-            "ld {d}, 8({dst})",
-            "mul {lo}, {a}, {q0}",
-            "mulhu {hi}, {a}, {q0}",
-            "add {s}, {lo}, {b0}",
-            "sltu {k}, {s}, {lo}",
-            "sub {lo}, {d}, {s}",
-            "sltu {s}, {d}, {s}",
-            "sd {lo}, 8({dst})",
-            "add {hi}, {hi}, {k}",
-            "add {hi}, {hi}, {s}",
-            "mul {lo}, {a}, {q1}",
-            "mulhu {d}, {a}, {q1}",
-            "add {s}, {lo}, {b1}",
-            "sltu {k}, {s}, {lo}",
-            "add {b0}, {s}, {hi}",
-            "sltu {s}, {b0}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q2}",
-            "mulhu {d}, {a}, {q2}",
-            "add {s}, {lo}, {b2}",
-            "sltu {k}, {s}, {lo}",
-            "add {b1}, {s}, {hi}",
-            "sltu {s}, {b1}, {s}",
-            "add {d}, {d}, {k}",
-            "add {hi}, {d}, {s}",
-            "mul {lo}, {a}, {q3}",
-            "mulhu {d}, {a}, {q3}",
-            "add {s}, {lo}, {b3}",
-            "sltu {k}, {s}, {lo}",
-            "add {b2}, {s}, {hi}",
-            "sltu {s}, {b2}, {s}",
-            "add {d}, {d}, {k}",
-            "add {b3}, {d}, {s}",
-            "addi {src}, {src}, 16",
-            "addi {dst}, {dst}, 16",
-            "bne {src}, {rem}, 3b",
-            "4:",
-            src = inout(reg) src_ptr,
-            dst = inout(reg) dst_ptr,
-            rem = inout(reg) rem,
-            q0 = in(reg) q0,
-            q1 = in(reg) q1,
-            q2 = in(reg) q2,
-            q3 = in(reg) q3,
-            b0 = inout(reg) b0,
-            b1 = inout(reg) b1,
-            b2 = inout(reg) b2,
-            b3 = inout(reg) b3,
-            a = out(reg) _,
-            d = out(reg) _,
-            lo = out(reg) _,
-            hi = out(reg) _,
-            s = out(reg) _,
-            k = out(reg) _,
-            options(nostack),
-        );
-    }
-    let _ = (src_ptr, dst_ptr, rem);
-    [b0, b1, b2, b3]
-}
+define_mul4_rv64!(submul_4, sub);
 
 /// Full product `out[..a.len() + b.len()] = a * b`. Overwrites `out`.
 fn schoolbook_mul(out: &mut [u64], a: &[u64], b: &[u64]) {
@@ -962,7 +784,6 @@ fn schoolbook_sq(out: &mut [u64], a: &[u64]) {
             out[idx + n..idx + n + 4].copy_from_slice(&carries);
         }
 
-        // 6-product local upper triangle on a[idx..idx+4].
         let a0 = u128::from(a[idx]);
         let a1 = u128::from(a[idx + 1]);
         let a2 = u128::from(a[idx + 2]);
@@ -1218,8 +1039,8 @@ fn add_prod_col(acc: &mut u128, top: &mut u64, a: u64, b: u64) {
     *top += u64::from(ov);
 }
 
-/// Estimates 4 quotient limbs `q_est = floor((w * (B^5 + v_top)) / B^6)` in 15 products.
-/// Satisfies `q_true - 1 <= q_est <= q_true + 1` (and equals `q_true` with probability `> 1 - 10*2^-64`).
+/// Estimates 4 quotient limbs from the upper columns (`4..=8`) of `w * (B^5 + v)` in 15 products,
+/// omitting lower-column carries; `rem_normalized_core` corrects any off-by-one error deterministically.
 #[inline]
 fn estimate_q4(w: &[u64; 5], m_top: &[u64; 5], v: &[u64; 5]) -> [u64; 4] {
     if cmp_same_len(w, m_top) == Ordering::Less {
@@ -1734,78 +1555,22 @@ fn mont_from_fixed<const N: usize>(val: &[u64; N], modulus: &[u64; N], n_prime: 
 
 /// Maps a 1..=5-bit non-zero window value `val` to `(trailing_zeros, odd_table_index)`,
 /// avoiding software De Bruijn `trailing_zeros()` on RV64IM.
-const ODD_WIN_LUT: [(u8, u8); 32] = [
-    (0, 0),
-    (0, 0),
-    (1, 0),
-    (0, 1),
-    (2, 0),
-    (0, 2),
-    (1, 1),
-    (0, 3),
-    (3, 0),
-    (0, 4),
-    (1, 2),
-    (0, 5),
-    (2, 1),
-    (0, 6),
-    (1, 3),
-    (0, 7),
-    (4, 0),
-    (0, 8),
-    (1, 4),
-    (0, 9),
-    (2, 2),
-    (0, 10),
-    (1, 5),
-    (0, 11),
-    (3, 1),
-    (0, 12),
-    (1, 6),
-    (0, 13),
-    (2, 3),
-    (0, 14),
-    (1, 7),
-    (0, 15),
-];
+const ODD_WIN_LUT: [(u8, u8); 32] = {
+    let mut lut = [(0u8, 0u8); 32];
+    let mut val = 1u8;
+    while val < 32 {
+        let tz = val.trailing_zeros() as u8;
+        lut[val as usize] = (tz, (val >> tz) >> 1);
+        val += 1;
+    }
+    lut
+};
 
 struct MontSchedule4<'a> {
     max_idx: usize,
     first_idx: usize,
     steps: &'a [u16],
     do_from: bool,
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-fn mont_exec_4(
-    acc: &mut [u64; 4],
-    table: &mut [[u64; 4]; 16],
-    sched: &MontSchedule4<'_>,
-    modulus: &[u64; 4],
-    n_prime: u64,
-) {
-    if sched.max_idx > 0 {
-        let a2 = mont_sq_fixed(&table[0], modulus, n_prime);
-        for k in 1..=sched.max_idx {
-            table[k] = mont_mul_fixed(&table[k - 1], &a2, modulus, n_prime);
-        }
-    }
-    if sched.first_idx < 16 {
-        *acc = table[sched.first_idx];
-    }
-    for &step in sched.steps {
-        let sq_count = usize::from(step >> 5);
-        let tag = usize::from(step & 31);
-        for _ in 0..sq_count {
-            *acc = mont_sq_fixed(acc, modulus, n_prime);
-        }
-        if tag != 0 {
-            *acc = mont_mul_fixed(acc, &table[tag - 1], modulus, n_prime);
-        }
-    }
-    if sched.do_from {
-        *acc = mont_from_fixed(acc, modulus, n_prime);
-    }
 }
 
 /// Control block passed by pointer into the single-frame RV64IM 4-limb Montgomery executors.
@@ -1839,7 +1604,6 @@ const _: () = {
     assert!(core::mem::offset_of!(MontCtx4, tbl_end) == 96);
 };
 
-#[cfg(target_arch = "riscv64")]
 #[inline]
 fn mont_exec_4(
     acc: &mut [u64; 4],
@@ -1848,1360 +1612,541 @@ fn mont_exec_4(
     modulus: &[u64; 4],
     n_prime: u64,
 ) {
-    // Walter (1999): when `4 * m < 2^256` (`m[3] < 2^62`), operands stay `< 2*m < 2^255`
-    // and intermediate CIOS accumulators stay `< 3*m < (3/4)*2^256`, so all squarings and
-    // multiplications run with zero intermediate subtractions or 5th-limb carries; only the
-    // final REDC reduces modulo `m`.
-    if modulus[3] < (1u64 << 62) {
-        mont_exec_4_walter(acc, table, sched, modulus, n_prime);
-    } else {
-        mont_exec_4_full(acc, table, sched, modulus, n_prime);
+    assert!(sched.max_idx < table.len());
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Walter (1999): when `4 * m < 2^256` (`m[3] < 2^62`), operands stay `< 2*m < 2^255`
+        // and intermediate CIOS accumulators stay `< 3*m < (3/4)*2^256`, so all squarings and
+        // multiplications run with zero intermediate subtractions or 5th-limb carries; only the
+        // final REDC reduces modulo `m`.
+        if modulus[3] < (1u64 << 62) {
+            mont_exec_4_walter(acc, table, sched, modulus, n_prime);
+        } else {
+            mont_exec_4_full(acc, table, sched, modulus, n_prime);
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        if sched.max_idx > 0 {
+            let a2 = mont_sq_fixed(&table[0], modulus, n_prime);
+            for k in 1..=sched.max_idx {
+                table[k] = mont_mul_fixed(&table[k - 1], &a2, modulus, n_prime);
+            }
+        }
+        if sched.first_idx < 16 {
+            *acc = table[sched.first_idx];
+        }
+        for &step in sched.steps {
+            let sq_count = usize::from(step >> 5);
+            let tag = usize::from(step & 31);
+            for _ in 0..sq_count {
+                *acc = mont_sq_fixed(acc, modulus, n_prime);
+            }
+            if tag != 0 {
+                *acc = mont_mul_fixed(acc, &table[tag - 1], modulus, n_prime);
+            }
+        }
+        if sched.do_from {
+            *acc = mont_from_fixed(acc, modulus, n_prime);
+        }
     }
 }
 
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
-fn mont_exec_4_walter(
-    acc: &mut [u64; 4],
-    table: &mut [[u64; 4]; 16],
-    sched: &MontSchedule4<'_>,
-    modulus: &[u64; 4],
-    n_prime: u64,
-) {
-    debug_assert!(modulus[3] < (1u64 << 62));
-    debug_assert!(sched.max_idx < 16);
-    let mut ctx = MontCtx4 {
-        table: table.as_mut_ptr(),
-        steps: sched.steps.as_ptr(),
-        // SAFETY: `sched.steps.len()` is the exact length of the live `steps` slice.
-        steps_end: unsafe { sched.steps.as_ptr().add(sched.steps.len()) },
-        max_idx: sched.max_idx,
-        first_idx: sched.first_idx,
-        ret_pc: 0,
-        a2: [0u64; 4],
-        do_from: usize::from(sched.do_from),
-        tbl_cur: 0,
-        tbl_end: 0,
-    };
-    let mut a0 = acc[0];
-    let mut a1 = acc[1];
-    let mut a2 = acc[2];
-    let mut a3 = acc[3];
-    let m0 = modulus[0];
-    let m1 = modulus[1];
-    let m2 = modulus[2];
-    let m3 = modulus[3];
-    let ctx_ptr = &mut ctx as *mut MontCtx4;
-    // SAFETY: `ctx`, `table[0..16]`, and `steps` are live for the duration of the call;
-    // every schedule tag is in `0..=16` and `max_idx < 16`, so all accesses stay in bounds;
-    // all instructions are RV64IM.
-    unsafe {
+macro_rules! rv64_mont4_asm {
+    (@emit [$( [ $($part:literal),+ ], )*]; $($ops:tt)*) => {
         core::arch::asm!(
-            "ld    {s}, 24({ctx})",
-            "beqz  {s}, 4f",
-            "ld    {k}, 0({ctx})",
-            "ld    {a0}, 0({k})",
-            "ld    {a1}, 8({k})",
-            "ld    {a2}, 16({k})",
-            "ld    {a3}, 24({k})",
-            "li    {cnt}, 1",
-            "jal   {k}, 10f",
-            "sd    {a0}, 48({ctx})",
-            "sd    {a1}, 56({ctx})",
-            "sd    {a2}, 64({ctx})",
-            "sd    {a3}, 72({ctx})",
-            "ld    {k}, 0({ctx})",
-            "ld    {a0}, 0({k})",
-            "ld    {a1}, 8({k})",
-            "ld    {a2}, 16({k})",
-            "ld    {a3}, 24({k})",
-            "addi  {s}, {k}, 32",
-            "sd    {s}, 88({ctx})",
-            "ld    {lo}, 24({ctx})",
-            "slli  {lo}, {lo}, 5",
-            "add   {lo}, {s}, {lo}",
-            "sd    {lo}, 96({ctx})",
-            "2:",
-            "addi  {cnt}, {ctx}, 48",
-            "jal   {k}, 20f",
-            "ld    {s}, 88({ctx})",
-            "sd    {a0}, 0({s})",
-            "sd    {a1}, 8({s})",
-            "sd    {a2}, 16({s})",
-            "sd    {a3}, 24({s})",
-            "addi  {s}, {s}, 32",
-            "sd    {s}, 88({ctx})",
-            "ld    {k}, 96({ctx})",
-            "bne   {s}, {k}, 2b",
-            "4:",
-            "ld    {s}, 32({ctx})",
-            "li    {k}, 16",
-            "bgeu  {s}, {k}, 5f",
-            "slli  {s}, {s}, 5",
-            "ld    {k}, 0({ctx})",
-            "add   {s}, {k}, {s}",
-            "ld    {a0}, 0({s})",
-            "ld    {a1}, 8({s})",
-            "ld    {a2}, 16({s})",
-            "ld    {a3}, 24({s})",
-            "5:",
-            "ld    {s}, 8({ctx})",
-            "ld    {k}, 16({ctx})",
-            "beq   {s}, {k}, 8f",
-            "lhu   {k}, 0({s})",
-            "addi  {s}, {s}, 2",
-            "sd    {s}, 8({ctx})",
-            "srli  {cnt}, {k}, 5",
-            "andi  {s}, {k}, 31",
-            "sd    {s}, 32({ctx})",
-            "beqz  {cnt}, 6f",
-            "jal   {k}, 10f",
-            "6:",
-            "ld    {s}, 32({ctx})",
-            "beqz  {s}, 5b",
-            "addi  {s}, {s}, -1",
-            "slli  {s}, {s}, 5",
-            "ld    {k}, 0({ctx})",
-            "add   {cnt}, {k}, {s}",
-            "jal   {k}, 20f",
-            "j     5b",
-            "8:",
-            "ld    {k}, 80({ctx})",
-            "beqz  {k}, 99f",
-            "li    {cnt}, 4",
-            "40:",
-            "mul   {p1}, {a0}, {np}",
-            "mulhu {c},  {p1}, {m0}",
-            "snez  {k},  {a0}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p1}, {m1}",
-            "mulhu {hi}, {p1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a0}, {a1}, {s}",
-            "sltu  {s},  {a0}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p1}, {m2}",
-            "mulhu {hi}, {p1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a1}, {a2}, {s}",
-            "sltu  {s},  {a1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p1}, {m3}",
-            "mulhu {hi}, {p1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a2}, {a3}, {s}",
-            "sltu  {s},  {a2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {a3}, {hi}, {s}",
-            "addi  {cnt}, {cnt}, -1",
-            "bnez  {cnt}, 40b",
-            "bltu  {a3}, {m3}, 99f",
-            "bne   {a3}, {m3}, 41f",
-            "bltu  {a2}, {m2}, 99f",
-            "bne   {a2}, {m2}, 41f",
-            "bltu  {a1}, {m1}, 99f",
-            "bne   {a1}, {m1}, 41f",
-            "bltu  {a0}, {m0}, 99f",
-            "41:",
-            "sltu  {c},  {a0}, {m0}",
-            "sub   {a0}, {a0}, {m0}",
-            "sub   {s},  {a1}, {m1}",
-            "sltu  {k},  {a1}, {m1}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a1}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a2}, {m2}",
-            "sltu  {k},  {a2}, {m2}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a2}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a3}, {m3}",
-            "sub   {a3}, {s},  {c}",
-            "j     99f",
+            $( concat!($($part),+), )*
+            $($ops)*
+        )
+    };
+    (@run []; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@emit [$($out,)*]; $($ops)*)
+    };
+    (@run [raw [ $($line:literal),* $(,)? ], $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [$($out,)* $( [$line], )*]; $($ops)*)
+    };
+    (@run [lane($lhs:literal, $rhs:literal, $src:literal => $dst:literal, $c_out:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["mul   {lo}, ", $lhs, ", ", $rhs],
+            ["mulhu {hi}, ", $lhs, ", ", $rhs],
+            ["add   {s},  {lo}, {c}"],
+            ["sltu  {k},  {s},  {lo}"],
+            ["add   ", $dst, ", ", $src, ", {s}"],
+            ["sltu  {s},  ", $dst, ", {s}"],
+            ["add   {hi}, {hi}, {k}"],
+            ["add   ", $c_out, ", {hi}, {s}"],
+        ]; $($ops)*)
+    };
+    (@run [redc($low:literal, $q:literal, $s1:literal => $d1:literal, $s2:literal => $d2:literal, $s3:literal => $d3:literal, $c3:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            lane($q, "{m1}", $s1 => $d1, "{c}"),
+            lane($q, "{m2}", $s2 => $d2, "{c}"),
+            lane($q, "{m3}", $s3 => $d3, $c3),
+            $($rest)*
+        ]; [
+            $($out,)*
+            ["mul   ", $q, ", ", $low, ", {np}"],
+            ["mulhu {c},  ", $q, ", {m0}"],
+            ["snez  {k},  ", $low],
+            ["add   {c},  {c},  {k}"],
+        ]; $($ops)*)
+    };
+    (@run [sq_carry($p:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["add   {s},  ", $p, ", {c}"],
+            ["sltu  {k},  {s},  {c}"],
+            ["add   ", $p, ", {s},  {a2}"],
+            ["sltu  {s},  ", $p, ", {a2}"],
+            ["add   {a2}, {k},  {s}"],
+        ]; $($ops)*)
+    };
+    (@run [cond_sub($x0:literal, $x1:literal, $x2:literal, $x3:literal, $sub:literal, $done:literal), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["bltu  ", $x3, ", {m3}, ", $done, "f"],
+            ["bne   ", $x3, ", {m3}, ", $sub, "f"],
+            ["bltu  ", $x2, ", {m2}, ", $done, "f"],
+            ["bne   ", $x2, ", {m2}, ", $sub, "f"],
+            ["bltu  ", $x1, ", {m1}, ", $done, "f"],
+            ["bne   ", $x1, ", {m1}, ", $sub, "f"],
+            ["bltu  ", $x0, ", {m0}, ", $done, "f"],
+            [$sub, ":"],
+            ["sltu  {c},  ", $x0, ", {m0}"],
+            ["sub   ", $x0, ", ", $x0, ", {m0}"],
+            ["sub   {s},  ", $x1, ", {m1}"],
+            ["sltu  {k},  ", $x1, ", {m1}"],
+            ["sltu  {lo}, {s},  {c}"],
+            ["sub   ", $x1, ", {s},  {c}"],
+            ["add   {c},  {k},  {lo}"],
+            ["sub   {s},  ", $x2, ", {m2}"],
+            ["sltu  {k},  ", $x2, ", {m2}"],
+            ["sltu  {lo}, {s},  {c}"],
+            ["sub   ", $x2, ", {s},  {c}"],
+            ["add   {c},  {k},  {lo}"],
+            ["sub   {s},  ", $x3, ", {m3}"],
+            ["sub   ", $x3, ", {s},  {c}"],
+        ]; $($ops)*)
+    };
+    (@run [sq_r3(walter), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            redc("{p3}", "{a1}", "{p4}" => "{a0}", "{p5}" => "{p5}", "{p6}" => "{p6}", "{c}"),
+            raw [
+                "add   {a3}, {p7}, {c}",
+                "add   {a3}, {a3}, {a2}",
+                "mv    {a1}, {p5}",
+                "mv    {a2}, {p6}",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+    (@run [sq_r3(full), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            redc("{p3}", "{a1}", "{p4}" => "{p4}", "{p5}" => "{p5}", "{p6}" => "{p6}", "{c}"),
+            sq_carry("{p7}"),
+            raw [
+                "bnez  {a2}, 12f",
+            ],
+            cond_sub("{p4}", "{p5}", "{p6}", "{p7}", "12", "13"),
+            raw [
+                "13:",
+                "mv    {a0}, {p4}",
+                "mv    {a1}, {p5}",
+                "mv    {a2}, {p6}",
+                "mv    {a3}, {p7}",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+    (@run [cios_r0_tail(walter), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["add   {p4}, {p5}, {c}"],
+        ]; $($ops)*)
+    };
+    (@run [cios_r0_tail(full), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [$($rest)*]; [
+            $($out,)*
+            ["add   {p4}, {p5}, {c}"],
+            ["sltu  {p5}, {p4}, {c}"],
+        ]; $($ops)*)
+    };
+    (@run [cios_mul_add($off:literal, walter), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            lane("{a1}", "{p7}", "{p2}" => "{p2}", "{c}"),
+            lane("{a2}", "{p7}", "{p3}" => "{p3}", "{c}"),
+            lane("{a3}", "{p7}", "{p4}" => "{p4}", "{p5}"),
+            $($rest)*
+        ]; [
+            $($out,)*
+            ["ld    {p7}, ", $off, "({cnt})"],
+            ["mul   {lo}, {a0}, {p7}"],
+            ["mulhu {c},  {a0}, {p7}"],
+            ["add   {p1}, {p1}, {lo}"],
+            ["sltu  {k},  {p1}, {lo}"],
+            ["add   {c},  {c},  {k}"],
+        ]; $($ops)*)
+    };
+    (@run [cios_mul_add($off:literal, full), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            lane("{a1}", "{p7}", "{p2}" => "{p2}", "{c}"),
+            lane("{a2}", "{p7}", "{p3}" => "{p3}", "{c}"),
+            lane("{a3}", "{p7}", "{p4}" => "{p4}", "{c}"),
+            raw [
+                "add   {p5}, {p5}, {c}",
+                "sltu  {p6}, {p5}, {c}",
+            ],
+            $($rest)*
+        ]; [
+            $($out,)*
+            ["ld    {p7}, ", $off, "({cnt})"],
+            ["mul   {lo}, {a0}, {p7}"],
+            ["mulhu {c},  {a0}, {p7}"],
+            ["add   {p1}, {p1}, {lo}"],
+            ["sltu  {k},  {p1}, {lo}"],
+            ["add   {c},  {c},  {k}"],
+        ]; $($ops)*)
+    };
+    (@run [cios_iter($off:literal, walter), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            cios_mul_add($off, walter),
+            redc("{p1}", "{p7}", "{p2}" => "{p1}", "{p3}" => "{p2}", "{p4}" => "{p3}", "{c}"),
+            raw [
+                "add   {p4}, {p5}, {c}",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+    (@run [cios_iter($off:literal, full), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            cios_mul_add($off, full),
+            redc("{p1}", "{p7}", "{p2}" => "{p1}", "{p3}" => "{p2}", "{p4}" => "{p3}", "{c}"),
+            raw [
+                "add   {p4}, {p5}, {c}",
+                "sltu  {k},  {p4}, {c}",
+                "add   {p5}, {p6}, {k}",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+    (@run [cios_last(walter), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            cios_mul_add("24", walter),
+            redc("{p1}", "{p7}", "{p2}" => "{a0}", "{p3}" => "{a1}", "{p4}" => "{a2}", "{c}"),
+            raw [
+                "add   {a3}, {p5}, {c}",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+    (@run [cios_last(full), $($rest:tt)*]; [$($out:tt,)*]; $($ops:tt)*) => {
+        rv64_mont4_asm!(@run [
+            cios_mul_add("24", full),
+            redc("{p1}", "{p7}", "{p2}" => "{a0}", "{p3}" => "{a1}", "{p4}" => "{a2}", "{c}"),
+            raw [
+                "add   {a3}, {p5}, {c}",
+                "sltu  {k},  {a3}, {c}",
+                "add   {p5}, {p6}, {k}",
+                "bnez  {p5}, 21f",
+            ],
+            cond_sub("{a0}", "{a1}", "{a2}", "{a3}", "21", "22"),
+            raw [
+                "22:",
+            ],
+            $($rest)*
+        ]; [$($out,)*]; $($ops)*)
+    };
+}
 
-            // Subroutine 10: cnt >= 1 Walter Montgomery squarings on a0..a3 (no cond sub).
-            "10:",
-            "sd    {k}, 40({ctx})",
-            "11:",
-            "mul   {p1}, {a0}, {a1}",
-            "mulhu {c},  {a0}, {a1}",
-            "mul   {lo}, {a0}, {a2}",
-            "mulhu {hi}, {a0}, {a2}",
-            "add   {p2}, {lo}, {c}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a0}, {a3}",
-            "mulhu {hi}, {a0}, {a3}",
-            "add   {p3}, {lo}, {c}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {p4}, {hi}, {k}",
-            "mul   {lo}, {a1}, {a2}",
-            "mulhu {c},  {a1}, {a2}",
-            "add   {p3}, {p3}, {lo}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {a3}",
-            "mulhu {hi}, {a1}, {a3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {hi}, {s}",
-            "mul   {lo}, {a2}, {a3}",
-            "mulhu {hi}, {a2}, {a3}",
-            "add   {p5}, {p5}, {lo}",
-            "sltu  {k},  {p5}, {lo}",
-            "add   {p6}, {hi}, {k}",
-            "srli  {p7}, {p6}, 63",
-            "slli  {p6}, {p6}, 1",
-            "srli  {k},  {p5}, 63",
-            "or    {p6}, {p6}, {k}",
-            "slli  {p5}, {p5}, 1",
-            "srli  {k},  {p4}, 63",
-            "or    {p5}, {p5}, {k}",
-            "slli  {p4}, {p4}, 1",
-            "srli  {k},  {p3}, 63",
-            "or    {p4}, {p4}, {k}",
-            "slli  {p3}, {p3}, 1",
-            "srli  {k},  {p2}, 63",
-            "or    {p3}, {p3}, {k}",
-            "slli  {p2}, {p2}, 1",
-            "srli  {k},  {p1}, 63",
-            "or    {p2}, {p2}, {k}",
-            "slli  {p1}, {p1}, 1",
-            "mulhu {hi}, {a0}, {a0}",
-            "mul   {a0}, {a0}, {a0}",
-            "add   {p1}, {p1}, {hi}",
-            "sltu  {c},  {p1}, {hi}",
-            "mul   {lo}, {a1}, {a1}",
-            "mulhu {hi}, {a1}, {a1}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p2}, {p2}, {lo}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p3}, {p3}, {hi}",
-            "sltu  {c},  {p3}, {hi}",
-            "mul   {lo}, {a2}, {a2}",
-            "mulhu {hi}, {a2}, {a2}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p4}, {p4}, {lo}",
-            "sltu  {k},  {p4}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {p5}, {hi}",
-            "sltu  {c},  {p5}, {hi}",
-            "mul   {lo}, {a3}, {a3}",
-            "mulhu {hi}, {a3}, {a3}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p6}, {p6}, {lo}",
-            "sltu  {k},  {p6}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p7}, {p7}, {hi}",
-            // REDC round 0..3: Walter's bound guarantees final result < 2*m < R/2.
-            "mul   {a1}, {a0}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {a0}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p1}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p4}, {c}",
-            "sltu  {a2}, {p4}, {c}",
-            "mul   {a1}, {p1}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {s},  {p5}, {c}",
-            "sltu  {k},  {s},  {c}",
-            "add   {p5}, {s},  {a2}",
-            "sltu  {s},  {p5}, {a2}",
-            "add   {a2}, {k},  {s}",
-            "mul   {a1}, {p2}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p2}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p5}, {p5}, {s}",
-            "sltu  {s},  {p5}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {s},  {p6}, {c}",
-            "sltu  {k},  {s},  {c}",
-            "add   {p6}, {s},  {a2}",
-            "sltu  {s},  {p6}, {a2}",
-            "add   {a2}, {k},  {s}",
-            "mul   {a1}, {p3}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p3}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a0}, {p4}, {s}",
-            "sltu  {s},  {a0}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p5}, {p5}, {s}",
-            "sltu  {s},  {p5}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p6}, {p6}, {s}",
-            "sltu  {s},  {p6}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {a3}, {p7}, {c}",
-            "add   {a3}, {a3}, {a2}",
-            "mv    {a1}, {p5}",
-            "mv    {a2}, {p6}",
-            "addi  {cnt}, {cnt}, -1",
-            "bnez  {cnt}, 11b",
-            "ld    {k}, 40({ctx})",
-            "jr    {k}",
-
-            // Subroutine 20: Walter CIOS Montgomery multiply a0..a3 *= *(cnt) (no p5 carry, no cond sub).
-            "20:",
-            "sd    {k}, 40({ctx})",
-            "ld    {p7}, 0({cnt})",
-            "mul   {p1}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {p2}, {lo}, {c}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {p3}, {lo}, {c}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {p4}, {lo}, {c}",
-            "sltu  {k},  {p4}, {lo}",
-            "add   {p5}, {hi}, {k}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "ld    {p7}, 8({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {hi}, {s}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "ld    {p7}, 16({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {hi}, {s}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "ld    {p7}, 24({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {hi}, {s}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a0}, {p2}, {s}",
-            "sltu  {s},  {a0}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a1}, {p3}, {s}",
-            "sltu  {s},  {a1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a2}, {p4}, {s}",
-            "sltu  {s},  {a2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {a3}, {p5}, {c}",
-            "ld    {k}, 40({ctx})",
-            "jr    {k}",
-
-            "99:",
-            a0 = inout(reg) a0,
-            a1 = inout(reg) a1,
-            a2 = inout(reg) a2,
-            a3 = inout(reg) a3,
-            m0 = in(reg) m0,
-            m1 = in(reg) m1,
-            m2 = in(reg) m2,
-            m3 = in(reg) m3,
-            np = in(reg) n_prime,
-            ctx = in(reg) ctx_ptr,
-            cnt = out(reg) _,
-            p1 = out(reg) _,
-            p2 = out(reg) _,
-            p3 = out(reg) _,
-            p4 = out(reg) _,
-            p5 = out(reg) _,
-            p6 = out(reg) _,
-            p7 = out(reg) _,
-            lo = out(reg) _,
-            hi = out(reg) _,
-            c = out(reg) _,
-            s = out(reg) _,
-            k = out(reg) _,
-            options(nostack),
-        );
-    }
-    acc[0] = a0;
-    acc[1] = a1;
-    acc[2] = a2;
-    acc[3] = a3;
+/// Defines a single-frame RV64IM 4-limb Montgomery executor (`walter` or `full`).
+#[cfg(target_arch = "riscv64")]
+macro_rules! define_mont_exec_4 {
+    ($name:ident, $mode:ident) => {
+        #[inline(never)]
+        fn $name(
+            acc: &mut [u64; 4],
+            table: &mut [[u64; 4]; 16],
+            sched: &MontSchedule4<'_>,
+            modulus: &[u64; 4],
+            n_prime: u64,
+        ) {
+            let mut ctx = MontCtx4 {
+                table: table.as_mut_ptr(),
+                steps: sched.steps.as_ptr(),
+                // SAFETY: `sched.steps.len()` is the exact length of the live `steps` slice.
+                steps_end: unsafe { sched.steps.as_ptr().add(sched.steps.len()) },
+                max_idx: sched.max_idx,
+                first_idx: sched.first_idx,
+                ret_pc: 0,
+                a2: [0u64; 4],
+                do_from: usize::from(sched.do_from),
+                tbl_cur: 0,
+                tbl_end: 0,
+            };
+            let mut a0 = acc[0];
+            let mut a1 = acc[1];
+            let mut a2 = acc[2];
+            let mut a3 = acc[3];
+            let m0 = modulus[0];
+            let m1 = modulus[1];
+            let m2 = modulus[2];
+            let m3 = modulus[3];
+            let ctx_ptr = &mut ctx as *mut MontCtx4;
+            // SAFETY: `ctx`, `table[0..16]`, and `steps` are live for the duration of the call;
+            // `mont_exec_4` enforces `max_idx < table.len()`, and the schedule builders emit tags
+            // in `0..=16`, so all accesses stay in bounds; all instructions are RV64IM.
+            unsafe {
+                rv64_mont4_asm!(@run [
+                    raw [
+                        "ld    {s}, 24({ctx})",
+                        "beqz  {s}, 4f",
+                        "ld    {k}, 0({ctx})",
+                        "ld    {a0}, 0({k})",
+                        "ld    {a1}, 8({k})",
+                        "ld    {a2}, 16({k})",
+                        "ld    {a3}, 24({k})",
+                        "li    {cnt}, 1",
+                        "jal   {k}, 10f",
+                        "sd    {a0}, 48({ctx})",
+                        "sd    {a1}, 56({ctx})",
+                        "sd    {a2}, 64({ctx})",
+                        "sd    {a3}, 72({ctx})",
+                        "ld    {k}, 0({ctx})",
+                        "ld    {a0}, 0({k})",
+                        "ld    {a1}, 8({k})",
+                        "ld    {a2}, 16({k})",
+                        "ld    {a3}, 24({k})",
+                        "addi  {s}, {k}, 32",
+                        "sd    {s}, 88({ctx})",
+                        "ld    {lo}, 24({ctx})",
+                        "slli  {lo}, {lo}, 5",
+                        "add   {lo}, {s}, {lo}",
+                        "sd    {lo}, 96({ctx})",
+                        "2:",
+                        "addi  {cnt}, {ctx}, 48",
+                        "jal   {k}, 20f",
+                        "ld    {s}, 88({ctx})",
+                        "sd    {a0}, 0({s})",
+                        "sd    {a1}, 8({s})",
+                        "sd    {a2}, 16({s})",
+                        "sd    {a3}, 24({s})",
+                        "addi  {s}, {s}, 32",
+                        "sd    {s}, 88({ctx})",
+                        "ld    {k}, 96({ctx})",
+                        "bne   {s}, {k}, 2b",
+                        "4:",
+                        "ld    {s}, 32({ctx})",
+                        "li    {k}, 16",
+                        "bgeu  {s}, {k}, 5f",
+                        "slli  {s}, {s}, 5",
+                        "ld    {k}, 0({ctx})",
+                        "add   {s}, {k}, {s}",
+                        "ld    {a0}, 0({s})",
+                        "ld    {a1}, 8({s})",
+                        "ld    {a2}, 16({s})",
+                        "ld    {a3}, 24({s})",
+                        "5:",
+                        "ld    {s}, 8({ctx})",
+                        "ld    {k}, 16({ctx})",
+                        "beq   {s}, {k}, 8f",
+                        "lhu   {k}, 0({s})",
+                        "addi  {s}, {s}, 2",
+                        "sd    {s}, 8({ctx})",
+                        "srli  {cnt}, {k}, 5",
+                        "andi  {s}, {k}, 31",
+                        "sd    {s}, 32({ctx})",
+                        "beqz  {cnt}, 6f",
+                        "jal   {k}, 10f",
+                        "6:",
+                        "ld    {s}, 32({ctx})",
+                        "beqz  {s}, 5b",
+                        "addi  {s}, {s}, -1",
+                        "slli  {s}, {s}, 5",
+                        "ld    {k}, 0({ctx})",
+                        "add   {cnt}, {k}, {s}",
+                        "jal   {k}, 20f",
+                        "j     5b",
+                        "8:",
+                        "ld    {k}, 80({ctx})",
+                        "beqz  {k}, 99f",
+                        "li    {cnt}, 4",
+                        "40:",
+                    ],
+                    redc("{a0}", "{p1}", "{a1}" => "{a0}", "{a2}" => "{a1}", "{a3}" => "{a2}", "{a3}"),
+                    raw [
+                        "addi  {cnt}, {cnt}, -1",
+                        "bnez  {cnt}, 40b",
+                    ],
+                    cond_sub("{a0}", "{a1}", "{a2}", "{a3}", "41", "99"),
+                    raw [
+                        "j     99f",
+                        // Subroutine 10: cnt >= 1 Montgomery squarings on a0..a3.
+                        "10:",
+                        "sd    {k}, 40({ctx})",
+                        "11:",
+                        "mul   {p1}, {a0}, {a1}",
+                        "mulhu {c},  {a0}, {a1}",
+                        "mul   {lo}, {a0}, {a2}",
+                        "mulhu {hi}, {a0}, {a2}",
+                        "add   {p2}, {lo}, {c}",
+                        "sltu  {k},  {p2}, {lo}",
+                        "add   {c},  {hi}, {k}",
+                        "mul   {lo}, {a0}, {a3}",
+                        "mulhu {hi}, {a0}, {a3}",
+                        "add   {p3}, {lo}, {c}",
+                        "sltu  {k},  {p3}, {lo}",
+                        "add   {p4}, {hi}, {k}",
+                        "mul   {lo}, {a1}, {a2}",
+                        "mulhu {c},  {a1}, {a2}",
+                        "add   {p3}, {p3}, {lo}",
+                        "sltu  {k},  {p3}, {lo}",
+                        "add   {c},  {c},  {k}",
+                        "mul   {lo}, {a1}, {a3}",
+                        "mulhu {hi}, {a1}, {a3}",
+                        "add   {s},  {lo}, {c}",
+                        "sltu  {k},  {s},  {lo}",
+                        "add   {p4}, {p4}, {s}",
+                        "sltu  {s},  {p4}, {s}",
+                        "add   {hi}, {hi}, {k}",
+                        "add   {p5}, {hi}, {s}",
+                        "mul   {lo}, {a2}, {a3}",
+                        "mulhu {hi}, {a2}, {a3}",
+                        "add   {p5}, {p5}, {lo}",
+                        "sltu  {k},  {p5}, {lo}",
+                        "add   {p6}, {hi}, {k}",
+                        "srli  {p7}, {p6}, 63",
+                        "slli  {p6}, {p6}, 1",
+                        "srli  {k},  {p5}, 63",
+                        "or    {p6}, {p6}, {k}",
+                        "slli  {p5}, {p5}, 1",
+                        "srli  {k},  {p4}, 63",
+                        "or    {p5}, {p5}, {k}",
+                        "slli  {p4}, {p4}, 1",
+                        "srli  {k},  {p3}, 63",
+                        "or    {p4}, {p4}, {k}",
+                        "slli  {p3}, {p3}, 1",
+                        "srli  {k},  {p2}, 63",
+                        "or    {p3}, {p3}, {k}",
+                        "slli  {p2}, {p2}, 1",
+                        "srli  {k},  {p1}, 63",
+                        "or    {p2}, {p2}, {k}",
+                        "slli  {p1}, {p1}, 1",
+                        "mulhu {hi}, {a0}, {a0}",
+                        "mul   {a0}, {a0}, {a0}",
+                        "add   {p1}, {p1}, {hi}",
+                        "sltu  {c},  {p1}, {hi}",
+                        "mul   {lo}, {a1}, {a1}",
+                        "mulhu {hi}, {a1}, {a1}",
+                        "add   {lo}, {lo}, {c}",
+                        "add   {p2}, {p2}, {lo}",
+                        "sltu  {k},  {p2}, {lo}",
+                        "add   {hi}, {hi}, {k}",
+                        "add   {p3}, {p3}, {hi}",
+                        "sltu  {c},  {p3}, {hi}",
+                        "mul   {lo}, {a2}, {a2}",
+                        "mulhu {hi}, {a2}, {a2}",
+                        "add   {lo}, {lo}, {c}",
+                        "add   {p4}, {p4}, {lo}",
+                        "sltu  {k},  {p4}, {lo}",
+                        "add   {hi}, {hi}, {k}",
+                        "add   {p5}, {p5}, {hi}",
+                        "sltu  {c},  {p5}, {hi}",
+                        "mul   {lo}, {a3}, {a3}",
+                        "mulhu {hi}, {a3}, {a3}",
+                        "add   {lo}, {lo}, {c}",
+                        "add   {p6}, {p6}, {lo}",
+                        "sltu  {k},  {p6}, {lo}",
+                        "add   {hi}, {hi}, {k}",
+                        "add   {p7}, {p7}, {hi}",
+                    ],
+                    redc("{a0}", "{a1}", "{p1}" => "{p1}", "{p2}" => "{p2}", "{p3}" => "{p3}", "{c}"),
+                    raw [
+                        "add   {p4}, {p4}, {c}",
+                        "sltu  {a2}, {p4}, {c}",
+                    ],
+                    redc("{p1}", "{a1}", "{p2}" => "{p2}", "{p3}" => "{p3}", "{p4}" => "{p4}", "{c}"),
+                    sq_carry("{p5}"),
+                    redc("{p2}", "{a1}", "{p3}" => "{p3}", "{p4}" => "{p4}", "{p5}" => "{p5}", "{c}"),
+                    sq_carry("{p6}"),
+                    sq_r3($mode),
+                    raw [
+                        "addi  {cnt}, {cnt}, -1",
+                        "bnez  {cnt}, 11b",
+                        "ld    {k}, 40({ctx})",
+                        "jr    {k}",
+                        // Subroutine 20: CIOS Montgomery multiply a0..a3 *= *(cnt).
+                        "20:",
+                        "sd    {k}, 40({ctx})",
+                        "ld    {p7}, 0({cnt})",
+                        "mul   {p1}, {a0}, {p7}",
+                        "mulhu {c},  {a0}, {p7}",
+                        "mul   {lo}, {a1}, {p7}",
+                        "mulhu {hi}, {a1}, {p7}",
+                        "add   {p2}, {lo}, {c}",
+                        "sltu  {k},  {p2}, {lo}",
+                        "add   {c},  {hi}, {k}",
+                        "mul   {lo}, {a2}, {p7}",
+                        "mulhu {hi}, {a2}, {p7}",
+                        "add   {p3}, {lo}, {c}",
+                        "sltu  {k},  {p3}, {lo}",
+                        "add   {c},  {hi}, {k}",
+                        "mul   {lo}, {a3}, {p7}",
+                        "mulhu {hi}, {a3}, {p7}",
+                        "add   {p4}, {lo}, {c}",
+                        "sltu  {k},  {p4}, {lo}",
+                        "add   {p5}, {hi}, {k}",
+                    ],
+                    redc("{p1}", "{p7}", "{p2}" => "{p1}", "{p3}" => "{p2}", "{p4}" => "{p3}", "{c}"),
+                    cios_r0_tail($mode),
+                    cios_iter("8", $mode),
+                    cios_iter("16", $mode),
+                    cios_last($mode),
+                    raw [
+                        "ld    {k}, 40({ctx})",
+                        "jr    {k}",
+                        "99:",
+                    ],
+                ]; [];
+                    a0 = inout(reg) a0,
+                    a1 = inout(reg) a1,
+                    a2 = inout(reg) a2,
+                    a3 = inout(reg) a3,
+                    m0 = in(reg) m0,
+                    m1 = in(reg) m1,
+                    m2 = in(reg) m2,
+                    m3 = in(reg) m3,
+                    np = in(reg) n_prime,
+                    ctx = in(reg) ctx_ptr,
+                    cnt = out(reg) _,
+                    p1 = out(reg) _,
+                    p2 = out(reg) _,
+                    p3 = out(reg) _,
+                    p4 = out(reg) _,
+                    p5 = out(reg) _,
+                    p6 = out(reg) _,
+                    p7 = out(reg) _,
+                    lo = out(reg) _,
+                    hi = out(reg) _,
+                    c = out(reg) _,
+                    s = out(reg) _,
+                    k = out(reg) _,
+                    options(nostack),
+                );
+            }
+            acc[0] = a0;
+            acc[1] = a1;
+            acc[2] = a2;
+            acc[3] = a3;
+        }
+    };
 }
 
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
-fn mont_exec_4_full(
-    acc: &mut [u64; 4],
-    table: &mut [[u64; 4]; 16],
-    sched: &MontSchedule4<'_>,
-    modulus: &[u64; 4],
-    n_prime: u64,
-) {
-    debug_assert!(sched.max_idx < 16);
-    let mut ctx = MontCtx4 {
-        table: table.as_mut_ptr(),
-        steps: sched.steps.as_ptr(),
-        // SAFETY: `sched.steps.len()` is the exact length of the live `steps` slice.
-        steps_end: unsafe { sched.steps.as_ptr().add(sched.steps.len()) },
-        max_idx: sched.max_idx,
-        first_idx: sched.first_idx,
-        ret_pc: 0,
-        a2: [0u64; 4],
-        do_from: usize::from(sched.do_from),
-        tbl_cur: 0,
-        tbl_end: 0,
-    };
-    let mut a0 = acc[0];
-    let mut a1 = acc[1];
-    let mut a2 = acc[2];
-    let mut a3 = acc[3];
-    let m0 = modulus[0];
-    let m1 = modulus[1];
-    let m2 = modulus[2];
-    let m3 = modulus[3];
-    let ctx_ptr = &mut ctx as *mut MontCtx4;
-    // SAFETY: `ctx`, `table[0..16]`, and `steps` are live for the duration of the call;
-    // every schedule tag is in `0..=16` and `max_idx < 16`, so all accesses stay in bounds;
-    // all instructions are RV64IM.
-    unsafe {
-        core::arch::asm!(
-            "ld    {s}, 24({ctx})",
-            "beqz  {s}, 4f",
-            "ld    {k}, 0({ctx})",
-            "ld    {a0}, 0({k})",
-            "ld    {a1}, 8({k})",
-            "ld    {a2}, 16({k})",
-            "ld    {a3}, 24({k})",
-            "li    {cnt}, 1",
-            "jal   {k}, 10f",
-            "sd    {a0}, 48({ctx})",
-            "sd    {a1}, 56({ctx})",
-            "sd    {a2}, 64({ctx})",
-            "sd    {a3}, 72({ctx})",
-            "ld    {k}, 0({ctx})",
-            "ld    {a0}, 0({k})",
-            "ld    {a1}, 8({k})",
-            "ld    {a2}, 16({k})",
-            "ld    {a3}, 24({k})",
-            "addi  {s}, {k}, 32",
-            "sd    {s}, 88({ctx})",
-            "ld    {lo}, 24({ctx})",
-            "slli  {lo}, {lo}, 5",
-            "add   {lo}, {s}, {lo}",
-            "sd    {lo}, 96({ctx})",
-            "2:",
-            "addi  {cnt}, {ctx}, 48",
-            "jal   {k}, 20f",
-            "ld    {s}, 88({ctx})",
-            "sd    {a0}, 0({s})",
-            "sd    {a1}, 8({s})",
-            "sd    {a2}, 16({s})",
-            "sd    {a3}, 24({s})",
-            "addi  {s}, {s}, 32",
-            "sd    {s}, 88({ctx})",
-            "ld    {k}, 96({ctx})",
-            "bne   {s}, {k}, 2b",
-            "4:",
-            "ld    {s}, 32({ctx})",
-            "li    {k}, 16",
-            "bgeu  {s}, {k}, 5f",
-            "slli  {s}, {s}, 5",
-            "ld    {k}, 0({ctx})",
-            "add   {s}, {k}, {s}",
-            "ld    {a0}, 0({s})",
-            "ld    {a1}, 8({s})",
-            "ld    {a2}, 16({s})",
-            "ld    {a3}, 24({s})",
-            "5:",
-            "ld    {s}, 8({ctx})",
-            "ld    {k}, 16({ctx})",
-            "beq   {s}, {k}, 8f",
-            "lhu   {k}, 0({s})",
-            "addi  {s}, {s}, 2",
-            "sd    {s}, 8({ctx})",
-            "srli  {cnt}, {k}, 5",
-            "andi  {s}, {k}, 31",
-            "sd    {s}, 32({ctx})",
-            "beqz  {cnt}, 6f",
-            "jal   {k}, 10f",
-            "6:",
-            "ld    {s}, 32({ctx})",
-            "beqz  {s}, 5b",
-            "addi  {s}, {s}, -1",
-            "slli  {s}, {s}, 5",
-            "ld    {k}, 0({ctx})",
-            "add   {cnt}, {k}, {s}",
-            "jal   {k}, 20f",
-            "j     5b",
-            "8:",
-            "ld    {k}, 80({ctx})",
-            "beqz  {k}, 99f",
-            "li    {cnt}, 4",
-            "40:",
-            "mul   {p1}, {a0}, {np}",
-            "mulhu {c},  {p1}, {m0}",
-            "snez  {k},  {a0}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p1}, {m1}",
-            "mulhu {hi}, {p1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a0}, {a1}, {s}",
-            "sltu  {s},  {a0}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p1}, {m2}",
-            "mulhu {hi}, {p1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a1}, {a2}, {s}",
-            "sltu  {s},  {a1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p1}, {m3}",
-            "mulhu {hi}, {p1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a2}, {a3}, {s}",
-            "sltu  {s},  {a2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {a3}, {hi}, {s}",
-            "addi  {cnt}, {cnt}, -1",
-            "bnez  {cnt}, 40b",
-            "bltu  {a3}, {m3}, 99f",
-            "bne   {a3}, {m3}, 41f",
-            "bltu  {a2}, {m2}, 99f",
-            "bne   {a2}, {m2}, 41f",
-            "bltu  {a1}, {m1}, 99f",
-            "bne   {a1}, {m1}, 41f",
-            "bltu  {a0}, {m0}, 99f",
-            "41:",
-            "sltu  {c},  {a0}, {m0}",
-            "sub   {a0}, {a0}, {m0}",
-            "sub   {s},  {a1}, {m1}",
-            "sltu  {k},  {a1}, {m1}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a1}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a2}, {m2}",
-            "sltu  {k},  {a2}, {m2}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a2}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a3}, {m3}",
-            "sub   {a3}, {s},  {c}",
-            "j     99f",
-
-            // Subroutine 10: cnt >= 1 full-range Montgomery squarings on a0..a3.
-            "10:",
-            "sd    {k}, 40({ctx})",
-            "11:",
-            "mul   {p1}, {a0}, {a1}",
-            "mulhu {c},  {a0}, {a1}",
-            "mul   {lo}, {a0}, {a2}",
-            "mulhu {hi}, {a0}, {a2}",
-            "add   {p2}, {lo}, {c}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a0}, {a3}",
-            "mulhu {hi}, {a0}, {a3}",
-            "add   {p3}, {lo}, {c}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {p4}, {hi}, {k}",
-            "mul   {lo}, {a1}, {a2}",
-            "mulhu {c},  {a1}, {a2}",
-            "add   {p3}, {p3}, {lo}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {a3}",
-            "mulhu {hi}, {a1}, {a3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {hi}, {s}",
-            "mul   {lo}, {a2}, {a3}",
-            "mulhu {hi}, {a2}, {a3}",
-            "add   {p5}, {p5}, {lo}",
-            "sltu  {k},  {p5}, {lo}",
-            "add   {p6}, {hi}, {k}",
-            "srli  {p7}, {p6}, 63",
-            "slli  {p6}, {p6}, 1",
-            "srli  {k},  {p5}, 63",
-            "or    {p6}, {p6}, {k}",
-            "slli  {p5}, {p5}, 1",
-            "srli  {k},  {p4}, 63",
-            "or    {p5}, {p5}, {k}",
-            "slli  {p4}, {p4}, 1",
-            "srli  {k},  {p3}, 63",
-            "or    {p4}, {p4}, {k}",
-            "slli  {p3}, {p3}, 1",
-            "srli  {k},  {p2}, 63",
-            "or    {p3}, {p3}, {k}",
-            "slli  {p2}, {p2}, 1",
-            "srli  {k},  {p1}, 63",
-            "or    {p2}, {p2}, {k}",
-            "slli  {p1}, {p1}, 1",
-            "mulhu {hi}, {a0}, {a0}",
-            "mul   {a0}, {a0}, {a0}",
-            "add   {p1}, {p1}, {hi}",
-            "sltu  {c},  {p1}, {hi}",
-            "mul   {lo}, {a1}, {a1}",
-            "mulhu {hi}, {a1}, {a1}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p2}, {p2}, {lo}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p3}, {p3}, {hi}",
-            "sltu  {c},  {p3}, {hi}",
-            "mul   {lo}, {a2}, {a2}",
-            "mulhu {hi}, {a2}, {a2}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p4}, {p4}, {lo}",
-            "sltu  {k},  {p4}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p5}, {p5}, {hi}",
-            "sltu  {c},  {p5}, {hi}",
-            "mul   {lo}, {a3}, {a3}",
-            "mulhu {hi}, {a3}, {a3}",
-            "add   {lo}, {lo}, {c}",
-            "add   {p6}, {p6}, {lo}",
-            "sltu  {k},  {p6}, {lo}",
-            "add   {hi}, {hi}, {k}",
-            "add   {p7}, {p7}, {hi}",
-            "mul   {a1}, {a0}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {a0}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p1}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p4}, {c}",
-            "sltu  {a2}, {p4}, {c}",
-            "mul   {a1}, {p1}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {s},  {p5}, {c}",
-            "sltu  {k},  {s},  {c}",
-            "add   {p5}, {s},  {a2}",
-            "sltu  {s},  {p5}, {a2}",
-            "add   {a2}, {k},  {s}",
-            "mul   {a1}, {p2}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p2}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p5}, {p5}, {s}",
-            "sltu  {s},  {p5}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {s},  {p6}, {c}",
-            "sltu  {k},  {s},  {c}",
-            "add   {p6}, {s},  {a2}",
-            "sltu  {s},  {p6}, {a2}",
-            "add   {a2}, {k},  {s}",
-            "mul   {a1}, {p3}, {np}",
-            "mulhu {c},  {a1}, {m0}",
-            "snez  {k},  {p3}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {m1}",
-            "mulhu {hi}, {a1}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m2}",
-            "mulhu {hi}, {a1}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p5}, {p5}, {s}",
-            "sltu  {s},  {p5}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a1}, {m3}",
-            "mulhu {hi}, {a1}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p6}, {p6}, {s}",
-            "sltu  {s},  {p6}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {s},  {p7}, {c}",
-            "sltu  {k},  {s},  {c}",
-            "add   {p7}, {s},  {a2}",
-            "sltu  {s},  {p7}, {a2}",
-            "add   {a2}, {k},  {s}",
-            "bnez  {a2}, 12f",
-            "bltu  {p7}, {m3}, 13f",
-            "bne   {p7}, {m3}, 12f",
-            "bltu  {p6}, {m2}, 13f",
-            "bne   {p6}, {m2}, 12f",
-            "bltu  {p5}, {m1}, 13f",
-            "bne   {p5}, {m1}, 12f",
-            "bltu  {p4}, {m0}, 13f",
-            "12:",
-            "sltu  {c},  {p4}, {m0}",
-            "sub   {p4}, {p4}, {m0}",
-            "sub   {s},  {p5}, {m1}",
-            "sltu  {k},  {p5}, {m1}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {p5}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {p6}, {m2}",
-            "sltu  {k},  {p6}, {m2}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {p6}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {p7}, {m3}",
-            "sub   {p7}, {s},  {c}",
-            "13:",
-            "mv    {a0}, {p4}",
-            "mv    {a1}, {p5}",
-            "mv    {a2}, {p6}",
-            "mv    {a3}, {p7}",
-            "addi  {cnt}, {cnt}, -1",
-            "bnez  {cnt}, 11b",
-            "ld    {k}, 40({ctx})",
-            "jr    {k}",
-
-            // Subroutine 20: full-range CIOS Montgomery multiply a0..a3 *= *(cnt).
-            "20:",
-            "sd    {k}, 40({ctx})",
-            "ld    {p7}, 0({cnt})",
-            "mul   {p1}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {p2}, {lo}, {c}",
-            "sltu  {k},  {p2}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {p3}, {lo}, {c}",
-            "sltu  {k},  {p3}, {lo}",
-            "add   {c},  {hi}, {k}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {p4}, {lo}, {c}",
-            "sltu  {k},  {p4}, {lo}",
-            "add   {p5}, {hi}, {k}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "sltu  {p5}, {p4}, {c}",
-            "ld    {p7}, 8({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p5}, {p5}, {c}",
-            "sltu  {p6}, {p5}, {c}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "sltu  {k},  {p4}, {c}",
-            "add   {p5}, {p6}, {k}",
-            "ld    {p7}, 16({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p5}, {p5}, {c}",
-            "sltu  {p6}, {p5}, {c}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p1}, {p2}, {s}",
-            "sltu  {s},  {p1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p3}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p4}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p4}, {p5}, {c}",
-            "sltu  {k},  {p4}, {c}",
-            "add   {p5}, {p6}, {k}",
-            "ld    {p7}, 24({cnt})",
-            "mul   {lo}, {a0}, {p7}",
-            "mulhu {c},  {a0}, {p7}",
-            "add   {p1}, {p1}, {lo}",
-            "sltu  {k},  {p1}, {lo}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {a1}, {p7}",
-            "mulhu {hi}, {a1}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p2}, {p2}, {s}",
-            "sltu  {s},  {p2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a2}, {p7}",
-            "mulhu {hi}, {a2}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p3}, {p3}, {s}",
-            "sltu  {s},  {p3}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {a3}, {p7}",
-            "mulhu {hi}, {a3}, {p7}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {p4}, {p4}, {s}",
-            "sltu  {s},  {p4}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {p5}, {p5}, {c}",
-            "sltu  {p6}, {p5}, {c}",
-            "mul   {p7}, {p1}, {np}",
-            "mulhu {c},  {p7}, {m0}",
-            "snez  {k},  {p1}",
-            "add   {c},  {c},  {k}",
-            "mul   {lo}, {p7}, {m1}",
-            "mulhu {hi}, {p7}, {m1}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a0}, {p2}, {s}",
-            "sltu  {s},  {a0}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m2}",
-            "mulhu {hi}, {p7}, {m2}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a1}, {p3}, {s}",
-            "sltu  {s},  {a1}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "mul   {lo}, {p7}, {m3}",
-            "mulhu {hi}, {p7}, {m3}",
-            "add   {s},  {lo}, {c}",
-            "sltu  {k},  {s},  {lo}",
-            "add   {a2}, {p4}, {s}",
-            "sltu  {s},  {a2}, {s}",
-            "add   {hi}, {hi}, {k}",
-            "add   {c},  {hi}, {s}",
-            "add   {a3}, {p5}, {c}",
-            "sltu  {k},  {a3}, {c}",
-            "add   {p5}, {p6}, {k}",
-            "bnez  {p5}, 21f",
-            "bltu  {a3}, {m3}, 22f",
-            "bne   {a3}, {m3}, 21f",
-            "bltu  {a2}, {m2}, 22f",
-            "bne   {a2}, {m2}, 21f",
-            "bltu  {a1}, {m1}, 22f",
-            "bne   {a1}, {m1}, 21f",
-            "bltu  {a0}, {m0}, 22f",
-            "21:",
-            "sltu  {c},  {a0}, {m0}",
-            "sub   {a0}, {a0}, {m0}",
-            "sub   {s},  {a1}, {m1}",
-            "sltu  {k},  {a1}, {m1}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a1}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a2}, {m2}",
-            "sltu  {k},  {a2}, {m2}",
-            "sltu  {lo}, {s},  {c}",
-            "sub   {a2}, {s},  {c}",
-            "add   {c},  {k},  {lo}",
-            "sub   {s},  {a3}, {m3}",
-            "sub   {a3}, {s},  {c}",
-            "22:",
-            "ld    {k}, 40({ctx})",
-            "jr    {k}",
-
-            "99:",
-            a0 = inout(reg) a0,
-            a1 = inout(reg) a1,
-            a2 = inout(reg) a2,
-            a3 = inout(reg) a3,
-            m0 = in(reg) m0,
-            m1 = in(reg) m1,
-            m2 = in(reg) m2,
-            m3 = in(reg) m3,
-            np = in(reg) n_prime,
-            ctx = in(reg) ctx_ptr,
-            cnt = out(reg) _,
-            p1 = out(reg) _,
-            p2 = out(reg) _,
-            p3 = out(reg) _,
-            p4 = out(reg) _,
-            p5 = out(reg) _,
-            p6 = out(reg) _,
-            p7 = out(reg) _,
-            lo = out(reg) _,
-            hi = out(reg) _,
-            c = out(reg) _,
-            s = out(reg) _,
-            k = out(reg) _,
-            options(nostack),
-        );
-    }
-    acc[0] = a0;
-    acc[1] = a1;
-    acc[2] = a2;
-    acc[3] = a3;
-}
+define_mont_exec_4!(mont_exec_4_walter, walter);
+#[cfg(target_arch = "riscv64")]
+define_mont_exec_4!(mont_exec_4_full, full);
 
 /// Computes `(base * 2^256) mod modulus` for `base < modulus` with 4-limb `modulus` (`modulus[3] != 0`).
 #[inline]
@@ -3549,6 +2494,95 @@ fn mont_redc_2(acc: &mut [u64], modulus: &[u64], n_prime_2: u128, out: &mut [u64
     }
 }
 
+struct OddWork<'a> {
+    table: &'a mut [u64],
+    a2: &'a mut [u64],
+    acc: &'a mut [u64],
+    tmp: &'a mut [u64],
+    prod: &'a mut [u64],
+    k_scratch: &'a mut [u64],
+}
+
+/// Shared sliding-window Montgomery loop for odd `m` (`n >= 5`).
+/// Expects `work.table[..n]` to hold `base * R mod m` on entry.
+#[inline]
+fn modexp_odd_core(
+    exp: &[u8],
+    m: &[u64],
+    n_prime_2: u128,
+    w: usize,
+    out: &mut [u64],
+    work: &mut OddWork<'_>,
+) {
+    let n = m.len();
+    let total_bits = exp_bit_len(exp);
+    let mut filled = 0usize;
+
+    let ensure = |idx: usize, filled: &mut usize, work: &mut OddWork<'_>| {
+        if idx > *filled {
+            if *filled == 0 {
+                karatsuba_sq(&mut work.prod[..2 * n], &work.table[..n], work.k_scratch);
+                work.prod[2 * n] = 0;
+                mont_redc_2(work.prod, m, n_prime_2, &mut work.a2[..n]);
+            }
+            for k in (*filled + 1)..=idx {
+                let (prev_part, next_part) = work.table.split_at_mut(k * n);
+                let prev = &prev_part[(k - 1) * n..k * n];
+                karatsuba_mul(&mut work.prod[..2 * n], prev, &work.a2[..n], work.k_scratch);
+                work.prod[2 * n] = 0;
+                mont_redc_2(work.prod, m, n_prime_2, &mut next_part[..n]);
+            }
+            *filled = idx;
+        }
+    };
+
+    let mut rem = total_bits;
+    let len0 = w.min(rem);
+    let val0 = read_exp_bits(exp, rem - len0, len0);
+    let tz0 = val0.trailing_zeros() as usize;
+    let idx0 = (val0 >> tz0) >> 1;
+    ensure(idx0, &mut filled, work);
+    work.acc[..n].copy_from_slice(&work.table[idx0 * n..(idx0 + 1) * n]);
+    rem -= len0 - tz0;
+
+    while rem > 0 {
+        if exp_bit_at(exp, rem - 1) == 0 {
+            karatsuba_sq(&mut work.prod[..2 * n], &work.acc[..n], work.k_scratch);
+            work.prod[2 * n] = 0;
+            mont_redc_2(work.prod, m, n_prime_2, &mut work.tmp[..n]);
+            work.acc[..n].copy_from_slice(&work.tmp[..n]);
+            rem -= 1;
+        } else {
+            let len = w.min(rem);
+            let val = read_exp_bits(exp, rem - len, len);
+            let tz = val.trailing_zeros() as usize;
+            let used = len - tz;
+            for _ in 0..used {
+                karatsuba_sq(&mut work.prod[..2 * n], &work.acc[..n], work.k_scratch);
+                work.prod[2 * n] = 0;
+                mont_redc_2(work.prod, m, n_prime_2, &mut work.tmp[..n]);
+                work.acc[..n].copy_from_slice(&work.tmp[..n]);
+            }
+            let idx = (val >> tz) >> 1;
+            ensure(idx, &mut filled, work);
+            karatsuba_mul(
+                &mut work.prod[..2 * n],
+                &work.acc[..n],
+                &work.table[idx * n..(idx + 1) * n],
+                work.k_scratch,
+            );
+            work.prod[2 * n] = 0;
+            mont_redc_2(work.prod, m, n_prime_2, &mut work.tmp[..n]);
+            work.acc[..n].copy_from_slice(&work.tmp[..n]);
+            rem -= used;
+        }
+    }
+
+    work.prod[..n].copy_from_slice(&work.acc[..n]);
+    work.prod[n..=(2 * n)].fill(0);
+    mont_redc_2(work.prod, m, n_prime_2, out);
+}
+
 /// General stack-allocated Montgomery exponentiation for odd `m` with `5 <= n <= MAX_STACK_LIMBS`.
 #[inline(never)]
 fn modexp_odd_stack(base: &[u64], exp: &[u8], m: &[u64], out: &mut [u64]) {
@@ -3567,123 +2601,48 @@ fn modexp_odd_stack(base: &[u64], exp: &[u8], m: &[u64], out: &mut [u64]) {
             &mut u_norm[..=(2 * n)],
         );
     }
-    let mut a_bar = [0u64; MAX_STACK_LIMBS];
-    a_bar[..n].copy_from_slice(&prod[..n]);
 
-    let total_bits = exp_bit_len(exp);
-    let w = sliding_window_width(total_bits, 5);
+    let w = sliding_window_width(exp_bit_len(exp), 5);
     let mut table = [0u64; 16 * MAX_STACK_LIMBS];
-    table[..n].copy_from_slice(&a_bar[..n]);
-    let mut filled = 0usize;
+    table[..n].copy_from_slice(&prod[..n]);
     let mut a2 = [0u64; MAX_STACK_LIMBS];
-    let mut k_scratch = [0u64; KARATSUBA_MAX_SCRATCH];
-
-    let ensure = |idx: usize,
-                  filled: &mut usize,
-                  a2: &mut [u64; MAX_STACK_LIMBS],
-                  table: &mut [u64; 16 * MAX_STACK_LIMBS],
-                  prod: &mut [u64; 2 * MAX_STACK_LIMBS + 1],
-                  k_scratch: &mut [u64; KARATSUBA_MAX_SCRATCH]| {
-        if idx > *filled {
-            if *filled == 0 {
-                karatsuba_sq(&mut prod[..2 * n], &table[..n], k_scratch);
-                prod[2 * n] = 0;
-                mont_redc_2(prod, m, n_prime_2, &mut a2[..n]);
-            }
-            for k in (*filled + 1)..=idx {
-                let (prev_part, next_part) = table.split_at_mut(k * n);
-                let prev = &prev_part[(k - 1) * n..k * n];
-                karatsuba_mul(&mut prod[..2 * n], prev, &a2[..n], k_scratch);
-                prod[2 * n] = 0;
-                mont_redc_2(prod, m, n_prime_2, &mut next_part[..n]);
-            }
-            *filled = idx;
-        }
-    };
-
     let mut acc = [0u64; MAX_STACK_LIMBS];
     let mut tmp = [0u64; MAX_STACK_LIMBS];
-    let mut rem = total_bits;
-    let len0 = w.min(rem);
-    let val0 = read_exp_bits(exp, rem - len0, len0);
-    let tz0 = val0.trailing_zeros() as usize;
-    let idx0 = (val0 >> tz0) >> 1;
-    ensure(
-        idx0,
-        &mut filled,
-        &mut a2,
-        &mut table,
-        &mut prod,
-        &mut k_scratch,
-    );
-    acc[..n].copy_from_slice(&table[idx0 * n..(idx0 + 1) * n]);
-    rem -= len0 - tz0;
-
-    while rem > 0 {
-        if exp_bit_at(exp, rem - 1) == 0 {
-            karatsuba_sq(&mut prod[..2 * n], &acc[..n], &mut k_scratch);
-            prod[2 * n] = 0;
-            mont_redc_2(&mut prod, m, n_prime_2, &mut tmp[..n]);
-            acc[..n].copy_from_slice(&tmp[..n]);
-            rem -= 1;
-        } else {
-            let len = w.min(rem);
-            let val = read_exp_bits(exp, rem - len, len);
-            let tz = val.trailing_zeros() as usize;
-            let used = len - tz;
-            for _ in 0..used {
-                karatsuba_sq(&mut prod[..2 * n], &acc[..n], &mut k_scratch);
-                prod[2 * n] = 0;
-                mont_redc_2(&mut prod, m, n_prime_2, &mut tmp[..n]);
-                acc[..n].copy_from_slice(&tmp[..n]);
-            }
-            let idx = (val >> tz) >> 1;
-            ensure(
-                idx,
-                &mut filled,
-                &mut a2,
-                &mut table,
-                &mut prod,
-                &mut k_scratch,
-            );
-            karatsuba_mul(
-                &mut prod[..2 * n],
-                &acc[..n],
-                &table[idx * n..(idx + 1) * n],
-                &mut k_scratch,
-            );
-            prod[2 * n] = 0;
-            mont_redc_2(&mut prod, m, n_prime_2, &mut tmp[..n]);
-            acc[..n].copy_from_slice(&tmp[..n]);
-            rem -= used;
-        }
-    }
-
-    prod[..n].copy_from_slice(&acc[..n]);
-    prod[n..=(2 * n)].fill(0);
-    mont_redc_2(&mut prod, m, n_prime_2, out);
+    let mut k_scratch = [0u64; KARATSUBA_MAX_SCRATCH];
+    let mut work = OddWork {
+        table: &mut table,
+        a2: &mut a2,
+        acc: &mut acc,
+        tmp: &mut tmp,
+        prod: &mut prod,
+        k_scratch: &mut k_scratch,
+    };
+    modexp_odd_core(exp, m, n_prime_2, w, out, &mut work);
 }
 
-/// Direct square-and-multiply for small exponents (`1 <= exp_val <= 16`) without Montgomery setup
-/// or even/odd CRT splitting. Works for both odd and even moduli.
-#[inline(never)]
-fn modexp_small_exp_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATCH: usize>(
+struct SmallExpWork<'a> {
+    acc: &'a mut [u64],
+    prod: &'a mut [u64],
+    k_scratch: &'a mut [u64],
+    m_norm: &'a mut [u64],
+    u_norm: &'a mut [u64],
+}
+
+#[inline]
+fn modexp_small_exp_core(
     base: &[u64],
     exp_val: u64,
     m: &[u64],
     out: &mut [u64],
+    work: &mut SmallExpWork<'_>,
 ) -> usize {
     let n = m.len();
-    let mut acc = [0u64; CAP];
-    let mut prod = [0u64; TWO_CAP_P1];
-    let mut k_scratch = [0u64; SCRATCH];
-
     let tz_limbs = m.iter().take_while(|&&x| x == 0).count();
     let m_eff = &m[tz_limbs..];
     let ne = m_eff.len();
     let shift = m_eff[ne - 1].leading_zeros();
-    let mut m_norm = [0u64; CAP];
-    let _ = shl_limbs(m_eff, &mut m_norm[..ne], shift);
+    let m_norm = &mut work.m_norm[..ne];
+    let _ = shl_limbs(m_eff, m_norm, shift);
     let recip = reciprocal_word(m_norm[ne - 1]);
     let v_top_storage;
     let v_top = if ne >= 6 {
@@ -3699,7 +2658,6 @@ fn modexp_small_exp_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATC
     } else {
         None
     };
-    let mut u_norm = [0u64; TWO_CAP_P1];
 
     let reduce = |buf: &mut [u64], u_norm: &mut [u64]| {
         let u_len = trim_limbs(buf);
@@ -3710,7 +2668,7 @@ fn modexp_small_exp_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATC
         rem_normalized_core(
             &mut buf[tz_limbs..u_len],
             u_eff_len,
-            &m_norm[..ne],
+            m_norm,
             shift,
             recip,
             v_top,
@@ -3719,41 +2677,186 @@ fn modexp_small_exp_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATC
     };
 
     let b_len = trim_limbs(base);
-    acc[..b_len].copy_from_slice(&base[..b_len]);
+    work.acc[..b_len].copy_from_slice(&base[..b_len]);
     let mut acc_len = b_len;
     let bit_len = 64 - exp_val.leading_zeros();
     for bit in (0..bit_len - 1).rev() {
         let sq_len = 2 * acc_len;
-        karatsuba_sq(&mut prod[..sq_len], &acc[..acc_len], &mut k_scratch);
-        reduce(&mut prod[..sq_len], &mut u_norm);
-        acc_len = trim_limbs(&prod[..sq_len.min(n)]);
+        karatsuba_sq(
+            &mut work.prod[..sq_len],
+            &work.acc[..acc_len],
+            work.k_scratch,
+        );
+        reduce(&mut work.prod[..sq_len], work.u_norm);
+        acc_len = trim_limbs(&work.prod[..sq_len.min(n)]);
         if acc_len == 0 {
             return 0;
         }
-        acc[..acc_len].copy_from_slice(&prod[..acc_len]);
+        work.acc[..acc_len].copy_from_slice(&work.prod[..acc_len]);
 
         if (exp_val >> bit) & 1 == 1 {
             let mul_len = acc_len + b_len;
             if acc_len == b_len {
                 karatsuba_mul(
-                    &mut prod[..mul_len],
-                    &acc[..acc_len],
+                    &mut work.prod[..mul_len],
+                    &work.acc[..acc_len],
                     &base[..b_len],
-                    &mut k_scratch,
+                    work.k_scratch,
                 );
             } else {
-                schoolbook_mul(&mut prod[..mul_len], &acc[..acc_len], &base[..b_len]);
+                schoolbook_mul(
+                    &mut work.prod[..mul_len],
+                    &work.acc[..acc_len],
+                    &base[..b_len],
+                );
             }
-            reduce(&mut prod[..mul_len], &mut u_norm);
-            acc_len = trim_limbs(&prod[..mul_len.min(n)]);
+            reduce(&mut work.prod[..mul_len], work.u_norm);
+            acc_len = trim_limbs(&work.prod[..mul_len.min(n)]);
             if acc_len == 0 {
                 return 0;
             }
-            acc[..acc_len].copy_from_slice(&prod[..acc_len]);
+            work.acc[..acc_len].copy_from_slice(&work.prod[..acc_len]);
         }
     }
-    out[..acc_len].copy_from_slice(&acc[..acc_len]);
+    out[..acc_len].copy_from_slice(&work.acc[..acc_len]);
     acc_len
+}
+
+/// Direct square-and-multiply for small exponents (`1 <= exp_val <= 16`) without Montgomery setup
+/// or even/odd CRT splitting. Works for both odd and even moduli.
+#[inline(never)]
+fn modexp_small_exp_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATCH: usize>(
+    base: &[u64],
+    exp_val: u64,
+    m: &[u64],
+    out: &mut [u64],
+) -> usize {
+    let mut acc = [0u64; CAP];
+    let mut prod = [0u64; TWO_CAP_P1];
+    let mut k_scratch = [0u64; SCRATCH];
+    let mut m_norm = [0u64; CAP];
+    let mut u_norm = [0u64; TWO_CAP_P1];
+    let mut work = SmallExpWork {
+        acc: &mut acc,
+        prod: &mut prod,
+        k_scratch: &mut k_scratch,
+        m_norm: &mut m_norm,
+        u_norm: &mut u_norm,
+    };
+    modexp_small_exp_core(base, exp_val, m, out, &mut work)
+}
+
+/// Checks for early zero on even bases and reduces odd-base exponents modulo Carmichael's
+/// `lambda(2^k)` (`2^(k-2)` for `k >= 3`, `2` for `k = 2`). Returns `None` when the result is 0.
+#[inline]
+fn pow2_reduce_exp<'a>(
+    b: &[u64],
+    exp: &'a [u8],
+    k: usize,
+    eff_buf: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if b[0] & 1 == 0 {
+        let b_len = trim_limbs(b);
+        if b_len == 0 {
+            return None;
+        }
+        let tz_limbs = b[..b_len].iter().take_while(|&&x| x == 0).count();
+        let tz_bits = tz_limbs * 64 + b[tz_limbs].trailing_zeros() as usize;
+        if exp_ge_usize(exp, k.div_ceil(tz_bits)) {
+            return None;
+        }
+        return Some(exp);
+    }
+    let keep_bits = if k == 2 { 1 } else { k - 2 };
+    let keep_bytes = keep_bits.div_ceil(8);
+    if exp.len() >= keep_bytes {
+        let tail = &exp[exp.len() - keep_bytes..];
+        eff_buf[..keep_bytes].copy_from_slice(tail);
+        let rem_bits = keep_bits & 7;
+        if rem_bits != 0 {
+            eff_buf[0] &= (1u8 << rem_bits) - 1;
+        }
+        Some(strip_leading_zeros(&eff_buf[..keep_bytes]))
+    } else {
+        Some(exp)
+    }
+}
+
+struct Pow2Work<'a> {
+    table: &'a mut [u64],
+    b2: &'a mut [u64],
+    acc: &'a mut [u64],
+    tmp: &'a mut [u64],
+}
+
+#[inline]
+fn modexp_pow2_window_core(
+    b: &[u64],
+    eff_exp: &[u8],
+    top_mask: u64,
+    w: usize,
+    out: &mut [u64],
+    work: &mut Pow2Work<'_>,
+) {
+    let s = out.len();
+    work.table[..s].copy_from_slice(&b[..s]);
+    let mut filled = 0usize;
+    let ensure = |idx: usize, filled: &mut usize, work: &mut Pow2Work<'_>| {
+        if idx > *filled {
+            if *filled == 0 {
+                low_mul(&mut work.b2[..s], &work.table[..s], &work.table[..s], s);
+            }
+            for step in (*filled + 1)..=idx {
+                let (prev_part, next_part) = work.table.split_at_mut(step * s);
+                low_mul(
+                    &mut next_part[..s],
+                    &prev_part[(step - 1) * s..step * s],
+                    &work.b2[..s],
+                    s,
+                );
+            }
+            *filled = idx;
+        }
+    };
+
+    let mut rem = exp_bit_len(eff_exp);
+    let len0 = w.min(rem);
+    let val0 = read_exp_bits(eff_exp, rem - len0, len0);
+    let tz0 = val0.trailing_zeros() as usize;
+    let idx0 = (val0 >> tz0) >> 1;
+    ensure(idx0, &mut filled, work);
+    work.acc[..s].copy_from_slice(&work.table[idx0 * s..(idx0 + 1) * s]);
+    rem -= len0 - tz0;
+
+    while rem > 0 {
+        if exp_bit_at(eff_exp, rem - 1) == 0 {
+            low_mul(&mut work.tmp[..s], &work.acc[..s], &work.acc[..s], s);
+            work.acc[..s].copy_from_slice(&work.tmp[..s]);
+            rem -= 1;
+        } else {
+            let len = w.min(rem);
+            let val = read_exp_bits(eff_exp, rem - len, len);
+            let tz = val.trailing_zeros() as usize;
+            let used = len - tz;
+            for _ in 0..used {
+                low_mul(&mut work.tmp[..s], &work.acc[..s], &work.acc[..s], s);
+                work.acc[..s].copy_from_slice(&work.tmp[..s]);
+            }
+            let idx = (val >> tz) >> 1;
+            ensure(idx, &mut filled, work);
+            low_mul(
+                &mut work.tmp[..s],
+                &work.acc[..s],
+                &work.table[idx * s..(idx + 1) * s],
+                s,
+            );
+            work.acc[..s].copy_from_slice(&work.tmp[..s]);
+            rem -= used;
+        }
+    }
+
+    work.acc[s - 1] &= top_mask;
+    out.copy_from_slice(&work.acc[..s]);
 }
 
 /// Computes `base^exp mod 2^k` (`k >= 1`, `s = ceil(k/64) <= MAX_STACK_LIMBS`) into `out[..s]`.
@@ -3779,110 +2882,31 @@ fn modexp_pow2_stack(base: &[u64], exp: &[u8], k: usize, out: &mut [u64]) {
         return;
     }
 
-    if b[0] & 1 == 0 {
-        let b_len = trim_limbs(&b[..s]);
-        if b_len == 0 {
-            return;
-        }
-        let tz_limbs = b[..b_len].iter().take_while(|&&x| x == 0).count();
-        let tz_bits = tz_limbs * 64 + b[tz_limbs].trailing_zeros() as usize;
-        let needed = k.div_ceil(tz_bits);
-        if exp_ge_usize(exp, needed) {
-            return;
-        }
-    }
-
-    // Carmichael's theorem: lambda(2^k) = 2^(k-2) for k >= 3 (and 2 for k = 2).
     let mut eff_exp_buf = [0u8; MAX_STACK_LIMBS * 8];
-    let eff_exp: &[u8] = if b[0] & 1 == 1 {
-        let keep_bits = if k == 2 { 1 } else { k - 2 };
-        let keep_bytes = keep_bits.div_ceil(8);
-        if exp.len() >= keep_bytes {
-            let tail = &exp[exp.len() - keep_bytes..];
-            eff_exp_buf[..keep_bytes].copy_from_slice(tail);
-            let rem_bits = keep_bits & 7;
-            if rem_bits != 0 {
-                eff_exp_buf[0] &= (1u8 << rem_bits) - 1;
-            }
-            strip_leading_zeros(&eff_exp_buf[..keep_bytes])
-        } else {
-            exp
-        }
-    } else {
-        exp
+    let Some(eff_exp) = pow2_reduce_exp(&b[..s], exp, k, &mut eff_exp_buf) else {
+        return;
     };
     if eff_exp.is_empty() {
         out[0] = 1;
         return;
     }
-
     if s == 1 {
         out[0] = pow_mod_pow2_u64(b[0], eff_exp, top_mask);
         return;
     }
 
-    let total_bits = exp_bit_len(eff_exp);
-    let w = sliding_window_width(total_bits, 4);
+    let w = sliding_window_width(exp_bit_len(eff_exp), 4);
     let mut table = [0u64; 8 * MAX_STACK_LIMBS];
-    table[..s].copy_from_slice(&b[..s]);
-    let mut filled = 0usize;
     let mut b2 = [0u64; MAX_STACK_LIMBS];
-    let ensure = |idx: usize,
-                  filled: &mut usize,
-                  b2: &mut [u64; MAX_STACK_LIMBS],
-                  table: &mut [u64; 8 * MAX_STACK_LIMBS]| {
-        if idx > *filled {
-            if *filled == 0 {
-                low_mul(&mut b2[..s], &table[..s], &table[..s], s);
-            }
-            for step in (*filled + 1)..=idx {
-                let (prev_part, next_part) = table.split_at_mut(step * s);
-                low_mul(
-                    &mut next_part[..s],
-                    &prev_part[(step - 1) * s..step * s],
-                    &b2[..s],
-                    s,
-                );
-            }
-            *filled = idx;
-        }
-    };
-
     let mut acc = [0u64; MAX_STACK_LIMBS];
     let mut tmp = [0u64; MAX_STACK_LIMBS];
-    let mut rem = total_bits;
-    let len0 = w.min(rem);
-    let val0 = read_exp_bits(eff_exp, rem - len0, len0);
-    let tz0 = val0.trailing_zeros() as usize;
-    let idx0 = (val0 >> tz0) >> 1;
-    ensure(idx0, &mut filled, &mut b2, &mut table);
-    acc[..s].copy_from_slice(&table[idx0 * s..(idx0 + 1) * s]);
-    rem -= len0 - tz0;
-
-    while rem > 0 {
-        if exp_bit_at(eff_exp, rem - 1) == 0 {
-            low_mul(&mut tmp, &acc[..s], &acc[..s], s);
-            acc[..s].copy_from_slice(&tmp[..s]);
-            rem -= 1;
-        } else {
-            let len = w.min(rem);
-            let val = read_exp_bits(eff_exp, rem - len, len);
-            let tz = val.trailing_zeros() as usize;
-            let used = len - tz;
-            for _ in 0..used {
-                low_mul(&mut tmp, &acc[..s], &acc[..s], s);
-                acc[..s].copy_from_slice(&tmp[..s]);
-            }
-            let idx = (val >> tz) >> 1;
-            ensure(idx, &mut filled, &mut b2, &mut table);
-            low_mul(&mut tmp, &acc[..s], &table[idx * s..(idx + 1) * s], s);
-            acc[..s].copy_from_slice(&tmp[..s]);
-            rem -= used;
-        }
-    }
-
-    acc[s - 1] &= top_mask;
-    out.copy_from_slice(&acc[..s]);
+    let mut work = Pow2Work {
+        table: &mut table,
+        b2: &mut b2,
+        acc: &mut acc,
+        tmp: &mut tmp,
+    };
+    modexp_pow2_window_core(&b[..s], eff_exp, top_mask, w, out, &mut work);
 }
 
 #[inline]
@@ -4013,7 +3037,112 @@ fn modexp_odd_dispatch(base: &[u64], exp: &[u8], odd: &[u64], out: &mut [u64]) -
     }
 }
 
-/// Dedicated zero-`memset` fast path for `<= 32`-byte bases and moduli (`<= 4` limbs).
+/// Recombines CRT residues `x1 (mod odd)` and `base^exp (mod 2^pow2_bits)` for
+/// `1 <= pow2_bits <= 64`. Callers must pass a zeroed `out`.
+#[inline]
+fn crt_recombine_small(
+    b0: u64,
+    exp: &[u8],
+    odd: &[u64],
+    x1: &[u64],
+    pow2_bits: usize,
+    out: &mut [u64],
+) -> usize {
+    let n = out.len();
+    let odd_len = odd.len();
+    out[..x1.len()].copy_from_slice(x1);
+    if pow2_bits == 1 {
+        let x2 = b0 & 1;
+        if (out[0] & 1) != x2 {
+            let carry = add_same_len(&mut out[..odd_len], odd);
+            if odd_len < n {
+                out[odd_len] = carry;
+            }
+        }
+        return trim_limbs(out);
+    }
+    let x2_word = pow_mod_pow2_u64_fast(b0, exp, pow2_bits);
+    let mask = if pow2_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << pow2_bits) - 1
+    };
+    let odd_inv = inv_mod_2_64(odd[0]);
+    let crt_coeff = x2_word.wrapping_sub(out[0]).wrapping_mul(odd_inv) & mask;
+    if crt_coeff != 0 {
+        let carry = addmul_1(&mut out[..odd_len], odd, crt_coeff);
+        if odd_len < n {
+            propagate_carry(&mut out[odd_len..n], carry);
+        }
+    }
+    trim_limbs(out)
+}
+
+struct CrtWork<'a> {
+    odd_inv: &'a mut [u64],
+    inv_scratch: &'a mut [u64],
+    diff: &'a mut [u64],
+    crt_coeff: &'a mut [u64],
+}
+
+/// Recombines CRT residues `x1 (mod odd)` and `x2 (mod 2^pow2_bits)` for `pow2_bits > 64`.
+fn crt_recombine_multi(
+    odd: &[u64],
+    x1: &[u64],
+    x2: &[u64],
+    pow2_bits: usize,
+    out: &mut [u64],
+    work: &mut CrtWork<'_>,
+) -> usize {
+    let n = out.len();
+    let pow2_limbs = pow2_bits.div_ceil(64);
+    let top_bits = pow2_bits & 63;
+    let top_mask = if top_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << top_bits) - 1
+    };
+
+    inv_mod_pow2_limbs(
+        odd,
+        pow2_limbs,
+        &mut work.odd_inv[..pow2_limbs],
+        work.inv_scratch,
+    );
+
+    let mut borrow = 0u64;
+    for idx in 0..pow2_limbs {
+        let x1_i = if idx < x1.len() { x1[idx] } else { 0 };
+        let (d1, b1) = x2[idx].overflowing_sub(x1_i);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        work.diff[idx] = d2;
+        borrow = u64::from(b1) + u64::from(b2);
+    }
+    work.diff[pow2_limbs - 1] &= top_mask;
+
+    low_mul(
+        &mut work.crt_coeff[..pow2_limbs],
+        &work.diff[..pow2_limbs],
+        &work.odd_inv[..pow2_limbs],
+        pow2_limbs,
+    );
+    work.crt_coeff[pow2_limbs - 1] &= top_mask;
+    let crt_len = trim_limbs(&work.crt_coeff[..pow2_limbs]);
+
+    out.fill(0);
+    if crt_len > 0 {
+        low_mul(out, odd, &work.crt_coeff[..crt_len], n);
+    }
+    if !x1.is_empty() {
+        let carry = add_same_len(&mut out[..x1.len()], x1);
+        if x1.len() < n {
+            propagate_carry(&mut out[x1.len()..n], carry);
+        }
+    }
+    trim_limbs(out)
+}
+
+/// Fixed 4-limb fast path for `<= 32`-byte bases and moduli.
 fn modexp_u256(b_bytes: &[u8], exp: &[u8], m_bytes: &[u8], b_len: usize, m_len: usize) -> Vec<u8> {
     let mut m_arr = [0u64; 4];
     let mut b_arr = [0u64; 4];
@@ -4105,92 +3234,39 @@ fn modexp_u256(b_bytes: &[u8], exp: &[u8], m_bytes: &[u8], b_len: usize, m_len: 
     let mut x1 = [0u64; 4];
     let x1_len = modexp_odd_dispatch(&b_odd[..odd_len], exp, &odd[..odd_len], &mut x1[..odd_len]);
 
-    if pow2_bits == 1 {
-        out[..x1_len].copy_from_slice(&x1[..x1_len]);
-        let x2 = b_arr[0] & 1;
-        if (out[0] & 1) != x2 {
-            let carry = add_same_len(&mut out[..odd_len], &odd[..odd_len]);
-            if odd_len < m_len {
-                out[odd_len] = carry;
-            }
-        }
-        return limbs_to_be_bytes(&out[..m_len]);
-    }
-
-    if pow2_bits <= 64 {
-        let x2_word = pow_mod_pow2_u64_fast(b_arr[0], exp, pow2_bits);
-        let mask = if pow2_bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << pow2_bits) - 1
-        };
-        let odd_inv = inv_mod_2_64(odd[0]);
-        let crt_coeff = x2_word.wrapping_sub(x1[0]).wrapping_mul(odd_inv) & mask;
-        out[..x1_len].copy_from_slice(&x1[..x1_len]);
-        if crt_coeff != 0 {
-            let carry = addmul_1(&mut out[..odd_len], &odd[..odd_len], crt_coeff);
-            if odd_len < m_len {
-                propagate_carry(&mut out[odd_len..m_len], carry);
-            }
-        }
-        return limbs_to_be_bytes(&out[..m_len]);
-    }
-
-    let pow2_limbs = pow2_bits.div_ceil(64);
-    let top_bits = pow2_bits & 63;
-    let top_mask = if top_bits == 0 {
-        u64::MAX
-    } else {
-        (1u64 << top_bits) - 1
-    };
-    let mut x2 = [0u64; 4];
-    modexp_pow2_stack(&b_arr[..rb_len], exp, pow2_bits, &mut x2[..pow2_limbs]);
-
-    let mut odd_inv = [0u64; 4];
-    let mut inv_scratch = [0u64; 8];
-    inv_mod_pow2_limbs(
-        &odd[..odd_len],
-        pow2_limbs,
-        &mut odd_inv[..pow2_limbs],
-        &mut inv_scratch,
-    );
-
-    let mut diff = [0u64; 4];
-    let mut borrow = 0u64;
-    for idx in 0..pow2_limbs {
-        let x1_i = if idx < x1_len { x1[idx] } else { 0 };
-        let (d1, b1) = x2[idx].overflowing_sub(x1_i);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        diff[idx] = d2;
-        borrow = u64::from(b1) + u64::from(b2);
-    }
-    diff[pow2_limbs - 1] &= top_mask;
-
-    let mut crt_coeff = [0u64; 4];
-    low_mul(
-        &mut crt_coeff[..pow2_limbs],
-        &diff[..pow2_limbs],
-        &odd_inv[..pow2_limbs],
-        pow2_limbs,
-    );
-    crt_coeff[pow2_limbs - 1] &= top_mask;
-    let crt_len = trim_limbs(&crt_coeff[..pow2_limbs]);
-
-    if crt_len > 0 {
-        low_mul(
-            &mut out[..m_len],
+    let out_len = if pow2_bits <= 64 {
+        crt_recombine_small(
+            b_arr[0],
+            exp,
             &odd[..odd_len],
-            &crt_coeff[..crt_len],
-            m_len,
-        );
-    }
-    if x1_len > 0 {
-        let carry = add_same_len(&mut out[..x1_len], &x1[..x1_len]);
-        if x1_len < m_len {
-            propagate_carry(&mut out[x1_len..m_len], carry);
-        }
-    }
-    limbs_to_be_bytes(&out[..m_len])
+            &x1[..x1_len],
+            pow2_bits,
+            &mut out[..m_len],
+        )
+    } else {
+        let pow2_limbs = pow2_bits.div_ceil(64);
+        let mut x2 = [0u64; 4];
+        modexp_pow2_stack(&b_arr[..rb_len], exp, pow2_bits, &mut x2[..pow2_limbs]);
+        let mut odd_inv = [0u64; 4];
+        let mut inv_scratch = [0u64; 8];
+        let mut diff = [0u64; 4];
+        let mut crt_coeff = [0u64; 4];
+        let mut work = CrtWork {
+            odd_inv: &mut odd_inv,
+            inv_scratch: &mut inv_scratch,
+            diff: &mut diff,
+            crt_coeff: &mut crt_coeff,
+        };
+        crt_recombine_multi(
+            &odd[..odd_len],
+            &x1[..x1_len],
+            &x2[..pow2_limbs],
+            pow2_bits,
+            &mut out[..m_len],
+            &mut work,
+        )
+    };
+    limbs_to_be_bytes(&out[..out_len])
 }
 
 fn modexp_stack_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATCH: usize>(
@@ -4293,90 +3369,38 @@ fn modexp_limbs_tier<const CAP: usize, const TWO_CAP_P1: usize, const SCRATCH: u
     let mut x1 = [0u64; CAP];
     let x1_len = modexp_odd_dispatch(&b_odd[..odd_len], exp, &odd[..odd_len], &mut x1[..odd_len]);
 
-    if pow2_bits == 1 {
-        out[..n].fill(0);
-        out[..x1_len].copy_from_slice(&x1[..x1_len]);
-        let x2 = b_red[0] & 1;
-        if (out[0] & 1) != x2 {
-            let carry = add_same_len(&mut out[..odd_len], &odd[..odd_len]);
-            if odd_len < n {
-                out[odd_len] = carry;
-            }
-        }
-        return trim_limbs(&out[..n]);
-    }
-
     if pow2_bits <= 64 {
-        let x2_word = pow_mod_pow2_u64_fast(b_red[0], exp, pow2_bits);
-        let mask = if pow2_bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << pow2_bits) - 1
-        };
-        let odd_inv = inv_mod_2_64(odd[0]);
-        let crt_coeff = x2_word.wrapping_sub(x1[0]).wrapping_mul(odd_inv) & mask;
-        out[..n].fill(0);
-        out[..x1_len].copy_from_slice(&x1[..x1_len]);
-        if crt_coeff != 0 {
-            let carry = addmul_1(&mut out[..odd_len], &odd[..odd_len], crt_coeff);
-            if odd_len < n {
-                propagate_carry(&mut out[odd_len..n], carry);
-            }
-        }
-        return trim_limbs(&out[..n]);
+        return crt_recombine_small(
+            b_red[0],
+            exp,
+            &odd[..odd_len],
+            &x1[..x1_len],
+            pow2_bits,
+            &mut out[..n],
+        );
     }
 
     let pow2_limbs = pow2_bits.div_ceil(64);
-    let top_bits = pow2_bits & 63;
-    let top_mask = if top_bits == 0 {
-        u64::MAX
-    } else {
-        (1u64 << top_bits) - 1
-    };
     let mut x2 = [0u64; CAP];
     modexp_pow2_stack(&b_red[..rb_len], exp, pow2_bits, &mut x2[..pow2_limbs]);
-
     let mut odd_inv = [0u64; CAP];
     let mut inv_scratch = [0u64; TWO_CAP_P1];
-    inv_mod_pow2_limbs(
-        &odd[..odd_len],
-        pow2_limbs,
-        &mut odd_inv[..pow2_limbs],
-        &mut inv_scratch,
-    );
-
     let mut diff = [0u64; CAP];
-    let mut borrow = 0u64;
-    for idx in 0..pow2_limbs {
-        let x1_i = if idx < x1_len { x1[idx] } else { 0 };
-        let (d1, b1) = x2[idx].overflowing_sub(x1_i);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        diff[idx] = d2;
-        borrow = u64::from(b1) + u64::from(b2);
-    }
-    diff[pow2_limbs - 1] &= top_mask;
-
     let mut crt_coeff = [0u64; CAP];
-    low_mul(
-        &mut crt_coeff[..pow2_limbs],
-        &diff[..pow2_limbs],
-        &odd_inv[..pow2_limbs],
-        pow2_limbs,
-    );
-    crt_coeff[pow2_limbs - 1] &= top_mask;
-    let crt_len = trim_limbs(&crt_coeff[..pow2_limbs]);
-
-    out[..n].fill(0);
-    if crt_len > 0 {
-        low_mul(&mut out[..n], &odd[..odd_len], &crt_coeff[..crt_len], n);
-    }
-    if x1_len > 0 {
-        let carry = add_same_len(&mut out[..x1_len], &x1[..x1_len]);
-        if x1_len < n {
-            propagate_carry(&mut out[x1_len..n], carry);
-        }
-    }
-    trim_limbs(&out[..n])
+    let mut work = CrtWork {
+        odd_inv: &mut odd_inv,
+        inv_scratch: &mut inv_scratch,
+        diff: &mut diff,
+        crt_coeff: &mut crt_coeff,
+    };
+    crt_recombine_multi(
+        &odd[..odd_len],
+        &x1[..x1_len],
+        &x2[..pow2_limbs],
+        pow2_bits,
+        &mut out[..n],
+        &mut work,
+    )
 }
 
 /// Heap-backed path for oversized inputs (`> 1024` bytes, pre-Osaka or direct API callers).
@@ -4461,139 +3485,49 @@ fn modexp_limbs_heap(base: &[u64], exp: &[u8], modulus: &[u64], out: &mut [u64])
         }
     };
 
+    if pow2_bits <= 64 {
+        return crt_recombine_small(b_red[0], exp, &odd, &x1[..x1_len], pow2_bits, &mut out[..n]);
+    }
+
     let pow2_limbs = pow2_bits.div_ceil(64);
-    let top_bits = pow2_bits & 63;
-    let top_mask = if top_bits == 0 {
-        u64::MAX
-    } else {
-        (1u64 << top_bits) - 1
-    };
     let mut x2 = vec![0u64; pow2_limbs];
     modexp_pow2_heap(&b_red[..rb_len], exp, pow2_bits, &mut x2);
-
     let mut odd_inv = vec![0u64; pow2_limbs];
     let mut inv_scratch = vec![0u64; 2 * pow2_limbs];
-    inv_mod_pow2_limbs(&odd, pow2_limbs, &mut odd_inv, &mut inv_scratch);
-
     let mut diff = vec![0u64; pow2_limbs];
-    let mut borrow = 0u64;
-    for idx in 0..pow2_limbs {
-        let x1_i = if idx < x1_len { x1[idx] } else { 0 };
-        let (d1, b1) = x2[idx].overflowing_sub(x1_i);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        diff[idx] = d2;
-        borrow = u64::from(b1) + u64::from(b2);
-    }
-    diff[pow2_limbs - 1] &= top_mask;
-
     let mut crt_coeff = vec![0u64; pow2_limbs];
-    low_mul(&mut crt_coeff, &diff, &odd_inv, pow2_limbs);
-    crt_coeff[pow2_limbs - 1] &= top_mask;
-    let crt_len = trim_limbs(&crt_coeff);
-
-    out[..n].fill(0);
-    if crt_len > 0 {
-        low_mul(&mut out[..n], &odd, &crt_coeff[..crt_len], n);
-    }
-    if x1_len > 0 {
-        let carry = add_same_len(&mut out[..x1_len], &x1[..x1_len]);
-        if x1_len < n {
-            propagate_carry(&mut out[x1_len..n], carry);
-        }
-    }
-    trim_limbs(&out[..n])
+    let mut work = CrtWork {
+        odd_inv: &mut odd_inv,
+        inv_scratch: &mut inv_scratch,
+        diff: &mut diff,
+        crt_coeff: &mut crt_coeff,
+    };
+    crt_recombine_multi(
+        &odd,
+        &x1[..x1_len],
+        &x2,
+        pow2_bits,
+        &mut out[..n],
+        &mut work,
+    )
 }
 
 fn modexp_small_exp_heap(base: &[u64], exp_val: u64, m: &[u64], out: &mut [u64]) -> usize {
     let n = m.len();
     let tz_limbs = m.iter().take_while(|&&x| x == 0).count();
-    let m_eff = &m[tz_limbs..];
-    let ne = m_eff.len();
-    let shift = m_eff[ne - 1].leading_zeros();
-    let mut m_norm = vec![0u64; ne];
-    let _ = shl_limbs(m_eff, &mut m_norm, shift);
-    let recip = reciprocal_word(m_norm[ne - 1]);
-    let v_top_storage;
-    let v_top = if ne >= 6 {
-        let m_top: [u64; 5] = [
-            m_norm[ne - 5],
-            m_norm[ne - 4],
-            m_norm[ne - 3],
-            m_norm[ne - 2],
-            m_norm[ne - 1],
-        ];
-        v_top_storage = compute_top_recip_5(&m_top, recip);
-        Some(&v_top_storage)
-    } else {
-        None
-    };
-    let mut u_norm = vec![0u64; 2 * n + 1];
     let mut acc = vec![0u64; n];
     let mut prod = vec![0u64; 2 * n];
     let mut k_scratch = vec![0u64; 4 * n + 128];
-
-    let b_len = trim_limbs(base);
-    acc[..b_len].copy_from_slice(&base[..b_len]);
-    let mut acc_len = b_len;
-    let bit_len = 64 - exp_val.leading_zeros();
-    for bit in (0..bit_len - 1).rev() {
-        let sq_len = 2 * acc_len;
-        karatsuba_sq(&mut prod[..sq_len], &acc[..acc_len], &mut k_scratch);
-        let u_len = trim_limbs(&prod[..sq_len]);
-        if u_len > n || (u_len == n && cmp_same_len(&prod[..n], m) != Ordering::Less) {
-            rem_normalized_core(
-                &mut prod[tz_limbs..u_len],
-                u_len - tz_limbs,
-                &m_norm,
-                shift,
-                recip,
-                v_top,
-                &mut u_norm,
-            );
-        }
-        acc_len = trim_limbs(&prod[..sq_len.min(n)]);
-        acc.fill(0);
-        acc[..acc_len].copy_from_slice(&prod[..acc_len]);
-        if acc_len == 0 {
-            out[..n].fill(0);
-            return 0;
-        }
-        if (exp_val >> bit) & 1 == 1 {
-            let mul_len = acc_len + b_len;
-            if acc_len == b_len {
-                karatsuba_mul(
-                    &mut prod[..mul_len],
-                    &acc[..acc_len],
-                    &base[..b_len],
-                    &mut k_scratch,
-                );
-            } else {
-                schoolbook_mul(&mut prod[..mul_len], &acc[..acc_len], &base[..b_len]);
-            }
-            let u_len = trim_limbs(&prod[..mul_len]);
-            if u_len > n || (u_len == n && cmp_same_len(&prod[..n], m) != Ordering::Less) {
-                rem_normalized_core(
-                    &mut prod[tz_limbs..u_len],
-                    u_len - tz_limbs,
-                    &m_norm,
-                    shift,
-                    recip,
-                    v_top,
-                    &mut u_norm,
-                );
-            }
-            acc_len = trim_limbs(&prod[..mul_len.min(n)]);
-            acc.fill(0);
-            acc[..acc_len].copy_from_slice(&prod[..acc_len]);
-            if acc_len == 0 {
-                out[..n].fill(0);
-                return 0;
-            }
-        }
-    }
-    out[..n].fill(0);
-    out[..acc_len].copy_from_slice(&acc[..acc_len]);
-    acc_len
+    let mut m_norm = vec![0u64; n - tz_limbs];
+    let mut u_norm = vec![0u64; 2 * n + 1];
+    let mut work = SmallExpWork {
+        acc: &mut acc,
+        prod: &mut prod,
+        k_scratch: &mut k_scratch,
+        m_norm: &mut m_norm,
+        u_norm: &mut u_norm,
+    };
+    modexp_small_exp_core(base, exp_val, m, out, &mut work)
 }
 
 fn modexp_odd_heap(base: &[u64], exp: &[u8], m: &[u64], out: &mut [u64]) {
@@ -4606,104 +3540,22 @@ fn modexp_odd_heap(base: &[u64], exp: &[u8], m: &[u64], out: &mut [u64]) {
         let mut u_norm = vec![0u64; 2 * n + 1];
         rem_in_place(&mut prod[..2 * n], m, &mut m_norm, &mut u_norm);
     }
-    let a_bar = prod[..n].to_vec();
-    let total_bits = exp_bit_len(exp);
-    let w = sliding_window_width(total_bits, 4);
-
+    let w = sliding_window_width(exp_bit_len(exp), 4);
     let mut table = vec![0u64; (1usize << (w - 1)) * n];
-    table[..n].copy_from_slice(&a_bar);
-    let mut filled = 0usize;
+    table[..n].copy_from_slice(&prod[..n]);
     let mut a2 = vec![0u64; n];
-    let mut k_scratch = vec![0u64; 4 * n + 128];
-
-    let ensure = |idx: usize,
-                  filled: &mut usize,
-                  a2: &mut [u64],
-                  table: &mut [u64],
-                  prod: &mut [u64],
-                  k_scratch: &mut [u64]| {
-        if idx > *filled {
-            if *filled == 0 {
-                karatsuba_sq(&mut prod[..2 * n], &table[..n], k_scratch);
-                prod[2 * n] = 0;
-                mont_redc_2(prod, m, n_prime_2, a2);
-            }
-            for k in (*filled + 1)..=idx {
-                let (prev_part, next_part) = table.split_at_mut(k * n);
-                karatsuba_mul(
-                    &mut prod[..2 * n],
-                    &prev_part[(k - 1) * n..k * n],
-                    a2,
-                    k_scratch,
-                );
-                prod[2 * n] = 0;
-                mont_redc_2(prod, m, n_prime_2, &mut next_part[..n]);
-            }
-            *filled = idx;
-        }
-    };
-
     let mut acc = vec![0u64; n];
     let mut tmp = vec![0u64; n];
-    let mut rem = total_bits;
-    let len0 = w.min(rem);
-    let val0 = read_exp_bits(exp, rem - len0, len0);
-    let tz0 = val0.trailing_zeros() as usize;
-    let idx0 = (val0 >> tz0) >> 1;
-    ensure(
-        idx0,
-        &mut filled,
-        &mut a2,
-        &mut table,
-        &mut prod,
-        &mut k_scratch,
-    );
-    acc.copy_from_slice(&table[idx0 * n..(idx0 + 1) * n]);
-    rem -= len0 - tz0;
-
-    while rem > 0 {
-        if exp_bit_at(exp, rem - 1) == 0 {
-            karatsuba_sq(&mut prod[..2 * n], &acc, &mut k_scratch);
-            prod[2 * n] = 0;
-            mont_redc_2(&mut prod, m, n_prime_2, &mut tmp);
-            acc.copy_from_slice(&tmp);
-            rem -= 1;
-        } else {
-            let len = w.min(rem);
-            let val = read_exp_bits(exp, rem - len, len);
-            let tz = val.trailing_zeros() as usize;
-            let used = len - tz;
-            for _ in 0..used {
-                karatsuba_sq(&mut prod[..2 * n], &acc, &mut k_scratch);
-                prod[2 * n] = 0;
-                mont_redc_2(&mut prod, m, n_prime_2, &mut tmp);
-                acc.copy_from_slice(&tmp);
-            }
-            let idx = (val >> tz) >> 1;
-            ensure(
-                idx,
-                &mut filled,
-                &mut a2,
-                &mut table,
-                &mut prod,
-                &mut k_scratch,
-            );
-            karatsuba_mul(
-                &mut prod[..2 * n],
-                &acc,
-                &table[idx * n..(idx + 1) * n],
-                &mut k_scratch,
-            );
-            prod[2 * n] = 0;
-            mont_redc_2(&mut prod, m, n_prime_2, &mut tmp);
-            acc.copy_from_slice(&tmp);
-            rem -= used;
-        }
-    }
-
-    prod[..n].copy_from_slice(&acc);
-    prod[n..=(2 * n)].fill(0);
-    mont_redc_2(&mut prod, m, n_prime_2, out);
+    let mut k_scratch = vec![0u64; 4 * n + 128];
+    let mut work = OddWork {
+        table: &mut table,
+        a2: &mut a2,
+        acc: &mut acc,
+        tmp: &mut tmp,
+        prod: &mut prod,
+        k_scratch: &mut k_scratch,
+    };
+    modexp_odd_core(exp, m, n_prime_2, w, out, &mut work);
 }
 
 fn modexp_pow2_heap(base: &[u64], exp: &[u8], k: usize, out: &mut [u64]) {
@@ -4726,34 +3578,11 @@ fn modexp_pow2_heap(base: &[u64], exp: &[u8], k: usize, out: &mut [u64]) {
         out[0] = b[0] & 1;
         return;
     }
-    if b[0] & 1 == 0 {
-        let b_len = trim_limbs(&b);
-        if b_len == 0 {
-            return;
-        }
-        let tz_limbs = b[..b_len].iter().take_while(|&&x| x == 0).count();
-        let tz_bits = tz_limbs * 64 + b[tz_limbs].trailing_zeros() as usize;
-        if exp_ge_usize(exp, k.div_ceil(tz_bits)) {
-            return;
-        }
-    }
 
-    let mut eff_exp_vec = Vec::new();
-    let eff_exp: &[u8] = if b[0] & 1 == 1 {
-        let keep_bits = if k == 2 { 1 } else { k - 2 };
-        let keep_bytes = keep_bits.div_ceil(8);
-        if exp.len() >= keep_bytes {
-            eff_exp_vec.extend_from_slice(&exp[exp.len() - keep_bytes..]);
-            let rem_bits = keep_bits & 7;
-            if rem_bits != 0 {
-                eff_exp_vec[0] &= (1u8 << rem_bits) - 1;
-            }
-            strip_leading_zeros(&eff_exp_vec)
-        } else {
-            exp
-        }
-    } else {
-        exp
+    let keep_bytes = if k == 2 { 1 } else { (k - 2).div_ceil(8) };
+    let mut eff_exp_buf = vec![0u8; keep_bytes];
+    let Some(eff_exp) = pow2_reduce_exp(&b, exp, k, &mut eff_exp_buf) else {
+        return;
     };
     if eff_exp.is_empty() {
         out[0] = 1;
@@ -4764,65 +3593,18 @@ fn modexp_pow2_heap(base: &[u64], exp: &[u8], k: usize, out: &mut [u64]) {
         return;
     }
 
-    let total_bits = exp_bit_len(eff_exp);
-    let w = sliding_window_width(total_bits, 4);
+    let w = sliding_window_width(exp_bit_len(eff_exp), 4);
     let mut table = vec![0u64; (1usize << (w - 1)) * s];
-    table[..s].copy_from_slice(&b);
-    let mut filled = 0usize;
     let mut b2 = vec![0u64; s];
-    let ensure = |idx: usize, filled: &mut usize, b2: &mut [u64], table: &mut [u64]| {
-        if idx > *filled {
-            if *filled == 0 {
-                low_mul(b2, &table[..s], &table[..s], s);
-            }
-            for step in (*filled + 1)..=idx {
-                let (prev_part, next_part) = table.split_at_mut(step * s);
-                low_mul(
-                    &mut next_part[..s],
-                    &prev_part[(step - 1) * s..step * s],
-                    b2,
-                    s,
-                );
-            }
-            *filled = idx;
-        }
-    };
-
     let mut acc = vec![0u64; s];
     let mut tmp = vec![0u64; s];
-    let mut rem = total_bits;
-    let len0 = w.min(rem);
-    let val0 = read_exp_bits(eff_exp, rem - len0, len0);
-    let tz0 = val0.trailing_zeros() as usize;
-    let idx0 = (val0 >> tz0) >> 1;
-    ensure(idx0, &mut filled, &mut b2, &mut table);
-    acc.copy_from_slice(&table[idx0 * s..(idx0 + 1) * s]);
-    rem -= len0 - tz0;
-
-    while rem > 0 {
-        if exp_bit_at(eff_exp, rem - 1) == 0 {
-            low_mul(&mut tmp, &acc, &acc, s);
-            acc.copy_from_slice(&tmp);
-            rem -= 1;
-        } else {
-            let len = w.min(rem);
-            let val = read_exp_bits(eff_exp, rem - len, len);
-            let tz = val.trailing_zeros() as usize;
-            let used = len - tz;
-            for _ in 0..used {
-                low_mul(&mut tmp, &acc, &acc, s);
-                acc.copy_from_slice(&tmp);
-            }
-            let idx = (val >> tz) >> 1;
-            ensure(idx, &mut filled, &mut b2, &mut table);
-            low_mul(&mut tmp, &acc, &table[idx * s..(idx + 1) * s], s);
-            acc.copy_from_slice(&tmp);
-            rem -= used;
-        }
-    }
-
-    acc[s - 1] &= top_mask;
-    out.copy_from_slice(&acc);
+    let mut work = Pow2Work {
+        table: &mut table,
+        b2: &mut b2,
+        acc: &mut acc,
+        tmp: &mut tmp,
+    };
+    modexp_pow2_window_core(&b, eff_exp, top_mask, w, out, &mut work);
 }
 
 #[cfg(test)]

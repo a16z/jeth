@@ -1,9 +1,12 @@
+extern crate std;
+
 use alloc::vec;
 use alloc::vec::Vec;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use super::{
-    compute_top_recip_5, div_2by1, estimate_q4, inv_mod_pow2_limbs, low_mul, modexp,
-    reciprocal_word, rem_4by4,
+    compute_top_recip_5, div_2by1, estimate_q4, inv_mod_2_64, inv_mod_pow2_limbs,
+    limbs_to_be_bytes, low_mul, modexp, mont_exec_4, reciprocal_word, to_mont_4, MontSchedule4,
 };
 
 struct SplitMix64(u64);
@@ -44,9 +47,9 @@ fn canonical_be(bytes: &[u8]) -> &[u8] {
 fn assert_matches_aurora(base: &[u8], exp: &[u8], modulus: &[u8], label: &str) {
     let expected = aurora_engine_modexp::modexp(base, exp, modulus);
     let actual = modexp(base, exp, modulus);
-    // aurora-engine-modexp 1.2.0 occasionally leaves untrimmed leading zero bytes in
-    // `MPNat::to_big_endian()`; EVM precompile left-pads to `modulus.len()`, so both
-    // canonical values and padded precompile outputs must match.
+    // `aurora-engine-modexp` (1.3.0 in this workspace, 1.2.0 in `crates/rv64-guest`)
+    // can leave leading zero bytes in `MPNat::to_big_endian()`; compare canonical
+    // big-endian bytes only.
     assert_eq!(
         actual.as_slice(),
         canonical_be(&expected),
@@ -164,7 +167,7 @@ fn exponents_and_length_classes_match_aurora() {
         let base_wider = rng.fill_bytes((ml + 17).min(1024));
 
         for &(e, elabel) in exponents {
-            // Skip exp=2^256-1 on 715B/1024B in host debug test to keep runtime fast; covered below on 32B/256B.
+            // Skip the dense 32-byte exponent when `ml > 256` to keep host test runtime bounded.
             if e.len() == 32 && ml > 256 {
                 continue;
             }
@@ -190,7 +193,6 @@ fn exponents_and_length_classes_match_aurora() {
         assert_matches_aurora(&base, &exp_1024, &even_m, "exp=1024B even");
     }
 
-    // Exact zkevm_worst_case shape: m = 2^256 - 2, exp = 2^256 - 1.
     let mut m_zkevm = [0xffu8; 32];
     m_zkevm[31] = 0xfe;
     let b_zkevm = rng.fill_bytes(32);
@@ -201,15 +203,20 @@ fn exponents_and_length_classes_match_aurora() {
         "zkevm_worst_case shape",
     );
 
-    // 4-limb Walter (m[3] < 2^62) vs full-range (m[3] >= 2^62) boundary moduli with short,
-    // medium (u64/u128), and multi-chunk (1024B) exponents.
-    for &(top_byte, label) in &[
-        (0x3fu8, "walter max boundary"),
-        (0x40u8, "full-range min boundary"),
-        (0xffu8, "full-range max boundary"),
+    // 4-limb odd moduli across the `2^254` split (`m[3] < 2^62` vs `>= 2^62`, dispatched to
+    // Walter vs full executors on RV64; host runs the Rust executor) with short, medium, and
+    // multi-chunk exponents.
+    let mut m_walter_max = [0xffu8; 32];
+    m_walter_max[0] = 0x3f;
+    let mut m_full_min = [0u8; 32];
+    m_full_min[0] = 0x40;
+    m_full_min[31] = 0x01;
+    let m_full_max = [0xffu8; 32];
+    for &(m, label) in &[
+        (m_walter_max, "m = 2^254 - 1"),
+        (m_full_min, "m = 2^254 + 1"),
+        (m_full_max, "m = 2^256 - 1"),
     ] {
-        let mut m = [0xffu8; 32];
-        m[0] = top_byte;
         let b = rng.fill_bytes(32);
         for &(e, elabel) in &[
             (&[0x11u8][..], "exp=17"),
@@ -222,13 +229,48 @@ fn exponents_and_length_classes_match_aurora() {
         }
     }
 
-    // Block Knuth D corner case: top 5 limbs of dividend equal top 5 limbs of modulus (triggers q_block clamp + add-back).
+    // Block Knuth D corner cases: quotient-block clamp (top 5 limbs equal) and add-back
+    // (`m = B^8/2 + 2*B^3 - 1`, `b = 3*B^8*m/4 - 1`, `e = 1`, where first `estimate_q4` is one high).
     let mut m_clamp = vec![0xffu8; 64];
     m_clamp[40] = 0x80;
     let mut b_clamp = m_clamp.clone();
     b_clamp[63] = 0xfe;
     assert_matches_aurora(&b_clamp, &[2], &m_clamp, "block division clamp");
-    assert_matches_aurora(&b_clamp, &[3], &m_clamp, "block division cube");
+
+    let limbs_to_be = |limbs: &[u64]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(limbs.len() * 8);
+        for &limb in limbs.iter().rev() {
+            out.extend_from_slice(&limb.to_be_bytes());
+        }
+        out
+    };
+    let m_addback = limbs_to_be(&[u64::MAX, u64::MAX, u64::MAX, 1, 0, 0, 0, 1u64 << 63]);
+    let b_addback = limbs_to_be(&[
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        0x3fff_ffff_ffff_ffff,
+        u64::MAX,
+        u64::MAX,
+        0x7fff_ffff_ffff_ffff,
+        1,
+        0,
+        0,
+        0,
+        0x6000_0000_0000_0000,
+    ]);
+    let mut expected_addback = m_addback.clone();
+    *expected_addback.last_mut().unwrap() -= 1;
+    assert_eq!(
+        modexp(&b_addback, &[1], &m_addback),
+        expected_addback,
+        "block division add-back expected m - 1"
+    );
+    assert_matches_aurora(&b_addback, &[1], &m_addback, "block division add-back");
 }
 
 // keep: (contract) Exercises the heap fallback for oversized (> 1024-byte) bases and moduli including 1-limb modulus with oversized base.
@@ -387,7 +429,7 @@ fn division_and_inverse_boundary_invariants() {
     }
 
     // 5-limb top reciprocal exact identity: (B^5 + v) * m_top <= B^10 - 1 < (B^5 + v + 1) * m_top,
-    // plus `estimate_q4` monotonicity and `rem_4by4` exact reduction on boundary quotients.
+    // plus `estimate_q4` boundary values and `rem_4by4` reduction via `exp = 1`.
     let m_top_cases: &[[u64; 5]] = &[
         [0, 0, 0, 0, 1u64 << 63],
         [1, 0, 0, 0, 1u64 << 63],
@@ -470,8 +512,6 @@ fn division_and_inverse_boundary_invariants() {
             [0xffff, 0xeeee, 0xdddd, 0xffff_ffff_ffff_ffff],
         ),
     ] {
-        let mut got = u;
-        rem_4by4(&mut got, &m);
         let to_be = |limbs: [u64; 4]| {
             let mut out = [0u8; 32];
             for i in 0..4 {
@@ -480,8 +520,61 @@ fn division_and_inverse_boundary_invariants() {
             out
         };
         assert_matches_aurora(&to_be(u), &[1], &to_be(m), "rem_4by4 via exp=1");
-        let got_be = to_be(got);
-        let exp_be = aurora_engine_modexp::modexp(&to_be(u), &[1], &to_be(m));
-        assert_eq!(canonical_be(&got_be), canonical_be(&exp_be));
     }
+}
+
+// keep: (soundness) Verifies mont_exec_4 enforces the table write bound in release builds before mutating state and accepts max_idx = 15.
+#[test]
+fn mont_exec_4_table_bound_rejects_overflow_and_allows_max_slot() {
+    let modulus = [
+        0x1234_5678_9abc_def1u64,
+        0x0fed_cba9_8765_4321,
+        0x5555_aaaa_3333_cccc,
+        0x2000_0000_0000_0001,
+    ];
+    let base = [
+        0x0102_0304_0506_0708u64,
+        0x1112_1314_1516_1718,
+        0x2122_2324_2526_2728,
+        0x1000_0000_0000_0001,
+    ];
+    let n_prime = inv_mod_2_64(modulus[0]).wrapping_neg();
+    let a_bar = to_mont_4(&base, &modulus);
+
+    let sentinel_acc = [0xdead_beef_cafe_babeu64; 4];
+    let mut sentinel_table = [[0xa5a5_5a5a_0123_4567u64; 4]; 16];
+    sentinel_table[0] = a_bar;
+
+    let mut acc = sentinel_acc;
+    let mut table = sentinel_table;
+    let bad_sched = MontSchedule4 {
+        max_idx: 16,
+        first_idx: 0,
+        steps: &[],
+        do_from: false,
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        mont_exec_4(&mut acc, &mut table, &bad_sched, &modulus, n_prime);
+    }));
+    assert!(res.is_err(), "mont_exec_4 must reject max_idx == 16");
+    assert_eq!(acc, sentinel_acc, "acc mutated before table bound check");
+    assert_eq!(
+        table, sentinel_table,
+        "table mutated before table bound check"
+    );
+
+    let ok_sched = MontSchedule4 {
+        max_idx: 15,
+        first_idx: 15,
+        steps: &[],
+        do_from: true,
+    };
+    mont_exec_4(&mut acc, &mut table, &ok_sched, &modulus, n_prime);
+    let actual = limbs_to_be_bytes(&acc);
+    let expected = aurora_engine_modexp::modexp(
+        &limbs_to_be_bytes(&base),
+        &[31],
+        &limbs_to_be_bytes(&modulus),
+    );
+    assert_eq!(actual.as_slice(), canonical_be(&expected));
 }

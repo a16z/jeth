@@ -1,8 +1,9 @@
 //! The guest's REVM and Alloy crypto provider. Every build checks KZG point
-//! evaluation in [`kzg`] and runs the EIP-2537 BLS12-381 precompiles in
-//! [`bls12_381`]. With the `xbigint` feature, secp256k1, P-256 and BN254 run
-//! on the Xbigint instructions; otherwise secp256k1 runs on libsecp256k1 and
-//! the rest on REVM's defaults.
+//! evaluation in [`kzg`], runs the EIP-2537 BLS12-381 precompiles in
+//! [`bls12_381`], runs BLAKE2F in [`blake2f`], and runs MODEXP in
+//! [`jeth_core::modexp`]. With the `xbigint` feature, secp256k1, P-256 and
+//! BN254 run on the Xbigint instructions; otherwise secp256k1 runs on
+//! libsecp256k1 and the rest on REVM's defaults.
 
 #[cfg(target_arch = "riscv64")]
 use alloc::sync::Arc;
