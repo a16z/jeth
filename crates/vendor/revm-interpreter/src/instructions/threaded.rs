@@ -600,8 +600,8 @@ unsafe fn write_u64_word(dst: *mut U256, low: u64) {
 }
 
 #[inline(always)]
-unsafe fn flush_stack_top<W: InterpreterTypes>(stack: &mut W::Stack, sp: *mut U256) {
-    if let Some(stack_w) = W::Stack::stack_witness() {
+unsafe fn flush_stack_top<S: StackTr>(stack: &mut S, sp: *mut U256) {
+    if let Some(stack_w) = S::stack_witness() {
         stack_w.as_mut(stack).set_raw_top(sp);
     }
 }
@@ -4723,14 +4723,14 @@ mod tests {
         let value = U256::from_be_bytes::<32>(core::array::from_fn(|i| (i as u8) * 13 + 7));
         let value_bytes = value.to_be_bytes::<32>();
         let offset = U256::from(704u64);
-        let code = [MSTORE, STOP];
+        const CODE: &[u8] = &[MSTORE, STOP];
         let table = instruction_table::<EthInterpreter, DummyHost>();
 
         // 23rd word (704..736): expansion cost 3*23 + 23^2/512 = 70 plus 3 static = 73 gas.
         let run_case = |gas: u64, mem: SharedMemory, use_threaded: bool| {
             let mut interp = Interpreter::<EthInterpreter>::new(
                 mem,
-                ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&code))),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(CODE))),
                 InputsImpl::default(),
                 false,
                 SpecId::OSAKA,
@@ -4903,13 +4903,13 @@ mod tests {
                 self.0.push(value)
             }
             fn push_slice(&mut self, slice: &[u8]) -> bool {
-                self.0.push_slice(slice)
+                <crate::Stack as StackTr>::push_slice(&mut self.0, slice)
             }
             fn popn<const N: usize>(&mut self) -> Option<[U256; N]> {
-                self.0.popn::<N>()
+                <crate::Stack as StackTr>::popn::<N>(&mut self.0)
             }
             fn popn_top<const POPN: usize>(&mut self) -> Option<([U256; POPN], &mut U256)> {
-                self.0.popn_top::<POPN>()
+                <crate::Stack as StackTr>::popn_top::<POPN>(&mut self.0)
             }
             fn exchange(&mut self, n: usize, m: usize) -> bool {
                 self.0.exchange(n, m)

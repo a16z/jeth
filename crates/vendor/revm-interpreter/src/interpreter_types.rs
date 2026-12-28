@@ -64,10 +64,16 @@ pub trait Jumps {
 
 /// Zero-sized type-equality witness guaranteeing `A` and `B` are the same type.
 ///
-/// Only constructible via the crate-private [`Self::REFL`], so external safe trait
+/// Only constructible via the crate-private `Self::REFL`, so external safe trait
 /// implementations can never forge a witness for a concrete type.
 #[doc(hidden)]
 pub struct TypeWitness<A, B>(core::marker::PhantomData<(*mut A, *mut B)>);
+
+impl<A, B> core::fmt::Debug for TypeWitness<A, B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TypeWitness")
+    }
+}
 
 impl<A, B> Clone for TypeWitness<A, B> {
     #[inline(always)]
