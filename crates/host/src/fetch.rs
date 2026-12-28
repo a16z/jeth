@@ -75,21 +75,32 @@ pub fn run(
         signers,
         witness,
     };
+    let mainnet = jeth_core::mainnet_spec();
     let kzg_witnesses = jeth_core::advice::kzg_witnesses::compute_for_block(
         &input.block,
         &input.signers,
         &input.witness,
     )
     .context("computing KZG pairing witnesses")?;
+    let div_hints = jeth_core::advice::div_hints::compute_for_block(
+        &input.block,
+        &input.signers,
+        &input.witness,
+        &mainnet,
+    )
+    .context("computing division hints")?;
     let (library_id, coverage) =
         crate::library::filter_witness(&mut input.witness, library_manifest)?;
-    let input_bytes = jeth_core::container::ContainerWriter::write_with_kzg_witnesses(
+    let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         &raw,
         &input.signers,
         &input.witness,
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
-        &kzg_witnesses,
+        jeth_core::container::BlockHints {
+            kzg_witnesses: &kzg_witnesses,
+            div_hints: &div_hints,
+        },
     )
     .map_err(anyhow::Error::msg)?;
 

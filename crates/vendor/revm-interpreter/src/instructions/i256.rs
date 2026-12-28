@@ -101,7 +101,17 @@ pub fn i256_div(mut first: U256, mut second: U256) -> U256 {
     }
 
     // Necessary overflow checks are done above, perform the division
-    let mut d = first / second;
+    let mut d = {
+        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+        {
+            super::arithmetic::div_word(first, &mut second);
+            second
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+        {
+            first / second
+        }
+    };
 
     // Set sign bit to zero
     u256_remove_sign(&mut d);
@@ -130,7 +140,17 @@ pub fn i256_mod(mut first: U256, mut second: U256) -> U256 {
         return U256::ZERO;
     }
 
-    let mut r = first % second;
+    let mut r = {
+        #[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+        {
+            super::arithmetic::rem_word(&first, &mut second);
+            second
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+        {
+            first % second
+        }
+    };
 
     // Set sign bit to zero
     u256_remove_sign(&mut r);
