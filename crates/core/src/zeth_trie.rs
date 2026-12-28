@@ -445,18 +445,9 @@ fn decode_trie_account_fast_inner(bytes: &[u8]) -> Option<TrieAccount> {
     })
 }
 
-#[cold]
-#[inline(never)]
-fn decode_trie_account_slow(bytes: &[u8]) -> alloy_rlp::Result<TrieAccount> {
-    alloy_rlp::decode_exact(bytes)
-}
-
 #[inline]
 fn decode_trie_account_fast(bytes: &[u8]) -> alloy_rlp::Result<TrieAccount> {
-    match decode_trie_account_fast_inner(bytes) {
-        Some(acct) => Ok(acct),
-        None => decode_trie_account_slow(bytes),
-    }
+    decode_trie_account_fast_inner(bytes).ok_or(alloy_rlp::Error::Custom("invalid account rlp"))
 }
 
 #[inline]
@@ -1727,18 +1718,39 @@ mod tests {
             storage_root: EMPTY_ROOT_HASH,
             code_hash: KECCAK256_EMPTY,
         });
+        let with_nonce = |nonce_bytes: &[u8]| {
+            let mut out = Vec::with_capacity(valid.len() - 1 + nonce_bytes.len());
+            out.push(0xf8);
+            out.push((valid.len() - 3 + nonce_bytes.len()) as u8);
+            out.extend_from_slice(nonce_bytes);
+            out.extend_from_slice(&valid[3..]);
+            out
+        };
         let mut non_canon_nonce = valid.clone();
         non_canon_nonce[2] = 0x00;
+        let non_canon_short_nonce = with_nonce(&[0x81, 0x01]);
+        let leading_zero_nonce = with_nonce(&[0x82, 0x00, 0x80]);
+        let overlong_nonce = with_nonce(&[0x89, 0x01, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut non_canon_bal = valid.clone();
         non_canon_bal[3] = 0x00;
-        let mut bad_tag = valid.clone();
-        bad_tag[4] = 0x9f;
+        let mut bad_storage_tag = valid.clone();
+        bad_storage_tag[4] = 0x9f;
+        let mut bad_code_tag = valid.clone();
+        bad_code_tag[valid.len() - 33] = 0x9f;
         let mut trailing = valid.clone();
         trailing.push(0x00);
-        for bad in [&non_canon_nonce, &non_canon_bal, &bad_tag, &trailing] {
-            let expected = alloy_rlp::decode_exact::<TrieAccount>(bad);
-            assert!(expected.is_err());
-            assert_eq!(decode_trie_account_fast(bad), expected);
+        for bad in [
+            &non_canon_nonce,
+            &non_canon_short_nonce,
+            &leading_zero_nonce,
+            &overlong_nonce,
+            &non_canon_bal,
+            &bad_storage_tag,
+            &bad_code_tag,
+            &trailing,
+        ] {
+            assert!(alloy_rlp::decode_exact::<TrieAccount>(bad).is_err());
+            assert!(decode_trie_account_fast(bad).is_err());
         }
     }
 

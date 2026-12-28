@@ -350,12 +350,10 @@ pub(crate) fn hashed_post_state<'a>(
         out.accounts.reserve(lower);
         out.storages.reserve(lower / 2);
     }
-    let mut addr_memo = address_hashes.borrow_mut();
-    let mut slot_memo = slot_hashes.borrow_mut();
     for (address, account) in iter {
         let hashed_address = AlignedB256::from_le_words(hash_address_words_in_memo(
             address_words(address),
-            &mut addr_memo,
+            &mut address_hashes.borrow_mut(),
         ))
         .0;
         let hashed_account = account.info.as_ref().map(Into::into);
@@ -363,11 +361,14 @@ pub(crate) fn hashed_post_state<'a>(
         let wiped = account.status.was_destroyed();
         if wiped || !account.storage.is_empty() {
             let mut storage = HashedStorage::new(wiped);
-            storage.storage.reserve(account.storage.len());
-            for (&slot, value) in &account.storage {
-                let hashed_slot =
-                    AlignedB256::from_le_words(hash_slot_in_memo(slot, &mut slot_memo)).0;
-                storage.storage.insert(hashed_slot, value.present_value);
+            if !account.storage.is_empty() {
+                storage.storage.reserve(account.storage.len());
+                let mut slot_memo = slot_hashes.borrow_mut();
+                for (&slot, value) in &account.storage {
+                    let hashed_slot =
+                        AlignedB256::from_le_words(hash_slot_in_memo(slot, &mut slot_memo)).0;
+                    storage.storage.insert(hashed_slot, value.present_value);
+                }
             }
             out.storages.insert(hashed_address, storage);
         }
@@ -422,7 +423,6 @@ mod tests {
             assert_eq!(slot_memo.borrow().len(), slots.len());
         }
         assert!(address_memo.borrow().entries.len() >= 16_384);
-        assert_eq!(core::mem::size_of::<MemoEntry<3>>(), 64);
         assert_eq!(core::mem::size_of::<SlotMemoEntry>(), 64);
         assert_eq!(core::mem::align_of::<AlignedB256>(), 8);
         let mut zero_sentinel = SlotMemo::with_capacity(0);

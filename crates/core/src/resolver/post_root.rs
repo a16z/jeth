@@ -3126,6 +3126,94 @@ mod tests {
             empty_resolver.compute_post_root(None, &oversized_insert, &[0xee; 256], &mut scratch),
             Err(alloy_rlp::Error::UnexpectedLength)
         );
+
+        let k1 = pref_key(&[0x10], 1);
+        let k1_miss = pref_key(&[0x11], 3);
+        let k2 = pref_key(&[0x20], 2);
+        let k2_miss = pref_key(&[0x21], 4);
+        for val_len in [255usize, 256usize] {
+            for retain_first in [true, false] {
+                let (v1, v2) = if retain_first {
+                    (vec![0xaa; val_len], val_small.clone())
+                } else {
+                    (val_small.clone(), vec![0xaa; val_len])
+                };
+                let leaf1 = Bytes::from(rlp_list(&[
+                    rlp_str(&encode_hp(&key_nibbles_vec(&k1, 1, 64), true)),
+                    rlp_str(&v1),
+                ]));
+                let leaf2 = Bytes::from(rlp_list(&[
+                    rlp_str(&encode_hp(&key_nibbles_vec(&k2, 1, 64), true)),
+                    rlp_str(&v2),
+                ]));
+                let mut br = vec![vec![EMPTY_STRING_CODE]; 17];
+                br[1] = rlp_str(keccak256(&leaf1).as_slice());
+                br[2] = rlp_str(keccak256(&leaf2).as_slice());
+                let root_br = Bytes::from(rlp_list(&br));
+                let pre_root = keccak256(&root_br);
+                let witness = vec![root_br, leaf1, leaf2];
+                let (ordered, valid_idx) = build_bfs_trie_index(pre_root, &witness);
+
+                let updates = if retain_first {
+                    [
+                        Update {
+                            key: k1_miss,
+                            value: None,
+                        },
+                        Update {
+                            key: k2,
+                            value: Some((0, val_small_2.len() as u32)),
+                        },
+                    ]
+                } else {
+                    [
+                        Update {
+                            key: k1,
+                            value: Some((0, val_small_2.len() as u32)),
+                        },
+                        Update {
+                            key: k2_miss,
+                            value: None,
+                        },
+                    ]
+                };
+                let expected_root = if val_len < MAX_STR_ITEM_LEN {
+                    let post = if retain_first {
+                        BTreeMap::from([(k1, v1.clone()), (k2, val_small_2.clone())])
+                    } else {
+                        BTreeMap::from([(k1, val_small_2.clone()), (k2, v2.clone())])
+                    };
+                    Some(alloy_root_and_witness(&post).0)
+                } else {
+                    None
+                };
+
+                for (mode_witness, mode_idx) in
+                    [(&witness[..], None), (&ordered[..], Some(valid_idx))]
+                {
+                    let mut resolver = match mode_idx {
+                        Some(i) => WitnessResolver::new_with_index(mode_witness, i),
+                        None => WitnessResolver::new(mode_witness, None),
+                    };
+                    let AccountRoot::Resolved(root_slot) =
+                        resolver.authenticate_account_root(pre_root).unwrap()
+                    else {
+                        panic!("expected resolved root");
+                    };
+                    let got = resolver.compute_post_root(
+                        Some(root_slot),
+                        &updates,
+                        &val_small_2,
+                        &mut scratch,
+                    );
+                    if let Some(expected) = expected_root {
+                        assert_eq!(got, Ok(expected));
+                    } else {
+                        assert_eq!(got, Err(alloy_rlp::Error::UnexpectedLength));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3519,6 +3607,118 @@ mod tests {
         }];
         let mut scratch = AlignedBuf::new();
         let _ = resolver.compute_post_root(Some(root_slot), &updates, &[], &mut scratch);
+    }
+
+    #[test]
+    fn preindexed_single_child_branch_rejects_unindexed_arm_and_collapse() {
+        let k_a = pref_key(&[0x10], 1);
+        let k_b = pref_key(&[0x20], 2);
+        let nib_a = walk::key_nibble(&k_a, 0) as usize;
+        let nib_b = walk::key_nibble(&k_b, 0) as usize;
+        assert_eq!(nib_a, 1);
+        assert_eq!(nib_b, 2);
+
+        let val_a = vec![0xaa; 40];
+        let val_b = vec![0xbb; 40];
+        let initial = BTreeMap::from([(k_a, val_a.clone()), (k_b, val_b.clone())]);
+        let (pre_root, full_witness) = alloy_root_and_witness(&initial);
+        let expected_after_del_a =
+            alloy_root_and_witness(&BTreeMap::from([(k_b, val_b.clone())])).0;
+
+        let (full_ordered, full_idx) = build_bfs_trie_index(pre_root, &full_witness);
+        let mut full_resolver = WitnessResolver::new_with_index(&full_ordered, full_idx);
+        let AccountRoot::Resolved(full_root) =
+            full_resolver.authenticate_account_root(pre_root).unwrap()
+        else {
+            panic!("expected resolved root");
+        };
+        let (sa, ra) = full_resolver
+            .walk_from_slot(full_root, &k_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&full_resolver.entry(sa)[ra], val_a.as_slice());
+        let (sb, rb) = full_resolver
+            .walk_from_slot(full_root, &k_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&full_resolver.entry(sb)[rb], val_b.as_slice());
+        let del_a = [Update {
+            key: k_a,
+            value: None,
+        }];
+        let mut scratch = AlignedBuf::new();
+        assert_eq!(
+            full_resolver.compute_post_root(Some(full_root), &del_a, &[], &mut scratch),
+            Ok(expected_after_del_a)
+        );
+
+        let leaf_b_bytes = rlp_list(&[
+            rlp_str(&encode_hp(&key_nibbles_vec(&k_b, 1, 64), true)),
+            rlp_str(&val_b),
+        ]);
+        let leaf_b_hash = keccak256(&leaf_b_bytes);
+        let root_node = full_witness
+            .iter()
+            .find(|n| keccak256(n) == pre_root)
+            .cloned()
+            .unwrap();
+        let leaf_a_node = full_witness
+            .iter()
+            .find(|n| {
+                let h = keccak256(n);
+                h != pre_root && h != leaf_b_hash
+            })
+            .cloned()
+            .unwrap();
+        let pruned_witness = vec![root_node, leaf_a_node];
+        let single_idx = TrieIndex {
+            account_root_slot: 1,
+            node_meta: vec![
+                (META_KIND_BRANCH << META_KIND_SHIFT) | (1u64 << nib_a),
+                META_KIND_LEAF << META_KIND_SHIFT,
+            ],
+            edges: vec![2],
+        };
+        assert!(validate_trie_index(
+            single_idx.account_root_slot,
+            &single_idx.node_meta,
+            &single_idx.edges,
+        )
+        .is_ok());
+
+        let mut resolver = WitnessResolver::new_with_index(&pruned_witness, single_idx.clone());
+        let AccountRoot::Resolved(root_slot) =
+            resolver.authenticate_account_root(pre_root).unwrap()
+        else {
+            panic!("expected resolved root");
+        };
+        for _ in 0..2 {
+            let (slot, range) = resolver.walk_from_slot(root_slot, &k_a).unwrap().unwrap();
+            assert_eq!(&resolver.entry(slot)[range], val_a.as_slice());
+        }
+        let unindexed_read = catch_unwind(AssertUnwindSafe(|| {
+            resolver.walk_from_slot(root_slot, &k_b)
+        }));
+        assert!(
+            matches!(unindexed_read, Err(_) | Ok(Err(_))),
+            "unindexed arm must reject after single-child warm caching: {unindexed_read:?}"
+        );
+
+        let mut resolver = WitnessResolver::new_with_index(&pruned_witness, single_idx);
+        let AccountRoot::Resolved(root_slot) =
+            resolver.authenticate_account_root(pre_root).unwrap()
+        else {
+            panic!("expected resolved root");
+        };
+        let (slot, range) = resolver.walk_from_slot(root_slot, &k_a).unwrap().unwrap();
+        assert_eq!(&resolver.entry(slot)[range], val_a.as_slice());
+        let collapse = catch_unwind(AssertUnwindSafe(|| {
+            resolver.compute_post_root(Some(root_slot), &del_a, &[], &mut scratch)
+        }));
+        assert!(
+            matches!(collapse, Err(_) | Ok(Err(_))),
+            "collapsing single-child cached branch with unindexed sibling must reject: {collapse:?}"
+        );
     }
 
     mod soundness_fuzz {

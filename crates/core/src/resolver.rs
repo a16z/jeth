@@ -1233,18 +1233,9 @@ pub(crate) fn decode_u256_fast_inner(bytes: &[u8]) -> Option<U256> {
     ]))
 }
 
-#[cold]
-#[inline(never)]
-fn decode_u256_slow(bytes: &[u8]) -> alloy_rlp::Result<U256> {
-    alloy_rlp::decode_exact(bytes)
-}
-
 #[inline]
 pub(crate) fn decode_u256_fast(bytes: &[u8]) -> alloy_rlp::Result<U256> {
-    match decode_u256_fast_inner(bytes) {
-        Some(v) => Ok(v),
-        None => decode_u256_slow(bytes),
-    }
+    decode_u256_fast_inner(bytes).ok_or(alloy_rlp::Error::Custom("invalid u256 rlp"))
 }
 
 #[cfg(test)]
@@ -2266,9 +2257,8 @@ mod tests {
                 ],
             ];
             for &raw in invalid {
-                let expected = alloy_rlp::decode_exact::<U256>(raw);
-                assert!(expected.is_err());
-                assert_eq!(decode_u256_fast(raw), expected);
+                assert!(alloy_rlp::decode_exact::<U256>(raw).is_err());
+                assert!(decode_u256_fast(raw).is_err());
             }
         }
     }

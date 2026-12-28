@@ -2009,13 +2009,28 @@ mod tests {
         }
         assert!(validate_trie_index(1, &meta, &edges).is_ok());
 
+        let mut edges_gap = edges.clone();
+        edges_gap[0] = 67;
+        assert_eq!(
+            validate_trie_index(1, &meta, &edges_gap),
+            Err(ContainerError::InvalidCount)
+        );
+
         let self_loop = [branch(0, 0b1), branch(1, 0b1)];
         assert_eq!(
             validate_trie_index(1, &self_loop, &[1, 2]),
             Err(ContainerError::InvalidCount)
         );
         assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b1)], &[]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
             validate_trie_index(1, &[branch(0, 0b1)], &[0]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b11), leaf(0)], &[2]),
             Err(ContainerError::InvalidCount)
         );
         assert_eq!(
