@@ -27,7 +27,10 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
     } else {
         let from = as_usize_or_fail!(interpreter, offset);
         resize_memory!(interpreter, host.gas_params(), from, len);
-        interpreter.memory.keccak256_slice(from, len)
+        match WIRE::Memory::memory_witness() {
+            Some(mem_w) => mem_w.as_ref(interpreter.memory).keccak256_slice_checked(from, len),
+            None => primitives::keccak256(interpreter.memory.slice_len(from, len).as_ref()),
+        }
     };
     // SAFETY: `hash` is 32 bytes and disjoint from stack slot `top`.
     unsafe { crate::interpreter::words::read_u256_be_dense_into(hash.as_slice(), 0, top) };

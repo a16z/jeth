@@ -207,7 +207,25 @@ impl StackTr for Stack {
     }
 
     #[inline(always)]
-    fn raw_ptrs(&mut self) -> Option<(*mut U256, *mut U256, *mut U256)> {
+    fn stack_witness() -> Option<crate::interpreter_types::TypeWitness<Self, Stack>> {
+        Some(crate::interpreter_types::TypeWitness::REFL)
+    }
+}
+
+impl Stack {
+    /// Returns `(top, base, end)` for register-carried dispatch when the stack holds
+    /// a valid heap allocation whose base address cannot wrap under `sp.wrapping_sub(17)`.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline(always)]
+    pub(crate) fn raw_ptrs(&mut self) -> Option<(*mut U256, *mut U256, *mut U256)> {
         let top = self.top;
         let base = self.base;
         let end = self.end;
@@ -219,14 +237,26 @@ impl StackTr for Stack {
         Some((top, base, end))
     }
 
+    /// Updates `top` after register-carried dispatch.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `self.base <= top <= self.end` and all words in
+    /// `[self.base, top)` are initialized.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
     #[inline(always)]
-    unsafe fn set_raw_top(&mut self, top: *mut U256) {
+    pub(crate) unsafe fn set_raw_top(&mut self, top: *mut U256) {
         debug_assert!(self.base <= top && top <= self.end);
         self.top = top;
     }
-}
-
-impl Stack {
     /// Instantiate a new stack with the [default stack limit][STACK_LIMIT].
     #[inline]
     pub fn new() -> Self {

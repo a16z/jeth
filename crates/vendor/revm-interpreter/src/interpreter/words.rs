@@ -107,6 +107,31 @@ pub(crate) unsafe fn read_u256_be_into(data: &[u8], offset: usize, dst: *mut U25
     }
 }
 
+/// Reads `slice[offset..]` (with `0 < slice.len() - offset < 32`) as a
+/// right-zero-padded 32-byte big-endian word directly into `dst`.
+///
+/// # Safety
+///
+/// `offset < slice.len()`, and `dst` must be valid for writing a `U256`.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "riscv64",
+        target_os = "none",
+        feature = "push-jump-fusion",
+        not(feature = "jolt-byte-swap")
+    )
+))]
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn read_u256_be_partial_into(slice: &[u8], offset: usize, dst: *mut U256) {
+    let mut word = [0u8; 32];
+    let tail = &slice[offset..];
+    let count = 32.min(tail.len());
+    word[..count].copy_from_slice(&tail[..count]);
+    read_u256_be_into(&word, 0, dst);
+}
+
 /// Reads a 32-byte big-endian word at `data[offset..offset + 32]` directly into
 /// `dst` without zero-limb branches (for uniformly random digests like Keccak-256).
 ///
@@ -594,7 +619,7 @@ mod tests {
         ];
         for value in values {
             for pad in 0..8usize {
-                for (len, off) in [(64usize, pad + 8), (32 + pad, pad), (40, 8 - pad), (32, 0)] {
+                for (len, off) in [(64usize, pad + 8), (32 + pad, pad), (40, 8 - pad)] {
                     let mut buf = vec![0xAAu8; len];
                     write_u256_be(&mut buf, off, &value);
                     assert_eq!(&buf[off..off + 32], &value.to_be_bytes::<32>());
@@ -607,9 +632,11 @@ mod tests {
                     buf[off..off + 32].copy_from_slice(&value.to_be_bytes::<32>());
                     assert_eq!(read_u256_be(&buf, off), value, "pad {pad} len {len}");
                     let mut out = U256::MAX;
+                    // SAFETY: `off + 32 <= buf.len()` and `out` is a distinct local `U256`.
                     unsafe { read_u256_be_into(&buf, off, &mut out) };
                     assert_eq!(out, value, "into pad {pad} len {len}");
                     out = U256::MAX;
+                    // SAFETY: `off + 32 <= buf.len()` and `out` is a distinct local `U256`.
                     unsafe { read_u256_be_dense_into(&buf, off, &mut out) };
                     assert_eq!(out, value, "dense pad {pad} len {len}");
                 }
@@ -643,7 +670,6 @@ mod tests {
     }
 
     fn check_immediate<const N: usize>(rng: &mut u64) {
-        // Exact-size allocation with zero slack bytes (verifies zero over-read).
         let mut exact = vec![0u8; N];
         for b in exact.iter_mut() {
             *rng ^= *rng << 13;
@@ -652,13 +678,15 @@ mod tests {
             *b = (*rng as u8) | 1;
         }
         let want_exact = U256::try_from_be_slice(&exact).unwrap();
-        let got_exact = unsafe { read_be_immediate::<N>(exact.as_ptr()) };
-        assert_eq!(got_exact, want_exact, "exact N {N}");
         let mut written_exact = U256::MAX;
-        unsafe { write_be_immediate::<N>(exact.as_ptr(), &mut written_exact) };
+        // SAFETY: `exact` holds `N` readable bytes and `written_exact` is a local `U256`.
+        let got_exact = unsafe {
+            write_be_immediate::<N>(exact.as_ptr(), &mut written_exact);
+            read_be_immediate::<N>(exact.as_ptr())
+        };
+        assert_eq!(got_exact, want_exact, "exact N {N}");
         assert_eq!(written_exact, want_exact, "write exact N {N}");
 
-        // Every alignment offset with non-zero surrounding sentinel bytes.
         for off in 0..8usize {
             let mut buf = vec![0u8; off + N + 8];
             for b in buf.iter_mut() {
@@ -673,10 +701,13 @@ mod tests {
             }
             let imm = &buf[off..off + N];
             let want = U256::try_from_be_slice(imm).unwrap();
-            let got = unsafe { read_be_immediate::<N>(imm.as_ptr()) };
-            assert_eq!(got, want, "N {N} off {off}");
             let mut written = U256::MAX;
-            unsafe { write_be_immediate::<N>(imm.as_ptr(), &mut written) };
+            // SAFETY: `imm` holds `N` readable bytes and `written` is a local `U256`.
+            let got = unsafe {
+                write_be_immediate::<N>(imm.as_ptr(), &mut written);
+                read_be_immediate::<N>(imm.as_ptr())
+            };
+            assert_eq!(got, want, "N {N} off {off}");
             assert_eq!(written, want, "write N {N} off {off}");
         }
     }

@@ -655,33 +655,42 @@ impl<IW: InterpreterTypes> Interpreter<IW> {
             feature = "push-jump-fusion",
             not(feature = "jolt-byte-swap")
         ))]
-        if crate::instructions::threaded::try_run_threaded(self, instruction_table, host) {
-            return self.take_next_action();
-        }
-        #[cfg(feature = "push-jump-fusion")]
         {
-            self.fuse_push_jumps =
-                u64::from(crate::instructions::fusion::matches(instruction_table));
+            crate::instructions::threaded::run_threaded(self, instruction_table, host);
+            self.take_next_action()
         }
-        let mut ip = self.bytecode.ip();
-        let guard = HostGuard::new(self, host);
-        loop {
-            // SAFETY: analysed bytecode is padded with STOP, so `ip` stays inside it (see `step`).
-            let (opcode, next) = unsafe { (*ip, ip.add(1)) };
-            let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
-            // SAFETY: `guard` keeps `host` installed for the whole loop.
-            let context = unsafe { InstructionContext::from_installed(&mut *guard.interpreter) };
-            ip = instruction.execute(next, context);
-            if ip.is_null() {
-                break;
+        #[cfg(not(all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )))]
+        {
+            #[cfg(feature = "push-jump-fusion")]
+            {
+                self.fuse_push_jumps =
+                    u64::from(crate::instructions::fusion::matches(instruction_table));
             }
+            let mut ip = self.bytecode.ip();
+            let guard = HostGuard::new(self, host);
+            loop {
+                // SAFETY: analysed bytecode is padded with STOP, so `ip` stays inside it (see `step`).
+                let (opcode, next) = unsafe { (*ip, ip.add(1)) };
+                let instruction = unsafe { instruction_table.get_unchecked(opcode as usize) };
+                // SAFETY: `guard` keeps `host` installed for the whole loop.
+                let context = unsafe { InstructionContext::from_installed(&mut *guard.interpreter) };
+                ip = instruction.execute(next, context);
+                if ip.is_null() {
+                    break;
+                }
+            }
+            drop(guard);
+            #[cfg(feature = "push-jump-fusion")]
+            {
+                self.fuse_push_jumps = 0;
+            }
+            self.take_next_action()
         }
-        drop(guard);
-        #[cfg(feature = "push-jump-fusion")]
-        {
-            self.fuse_push_jumps = 0;
-        }
-        self.take_next_action()
     }
 }
 

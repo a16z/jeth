@@ -62,6 +62,51 @@ pub trait Jumps {
     fn pc_of(&self, ip: Ip) -> usize;
 }
 
+/// Zero-sized type-equality witness guaranteeing `A` and `B` are the same type.
+///
+/// Only constructible via the crate-private [`Self::REFL`], so external safe trait
+/// implementations can never forge a witness for a concrete type.
+#[doc(hidden)]
+pub struct TypeWitness<A, B>(core::marker::PhantomData<(*mut A, *mut B)>);
+
+impl<A, B> Clone for TypeWitness<A, B> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, B> Copy for TypeWitness<A, B> {}
+
+impl<T> TypeWitness<T, T> {
+    pub(crate) const REFL: Self = Self(core::marker::PhantomData);
+}
+
+impl<A, B> TypeWitness<A, B> {
+    #[inline(always)]
+    pub(crate) fn as_ref(self, value: &A) -> &B {
+        // SAFETY: `TypeWitness<A, B>` has a private field and is only constructible
+        // via `TypeWitness::<T, T>::REFL` (invariant in both parameters), so `A == B`.
+        unsafe { &*core::ptr::from_ref(value).cast::<B>() }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline(always)]
+    pub(crate) fn as_mut(self, value: &mut A) -> &mut B {
+        // SAFETY: `TypeWitness<A, B>` has a private field and is only constructible
+        // via `TypeWitness::<T, T>::REFL` (invariant in both parameters), so `A == B`.
+        unsafe { &mut *core::ptr::from_mut(value).cast::<B>() }
+    }
+}
+
 /// Trait for Interpreter memory operations.
 pub trait MemoryTr {
     /// Sets memory data at given offset from data with a given data_offset and len.
@@ -149,47 +194,13 @@ pub trait MemoryTr {
         self.set(offset, &value.to_be_bytes::<32>());
     }
 
-    /// Writes `*value` as a 32-byte big-endian word at `offset` without copying
-    /// the 32-byte word by value.
+    /// Returns a type-equality witness for concrete [`crate::SharedMemory`].
     #[doc(hidden)]
     #[inline(always)]
-    fn set_u256_ref(&mut self, offset: usize, value: &U256) {
-        self.set_u256(offset, *value);
-    }
-
-    /// Writes a single byte at `offset` (MSTORE8) assuming `offset < size()`.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn set_byte_fast(&mut self, offset: usize, value: u8) {
-        self.set(offset, &[value]);
-    }
-
-    /// Expands memory to `new_size` in existing capacity without reallocating and returns
-    /// the destination pointer for a 32-byte `MSTORE` at `offset`.
-    ///
-    /// When `offset` is 32-byte aligned at the top of the new region, the final 32 bytes
-    /// are left for the caller to overwrite immediately with `words::write_u256_be_ptr`.
-    /// Returns `None` if reallocation, `memory_limit`, alignment, or custom handling is needed.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn try_expand_for_u256(&mut self, offset: usize, new_size: usize) -> Option<*mut u8> {
-        let _ = (offset, new_size);
-        None
-    }
-
-    /// Computes Keccak-256 over `[offset, offset + len)` without a `RefCell` guard in release
-    /// builds. Callers must resize memory for `[offset, offset + len)` first.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn keccak256_slice(&self, offset: usize, len: usize) -> B256 {
-        primitives::keccak256(self.slice_len(offset, len).as_ref())
-    }
-
-    /// Returns `(ptr, len)` to the backing global memory buffer in release builds for
-    /// `SharedMemory` so `CALLDATALOAD` can avoid `RefCell` overhead; `None` otherwise.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn global_raw_bytes(&self) -> Option<(*const u8, usize)> {
+    fn memory_witness() -> Option<TypeWitness<Self, crate::SharedMemory>>
+    where
+        Self: Sized,
+    {
         None
     }
 
@@ -350,22 +361,15 @@ pub trait StackTr {
     #[must_use]
     fn dup(&mut self, n: usize) -> bool;
 
-    /// Returns `(top, base, end)` raw pointers for register-carried dispatch on
-    /// concrete [`crate::Stack`]; custom stacks return `None`.
+    /// Returns a type-equality witness for concrete [`crate::Stack`].
     #[doc(hidden)]
     #[inline(always)]
-    fn raw_ptrs(&mut self) -> Option<(*mut U256, *mut U256, *mut U256)> {
+    fn stack_witness() -> Option<TypeWitness<Self, crate::Stack>>
+    where
+        Self: Sized,
+    {
         None
     }
-
-    /// Updates the raw `top` pointer after register-carried dispatch.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `base <= top <= end` and all words in `[base, top)` are initialized.
-    #[doc(hidden)]
-    #[inline(always)]
-    unsafe fn set_raw_top(&mut self, _top: *mut U256) {}
 }
 
 /// Returns return data.
