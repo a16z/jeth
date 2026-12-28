@@ -6,7 +6,7 @@
 
 #[cfg(target_arch = "riscv64")]
 use alloc::sync::Arc;
-#[cfg(all(target_arch = "riscv64", feature = "xbigint"))]
+#[cfg(target_arch = "riscv64")]
 use alloc::vec::Vec;
 #[cfg(target_arch = "riscv64")]
 use alloy_consensus::crypto::install_default_provider;
@@ -160,6 +160,10 @@ impl Crypto for GuestCrypto {
 
     fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], PrecompileHalt> {
         bls12_381::map_fp2_to_g2(fp2)
+    }
+
+    fn modexp(&self, base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, PrecompileHalt> {
+        Ok(jeth_core::modexp::modexp(base, exp, modulus))
     }
 }
 
