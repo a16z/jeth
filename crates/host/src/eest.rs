@@ -942,20 +942,35 @@ fn write_block_dir(
     library_manifest: Option<&str>,
 ) -> Result<PathBuf> {
     let raw_witness = &converted.witness;
+    let osaka = ChainSpec::osaka_from_genesis();
+    let kzg_witnesses = jeth_core::advice::kzg_witnesses::compute_for_block_with_spec(
+        &converted.block,
+        &converted.signers,
+        raw_witness,
+        &osaka,
+    )
+    .context("computing KZG pairing witnesses")?;
     let secp_hints = jeth_core::container::secp_hints::compute_for_block(
         &converted.block,
         &converted.signers,
         raw_witness,
-        &ChainSpec::osaka_from_genesis(),
+        &osaka,
     )
     .context("computing secp256k1 hints")?;
     let div_hints = jeth_core::advice::div_hints::compute_for_block(
         &converted.block,
         &converted.signers,
         raw_witness,
-        &ChainSpec::osaka_from_genesis(),
+        &osaka,
     )
     .context("computing division hints")?;
+    let bls_hints = jeth_core::advice::bls_hints::compute_for_block(
+        &converted.block,
+        &converted.signers,
+        raw_witness,
+        &osaka,
+    )
+    .context("computing BLS12-381 hints")?;
     let mut filtered_witness = raw_witness.clone();
     let (library_id, coverage) = match library_manifest.filter(|path| !path.is_empty()) {
         Some(manifest) => {
@@ -971,9 +986,10 @@ fn write_block_dir(
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
         jeth_core::container::BlockHints {
-            kzg_witnesses: &[],
+            kzg_witnesses: &kzg_witnesses,
             secp_hints: Some(&secp_hints),
             div_hints: &div_hints,
+            bls_hints: &bls_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;

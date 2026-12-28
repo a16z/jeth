@@ -96,6 +96,13 @@ pub fn run(
         &mainnet,
     )
     .context("computing division hints")?;
+    let bls_hints = jeth_core::advice::bls_hints::compute_for_block(
+        &input.block,
+        &input.signers,
+        &input.witness,
+        &mainnet,
+    )
+    .context("computing BLS12-381 hints")?;
     let (library_id, coverage) =
         crate::library::filter_witness(&mut input.witness, library_manifest)?;
     let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
@@ -108,6 +115,7 @@ pub fn run(
             kzg_witnesses: &kzg_witnesses,
             secp_hints: Some(&secp_hints),
             div_hints: &div_hints,
+            bls_hints: &bls_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;

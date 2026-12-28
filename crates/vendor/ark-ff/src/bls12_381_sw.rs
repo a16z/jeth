@@ -146,6 +146,21 @@ pub mod rv64 {
             a0: *const u64,
             a1: *const u64,
         );
+        fn jeth_bls12_381_fq6_mul(
+            out: *const *mut u64,
+            a: *const *const u64,
+            b: *const *const u64,
+        );
+        fn jeth_bls12_381_fq6_mul_by_12(
+            out: *const *mut u64,
+            a: *const *const u64,
+            b12: *const *const u64,
+        );
+        fn jeth_bls12_381_fq6_mul_by_01(
+            out: *const *mut u64,
+            a: *const *const u64,
+            b01: *const *const u64,
+        );
         fn jeth_bls12_381_fq_inv_mont(out: *mut u64, a: *const u64) -> u64;
     }
 
@@ -374,6 +389,104 @@ pub mod rv64 {
             (out_c0.assume_init(), out_c1.assume_init())
         };
         res
+    }
+
+    #[inline(always)]
+    pub fn fq6_mul(out: [&mut [u64; 6]; 6], a: [&[u64; 6]; 6], b: [&[u64; 6]; 6]) {
+        let out_ptrs = [
+            out[0].as_mut_ptr(),
+            out[1].as_mut_ptr(),
+            out[2].as_mut_ptr(),
+            out[3].as_mut_ptr(),
+            out[4].as_mut_ptr(),
+            out[5].as_mut_ptr(),
+        ];
+        let a_ptrs = [
+            a[0].as_ptr(),
+            a[1].as_ptr(),
+            a[2].as_ptr(),
+            a[3].as_ptr(),
+            a[4].as_ptr(),
+            a[5].as_ptr(),
+        ];
+        let b_ptrs = [
+            b[0].as_ptr(),
+            b[1].as_ptr(),
+            b[2].as_ptr(),
+            b[3].as_ptr(),
+            b[4].as_ptr(),
+            b[5].as_ptr(),
+        ];
+        // SAFETY: `out`, `a`, and `b` hold valid 6-limb references (`out` entries are
+        // mutually exclusive `&mut [u64; 6]`), and the kernel reads all inputs before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM lazy Fq6 mul kernel")]
+        unsafe {
+            jeth_bls12_381_fq6_mul(out_ptrs.as_ptr(), a_ptrs.as_ptr(), b_ptrs.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq6_mul_by_12(out: [&mut [u64; 6]; 6], a: [&[u64; 6]; 6], b12: [&[u64; 6]; 4]) {
+        let out_ptrs = [
+            out[0].as_mut_ptr(),
+            out[1].as_mut_ptr(),
+            out[2].as_mut_ptr(),
+            out[3].as_mut_ptr(),
+            out[4].as_mut_ptr(),
+            out[5].as_mut_ptr(),
+        ];
+        let a_ptrs = [
+            a[0].as_ptr(),
+            a[1].as_ptr(),
+            a[2].as_ptr(),
+            a[3].as_ptr(),
+            a[4].as_ptr(),
+            a[5].as_ptr(),
+        ];
+        let b12_ptrs = [
+            b12[0].as_ptr(),
+            b12[1].as_ptr(),
+            b12[2].as_ptr(),
+            b12[3].as_ptr(),
+        ];
+        // SAFETY: `out`, `a`, and `b12` hold valid 6-limb references (`out` entries are
+        // mutually exclusive `&mut [u64; 6]`), and the kernel reads all inputs before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM lazy Fq6 mul_by_12 kernel")]
+        unsafe {
+            jeth_bls12_381_fq6_mul_by_12(out_ptrs.as_ptr(), a_ptrs.as_ptr(), b12_ptrs.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn fq6_mul_by_01(out: [&mut [u64; 6]; 6], a: [&[u64; 6]; 6], b01: [&[u64; 6]; 4]) {
+        let out_ptrs = [
+            out[0].as_mut_ptr(),
+            out[1].as_mut_ptr(),
+            out[2].as_mut_ptr(),
+            out[3].as_mut_ptr(),
+            out[4].as_mut_ptr(),
+            out[5].as_mut_ptr(),
+        ];
+        let a_ptrs = [
+            a[0].as_ptr(),
+            a[1].as_ptr(),
+            a[2].as_ptr(),
+            a[3].as_ptr(),
+            a[4].as_ptr(),
+            a[5].as_ptr(),
+        ];
+        let b01_ptrs = [
+            b01[0].as_ptr(),
+            b01[1].as_ptr(),
+            b01[2].as_ptr(),
+            b01[3].as_ptr(),
+        ];
+        // SAFETY: `out`, `a`, and `b01` hold valid 6-limb references (`out` entries are
+        // mutually exclusive `&mut [u64; 6]`), and the kernel reads all inputs before writing `out`.
+        #[expect(unsafe_code, reason = "call RV64IM lazy Fq6 mul_by_01 kernel")]
+        unsafe {
+            jeth_bls12_381_fq6_mul_by_01(out_ptrs.as_ptr(), a_ptrs.as_ptr(), b01_ptrs.as_ptr());
+        }
     }
 
     #[inline(always)]

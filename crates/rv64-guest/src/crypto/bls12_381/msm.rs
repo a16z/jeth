@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use ark_bls12_381::{Fq, Fq2, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{AffineRepr, CurveGroup};
+use ark_ec::AffineRepr;
 use ark_ff::{AdditiveGroup, Field, Zero};
 use revm_precompile::{
     bls12_381::{G1PointScalar, G2PointScalar},
@@ -12,6 +12,7 @@ use revm_precompile::{
 };
 
 use super::codec::{encode_g1, encode_g2, read_g1, read_g2, read_scalar_mod_r};
+use super::hints::{g1_into_affine, g2_into_affine};
 use super::subgroup::{
     g1_double_in_place, g2_double_in_place, neg_phi_g1_affine, neg_psi3_g2_affine,
     neg_psi_g2_affine, psi2_g2_affine,
@@ -104,60 +105,10 @@ fn wnaf4_u64(mut k: u64) -> [i8; G2_DIGITS] {
     out
 }
 
-/// Normalizes a slice of projective G1 points in one Montgomery batch inversion.
-pub(crate) fn batch_normalize_g1(pts: &[G1Projective]) -> Vec<G1Affine> {
-    let n = pts.len();
-    let mut prods = Vec::with_capacity(n);
-    let mut acc = Fq::ONE;
-    for p in pts {
-        prods.push(acc);
-        if !p.z.is_zero() {
-            acc *= p.z;
-        }
-    }
-    let mut inv = acc.inverse().unwrap_or(Fq::ZERO);
-    let mut out = vec![G1Affine::zero(); n];
-    for i in (0..n).rev() {
-        let p = &pts[i];
-        if !p.z.is_zero() {
-            let z_inv = inv * prods[i];
-            inv *= p.z;
-            let z2 = z_inv.square();
-            out[i] = G1Affine::new_unchecked(p.x * z2, p.y * z2 * z_inv);
-        }
-    }
-    out
-}
-
-/// Normalizes a slice of projective G2 points in one Montgomery batch inversion.
-fn batch_normalize_g2(pts: &[G2Projective]) -> Vec<G2Affine> {
-    let n = pts.len();
-    let mut prods = Vec::with_capacity(n);
-    let mut acc = Fq2::ONE;
-    for p in pts {
-        prods.push(acc);
-        if !p.z.is_zero() {
-            acc *= p.z;
-        }
-    }
-    let mut inv = acc.inverse().unwrap_or(Fq2::ZERO);
-    let mut out = vec![G2Affine::zero(); n];
-    for i in (0..n).rev() {
-        let p = &pts[i];
-        if !p.z.is_zero() {
-            let z_inv = inv * prods[i];
-            inv *= p.z;
-            let z2 = z_inv.square();
-            out[i] = G2Affine::new_unchecked(p.x * z2, p.y * z2 * z_inv);
-        }
-    }
-    out
-}
-
 /// Multi-stream 2-way GLV wNAF-4 for G1 (`1 <= k <= 64`).
 fn g1_msm_wnaf(points: &[G1Affine], scalars: &[[u64; 4]]) -> G1Projective {
     let k = points.len();
-    let mut proj_odd = Vec::with_capacity(3 * k);
+    let mut aff_odd = Vec::with_capacity(3 * k);
     for p in points {
         let mut p2 = p.into_group();
         g1_double_in_place(&mut p2);
@@ -166,11 +117,10 @@ fn g1_msm_wnaf(points: &[G1Affine], scalars: &[[u64; 4]]) -> G1Projective {
         p5 += &p2;
         let mut p7 = p5;
         p7 += &p2;
-        proj_odd.push(p3);
-        proj_odd.push(p5);
-        proj_odd.push(p7);
+        aff_odd.push(g1_into_affine(&p3));
+        aff_odd.push(g1_into_affine(&p5));
+        aff_odd.push(g1_into_affine(&p7));
     }
-    let aff_odd = batch_normalize_g1(&proj_odd);
 
     let mut tables: Vec<[G1Affine; WNAF_TABLE]> = Vec::with_capacity(2 * k);
     let mut digits: Vec<[i8; G1_DIGITS]> = Vec::with_capacity(2 * k);
@@ -238,7 +188,7 @@ fn g1_msm_wnaf(points: &[G1Affine], scalars: &[[u64; 4]]) -> G1Projective {
 /// Multi-stream 4-way GLS wNAF-4 for G2 (`1 <= k <= 32`).
 fn g2_msm_wnaf(points: &[G2Affine], scalars: &[[u64; 4]]) -> G2Projective {
     let k = points.len();
-    let mut proj_odd = Vec::with_capacity(3 * k);
+    let mut aff_odd = Vec::with_capacity(3 * k);
     for p in points {
         let mut p2 = p.into_group();
         g2_double_in_place(&mut p2);
@@ -247,11 +197,10 @@ fn g2_msm_wnaf(points: &[G2Affine], scalars: &[[u64; 4]]) -> G2Projective {
         p5 += &p2;
         let mut p7 = p5;
         p7 += &p2;
-        proj_odd.push(p3);
-        proj_odd.push(p5);
-        proj_odd.push(p7);
+        aff_odd.push(g2_into_affine(&p3));
+        aff_odd.push(g2_into_affine(&p5));
+        aff_odd.push(g2_into_affine(&p7));
     }
-    let aff_odd = batch_normalize_g2(&proj_odd);
 
     let mut tables: Vec<[G2Affine; WNAF_TABLE]> = Vec::with_capacity(4 * k);
     let mut digits: Vec<[i8; G2_DIGITS]> = Vec::with_capacity(4 * k);
@@ -577,7 +526,7 @@ pub(crate) fn g1_msm(
     } else {
         g1_msm_pippenger(&points, &scalars)
     };
-    Ok(encode_g1(&acc.into_affine()))
+    Ok(encode_g1(&g1_into_affine(&acc)))
 }
 
 pub(crate) fn g2_msm(
@@ -611,5 +560,5 @@ pub(crate) fn g2_msm(
     } else {
         g2_msm_pippenger(&points, &scalars)
     };
-    Ok(encode_g2(&acc.into_affine()))
+    Ok(encode_g2(&g2_into_affine(&acc)))
 }

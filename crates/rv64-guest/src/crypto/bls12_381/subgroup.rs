@@ -261,7 +261,7 @@ pub(crate) fn mul_by_abs_x_g2_proj(p: &G2Projective) -> G2Projective {
 }
 
 #[inline]
-fn proj_eq_affine_g1(proj: &G1Projective, aff: &G1Affine) -> bool {
+pub(crate) fn proj_eq_affine_g1(proj: &G1Projective, aff: &G1Affine) -> bool {
     if proj.is_zero() {
         return aff.infinity;
     }
@@ -276,7 +276,7 @@ fn proj_eq_affine_g1(proj: &G1Projective, aff: &G1Affine) -> bool {
 }
 
 #[inline]
-fn proj_eq_affine_g2(proj: &G2Projective, aff: &G2Affine) -> bool {
+pub(crate) fn proj_eq_affine_g2(proj: &G2Projective, aff: &G2Affine) -> bool {
     if proj.is_zero() {
         return aff.infinity;
     }
@@ -293,7 +293,7 @@ fn proj_eq_affine_g2(proj: &G2Projective, aff: &G2Affine) -> bool {
 /// Fast G1 subgroup check (Scott, ePrint 2021/1130 §6): `[-|x|^2]P == phi(P)`.
 /// Because `phi^2 + phi + 1 = 0` on `E(Fp)`, `[-|x|^2]P = phi(P)` implies
 /// `[|x|^4 - |x|^2 + 1]P = [r]P = O`, so the kernel on `E(Fp)` is exactly `G1`.
-pub(crate) fn is_in_g1_subgroup(p: &G1Affine) -> bool {
+pub(crate) fn is_in_g1_subgroup_unhinted(p: &G1Affine) -> bool {
     if p.infinity {
         return true;
     }
@@ -301,6 +301,10 @@ pub(crate) fn is_in_g1_subgroup(p: &G1Affine) -> bool {
     let neg_x2_p = -mul_by_abs_x_g1_proj(&xp);
     let phi_p = phi_g1_affine(p);
     proj_eq_affine_g1(&neg_x2_p, &phi_p)
+}
+
+pub(crate) fn is_in_g1_subgroup(p: &G1Affine) -> bool {
+    super::hints::is_in_g1_subgroup(p)
 }
 
 /// Scott's fast G2 subgroup check (ePrint 2021/1130 §4): `[-|x|]Q == psi(Q)`.

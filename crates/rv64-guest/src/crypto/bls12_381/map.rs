@@ -2,24 +2,26 @@ use ark_bls12_381::{g1, g2, Fq, Fq2, G1Projective, G2Projective};
 use ark_ec::{
     hashing::curve_maps::{swu::SWUConfig, wb::WBConfig},
     short_weierstrass::SWCurveConfig,
-    CurveGroup,
 };
-use ark_ff::{
-    bls12_381_sw::fq_pow_p_minus_3_div_4, AdditiveGroup, Field, MontFp, PrimeField, Zero,
-};
+#[cfg(not(target_arch = "riscv64"))]
+use ark_ff::{bls12_381_sw::fq_pow_p_minus_3_div_4, AdditiveGroup, MontFp};
+use ark_ff::{Field, PrimeField, Zero};
 use revm_precompile::PrecompileHalt;
 
 use super::codec::{encode_g1, encode_g2, read_fq, read_fq2};
+use super::hints::{fq2_sqrt_ratio_swu, fq_sqrt_ratio_swu, g1_into_affine, g2_into_affine};
 use super::subgroup::{
     g2_double_in_place, mul_by_abs_x_g1_proj, mul_by_abs_x_g2_proj, psi2_g2_proj, psi_g2_proj,
 };
 
 /// `sqrt(-11)` in BLS12-381 `Fq` for RFC 9380 `sqrt_ratio_3mod4` with `Z = 11`.
+#[cfg(not(target_arch = "riscv64"))]
 const SQRT_NEG_11: Fq = MontFp!(
     "674008237974212438248723729577393239183484355108025529917084410198223800758598092373770506194640977045288353413059"
 );
 
 /// `sqrt(-5)` in BLS12-381 `Fq` for `Fq2` SWU non-square scaling (`N(Z) = N(-2 - u) = 5`).
+#[cfg(not(target_arch = "riscv64"))]
 const SQRT_NEG_5: Fq = MontFp!(
     "3754115229487400743760384662840082984744650971178826659753975400945528899667118516813924993650507119217982417812692"
 );
@@ -40,6 +42,7 @@ fn parity_fq2(x: &Fq2) -> bool {
 
 /// Computes `(is_qr, y)` where `y^2 * v == u` if `u / v` is a square in `Fq`,
 /// else `y^2 * v == -u` (`p = 3 mod 4`).
+#[cfg(not(target_arch = "riscv64"))]
 #[inline]
 fn fq_sqrt_ratio_neg1(u: &Fq, v: &Fq) -> (bool, Fq) {
     let tv2 = *u * *v;
@@ -51,8 +54,9 @@ fn fq_sqrt_ratio_neg1(u: &Fq, v: &Fq) -> (bool, Fq) {
 /// RFC 9380 `sqrt_ratio_3mod4(u, v)` for G1 SWU (`Z = 11`): returns `(true, sqrt(u/v))`
 /// when `u/v` is a square, else `(false, sqrt(11 * u / v))`, in one `(p - 3) / 4`
 /// exponentiation and zero inversions.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(never)]
-pub(crate) fn fq_sqrt_ratio_swu(u: &Fq, v: &Fq) -> (bool, Fq) {
+pub(crate) fn fq_sqrt_ratio_swu_unhinted(u: &Fq, v: &Fq) -> (bool, Fq) {
     let (is_qr, y) = fq_sqrt_ratio_neg1(u, v);
     if is_qr {
         (true, y)
@@ -64,8 +68,9 @@ pub(crate) fn fq_sqrt_ratio_swu(u: &Fq, v: &Fq) -> (bool, Fq) {
 /// Returns `(true, sqrt(u/v))` when `u/v` is a square in `Fq2`, else
 /// `(false, sqrt(Z * u / v))` for `Z = -(2 + u)`, in at most two `Fq` `(p - 3) / 4`
 /// exponentiations and one `Fq` inverse.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(never)]
-pub(crate) fn fq2_sqrt_ratio_swu(u: &Fq2, v: &Fq2) -> (bool, Fq2) {
+pub(crate) fn fq2_sqrt_ratio_swu_unhinted(u: &Fq2, v: &Fq2) -> (bool, Fq2) {
     let mut v_conj = *v;
     v_conj.conjugate_in_place();
     let t = *u * v_conj;
@@ -223,7 +228,7 @@ pub(crate) fn map_fp_to_g1(fp_bytes: &[u8; 48]) -> Result<[u8; 96], PrecompileHa
     // Effective cofactor clearing in G1: [1 - x]P = [|x| + 1]P.
     let mut cleared = mul_by_abs_x_g1_proj(&p_proj);
     cleared += &p_proj;
-    Ok(encode_g1(&cleared.into_affine()))
+    Ok(encode_g1(&g1_into_affine(&cleared)))
 }
 
 pub(crate) fn map_fp2_to_g2(fp2_bytes: ([u8; 48], [u8; 48])) -> Result<[u8; 192], PrecompileHalt> {
@@ -285,5 +290,5 @@ pub(crate) fn map_fp2_to_g2(fp2_bytes: ([u8; 48], [u8; 48])) -> Result<[u8; 192]
     acc -= &x_p;
     acc -= &psi_p;
     acc -= &p_proj;
-    Ok(encode_g2(&acc.into_affine()))
+    Ok(encode_g2(&g2_into_affine(&acc)))
 }

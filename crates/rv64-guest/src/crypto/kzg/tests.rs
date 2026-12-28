@@ -237,3 +237,198 @@ fn witness_flag_above_one_aborts() {
     kzg_witnesses::load(vec![witness]);
     let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
 }
+
+fn kzg_precompile_input(
+    z: &[u8; 32],
+    y: &[u8; 32],
+    commitment: &[u8; 48],
+    proof: &[u8; 48],
+) -> [u8; 192] {
+    let vh = revm_precompile::kzg_point_evaluation::kzg_to_versioned_hash(commitment);
+    let mut out = [0u8; 192];
+    out[..32].copy_from_slice(vh.as_slice());
+    out[32..64].copy_from_slice(z);
+    out[64..96].copy_from_slice(y);
+    out[96..144].copy_from_slice(commitment);
+    out[144..192].copy_from_slice(proof);
+    out
+}
+
+// keep: (x) verifies compile-time G1_GEN_BASE and G1_GEN_ENDO tables match runtime generator multiples
+#[test]
+fn precomputed_g1_generator_tables_match_runtime() {
+    use ark_bls12_381::g1;
+    use ark_ec::scalar_mul::glv::GLVConfig;
+
+    let gen = G1Projective::generator();
+    for i in 0..super::TABLE {
+        let odd = (2 * i + 1) as u64;
+        let expected = (gen * Fr::from(odd)).into_affine();
+        assert_eq!(super::G1_GEN_BASE[i], expected);
+        assert_eq!(
+            super::G1_GEN_ENDO[i],
+            g1::Config::endomorphism_affine(&expected)
+        );
+    }
+}
+
+// keep: (x) verifies hinted KZG verification matches host recorders in lockstep on valid, invalid, constant-poly, and sign-flipped inputs
+#[test]
+fn hinted_kzg_lockstep_and_sign_invariance() {
+    use crate::crypto::bls12_381::hints::HintModeGuard;
+    use jeth_core::advice::bls_hints;
+
+    let _guard = HintModeGuard::enable();
+
+    let raw_valid = kzg_precompile_input(&Z, &Y, &COMMITMENT, &PROOF);
+    let mut bls = Vec::new();
+    bls_hints::record_kzg_input(&raw_valid, u64::MAX, &mut bls);
+    bls_hints::load(bls.clone());
+    kzg_witnesses::load(vec![valid_opening_witness()]);
+    assert_eq!(verify(&Z, &Y, &COMMITMENT, &PROOF), Ok(()));
+    bls_hints::assert_exhausted();
+    assert_eq!(kzg_witnesses::next(), None);
+
+    let mut flipped = bls;
+    let neg_y = -Fq::new_unchecked(BigInt(flipped[1..7].try_into().unwrap()));
+    flipped[1..7].copy_from_slice(&neg_y.0 .0);
+    bls_hints::load(flipped);
+    kzg_witnesses::load(vec![valid_opening_witness()]);
+    assert_eq!(verify(&Z, &Y, &COMMITMENT, &PROOF), Ok(()));
+    bls_hints::assert_exhausted();
+    assert_eq!(kzg_witnesses::next(), None);
+
+    let wrong_y = scalar_bytes(Fr::from_be_bytes_mod_order(&Y) + Fr::from(1u8));
+    let raw_invalid = kzg_precompile_input(&Z, &wrong_y, &COMMITMENT, &PROOF);
+    let mut bls = Vec::new();
+    bls_hints::record_kzg_input(&raw_invalid, u64::MAX, &mut bls);
+    bls_hints::load(bls);
+    kzg_witnesses::load(vec![KzgWitness::absent()]);
+    assert_eq!(
+        verify(&Z, &wrong_y, &COMMITMENT, &PROOF),
+        Err(PrecompileHalt::BlobVerifyKzgProofFailed)
+    );
+    bls_hints::assert_exhausted();
+    assert_eq!(kzg_witnesses::next(), None);
+
+    let inf = compress(G1Affine::zero());
+    let raw_zero = kzg_precompile_input(&[0u8; 32], &[0u8; 32], &inf, &inf);
+    let mut bls = Vec::new();
+    bls_hints::record_kzg_input(&raw_zero, u64::MAX, &mut bls);
+    bls_hints::load(bls);
+    kzg_witnesses::load(vec![kzg_witnesses::witness_for_miller_output(
+        &ark_bls12_381::Fq12::one(),
+    )]);
+    assert_eq!(verify(&[0u8; 32], &[0u8; 32], &inf, &inf), Ok(()));
+    bls_hints::assert_exhausted();
+    assert_eq!(kzg_witnesses::next(), None);
+}
+
+// keep: (x) verifies hinted KZG mode has zero fallback on missing witness, wrong non-one claim, non-canonical limb, wrong sqrt flag, and EOF
+#[test]
+fn hinted_kzg_rejects_missing_and_malformed_hints() {
+    use crate::crypto::bls12_381::hints::HintModeGuard;
+    use jeth_core::advice::bls_hints;
+
+    let _guard = HintModeGuard::enable();
+    let raw_valid = kzg_precompile_input(&Z, &Y, &COMMITMENT, &PROOF);
+    let mut good_bls = Vec::new();
+    bls_hints::record_kzg_input(&raw_valid, u64::MAX, &mut good_bls);
+
+    let assert_panics = |f: fn(&[u64])| {
+        assert!(std::panic::catch_unwind(|| f(&good_bls)).is_err());
+    };
+
+    assert_panics(|bls| {
+        bls_hints::load(bls.to_vec());
+        kzg_witnesses::load(Vec::new());
+        let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+    });
+
+    assert_panics(|bls| {
+        let mut bad = bls.to_vec();
+        bad[0] ^= 1;
+        bls_hints::load(bad);
+        kzg_witnesses::load(vec![valid_opening_witness()]);
+        let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+    });
+
+    assert_panics(|bls| {
+        let mut bad = bls.to_vec();
+        bad[1..7].copy_from_slice(&Fq::MODULUS.0);
+        bls_hints::load(bad);
+        kzg_witnesses::load(vec![valid_opening_witness()]);
+        let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+    });
+
+    assert_panics(|bls| {
+        let mut bad = bls.to_vec();
+        bad.pop();
+        bls_hints::load(bad);
+        kzg_witnesses::load(vec![valid_opening_witness()]);
+        let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+    });
+
+    let wrong_y = scalar_bytes(Fr::from_be_bytes_mod_order(&Y) + Fr::from(1u8));
+    let raw_invalid = kzg_precompile_input(&Z, &wrong_y, &COMMITMENT, &PROOF);
+    let mut bls_for_invalid = Vec::new();
+    bls_hints::record_kzg_input(&raw_invalid, u64::MAX, &mut bls_for_invalid);
+    let prefix_len = 2 * (7 + 13) + 7 * 12 + 12;
+    assert_eq!(good_bls[..prefix_len].len(), 136);
+    assert_eq!(
+        bls_for_invalid.len(),
+        prefix_len + 216,
+        "unexpected non-one KZG suffix length"
+    );
+    let mut forged_non_one = good_bls[..prefix_len].to_vec();
+    forged_non_one.extend_from_slice(&bls_for_invalid[prefix_len..]);
+    assert!(std::panic::catch_unwind(|| {
+        bls_hints::load(forged_non_one);
+        kzg_witnesses::load(vec![KzgWitness::absent()]);
+        let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
+    })
+    .is_err());
+    kzg_witnesses::assert_exhausted();
+}
+
+// keep: (x) isolates malformed compressed-infinity G1 encodings in custom KZG read_g1 without consuming hints
+#[test]
+fn hinted_kzg_read_g1_rejects_malformed_infinity_encodings() {
+    use crate::crypto::bls12_381::hints::HintModeGuard;
+    use jeth_core::advice::bls_hints;
+
+    let _guard = HintModeGuard::enable();
+    let inf = compress(G1Affine::zero());
+    bls_hints::load(Vec::new());
+    kzg_witnesses::load(vec![kzg_witnesses::witness_for_miller_output(
+        &ark_bls12_381::Fq12::one(),
+    )]);
+    assert_eq!(verify(&[0u8; 32], &[0u8; 32], &inf, &inf), Ok(()));
+    bls_hints::assert_exhausted();
+    kzg_witnesses::assert_exhausted();
+
+    let mut inf_with_sign = [0u8; 48];
+    inf_with_sign[0] = 0xe0;
+    let mut inf_nonzero_payload = [0u8; 48];
+    inf_nonzero_payload[0] = 0xc0;
+    inf_nonzero_payload[47] = 0x01;
+    let mut uncompressed_inf = [0u8; 48];
+    uncompressed_inf[0] = 0x40;
+
+    for bad in [inf_with_sign, inf_nonzero_payload, uncompressed_inf] {
+        bls_hints::load(Vec::new());
+        assert_eq!(super::read_g1(&bad), None);
+        bls_hints::assert_exhausted();
+
+        for (c, p) in [(bad, inf), (inf, bad)] {
+            bls_hints::load(Vec::new());
+            kzg_witnesses::load(Vec::new());
+            assert_eq!(
+                verify(&[0u8; 32], &[0u8; 32], &c, &p),
+                Err(PrecompileHalt::BlobVerifyKzgProofFailed)
+            );
+            bls_hints::assert_exhausted();
+            kzg_witnesses::assert_exhausted();
+        }
+    }
+}

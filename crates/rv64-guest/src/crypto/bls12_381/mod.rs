@@ -1,11 +1,12 @@
 //! Software BLS12-381 precompiles (EIP-2537, addresses `0x0b`..=`0x11`).
 //!
-//! All `Fq`/`Fq2` inversions and square roots route through single `#[inline(never)]`
-//! hooks (`ark_ff::bls12_381_sw::{fq_inv_mont, fq2_inv, fq_sqrt, fq2_sqrt}` and
-//! `map::{fq_sqrt_ratio_swu, fq2_sqrt_ratio_swu}`).
+//! Field quotients, square roots, SWU square-root ratios, Jacobian-to-affine
+//! normalizations, G1 subgroup membership, and pairing residues route through
+//! `hints` (verified against `FLAG_BLS_HINTS` on `riscv64`).
 
 mod add;
-mod codec;
+pub(crate) mod codec;
+pub(crate) mod hints;
 mod map;
 pub(crate) mod msm;
 pub(crate) mod pairing;
