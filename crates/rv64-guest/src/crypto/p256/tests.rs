@@ -1,7 +1,14 @@
-use super::*;
-use alloy_primitives::hex;
+use super::{
+    sub_1_in_place, sub_p, verify_signature, wnaf_sparse, G_MAX_TERMS, G_ODD, N as N_WORDS,
+    P as P_WORDS, Q_MAX_TERMS, U256 as Words, W_G, W_Q,
+};
+use alloy_primitives::{hex, U256};
+use core::mem::MaybeUninit;
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-use revm_precompile::secp256r1::verify_impl as stock_verify;
+use revm_precompile::{secp256r1::verify_impl as stock_verify, Crypto, DefaultCrypto};
+
+const P: U256 = U256::from_limbs(P_WORDS.0);
+const N: U256 = U256::from_limbs(N_WORDS.0);
 
 fn encode(msg: U256, r: U256, s: U256, x: U256, y: U256) -> [u8; 160] {
     let mut bytes = [0; 160];
@@ -84,9 +91,11 @@ fn coordinate_and_scalar_boundaries() {
     assert_same(&encode(U256::ZERO, three, three, N + three, y), true);
 
     // Both inputs to the linear combination can be nonzero and still cancel.
-    let Affine { x: gx, y: gy } = Affine::GENERATOR;
+    let (gx, gy) = (
+        U256::from_limbs(G_ODD[0].x.0),
+        U256::from_limbs(G_ODD[0].y.0),
+    );
     let two = U256::from(2);
-    let (gx, gy) = (gx.0, gy.0);
     assert_same(&encode(N - two, two, U256::ONE, gx, gy), false);
     assert_same(&encode(two, two, U256::ONE, gx, P - gy), false);
 
@@ -141,5 +150,191 @@ fn random_signatures_match_stock() {
         input[32..96].copy_from_slice(&signature.to_bytes());
         input[96..128].copy_from_slice(&random_word(&mut state));
         assert_same(&input, false);
+    }
+}
+
+// keep: (a) RIP-7212 Wycheproof corpus (241 vectors) checked against vector verdicts and revm_precompile.
+#[test]
+fn wycheproof_vectors_match_verdicts() {
+    let mut pk = [0u8; 64];
+    let (mut seen, mut valid) = (0usize, 0usize);
+    for line in include_str!("../../../../core/src/p256_wycheproof.txt").lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields[..] {
+            ["key", key] => pk = hex::decode(key).unwrap().try_into().unwrap(),
+            [tc, verdict, msg, sig, ..] if !tc.starts_with('#') => {
+                let expected = verdict == "valid";
+                let msg = if msg == "-" {
+                    Vec::new()
+                } else {
+                    hex::decode(msg).unwrap()
+                };
+                let hash = DefaultCrypto.sha256(&msg);
+                let sig: [u8; 64] = hex::decode(sig).unwrap().try_into().unwrap();
+                let mut input = [0u8; 160];
+                input[..32].copy_from_slice(&hash);
+                input[32..96].copy_from_slice(&sig);
+                input[96..].copy_from_slice(&pk);
+                assert_same(&input, expected);
+                seen += 1;
+                valid += usize::from(expected);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((seen, valid), (241, 173));
+}
+
+// keep: (c) precomputed G_ODD table verified against p256 crate and wNAF invariants over boundary/random scalars.
+#[test]
+fn wnaf_and_g_table_match_reference() {
+    use alloy_primitives::U512;
+
+    for (i, entry) in G_ODD.iter().enumerate() {
+        let scalar = U256::from(2 * i + 1).to_be_bytes::<32>();
+        let key = SigningKey::from_slice(&scalar).unwrap();
+        let pt = key.verifying_key().to_encoded_point(false);
+        let bytes = pt.as_bytes();
+        assert_eq!(bytes[0], 0x04);
+        assert_eq!(
+            U256::from_limbs(entry.x.0).to_be_bytes::<32>(),
+            bytes[1..33],
+            "G_ODD[{i}].x mismatch"
+        );
+        assert_eq!(
+            U256::from_limbs(entry.y.0).to_be_bytes::<32>(),
+            bytes[33..65],
+            "G_ODD[{i}].y mismatch"
+        );
+    }
+
+    let check_wnaf = |k: U256| {
+        let words = Words(*k.as_limbs());
+        let mut g_buf = [MaybeUninit::uninit(); G_MAX_TERMS];
+        let mut q_buf = [MaybeUninit::uninit(); Q_MAX_TERMS];
+        let g_terms = wnaf_sparse::<W_G>(&words, &mut g_buf);
+        let q_terms = wnaf_sparse::<W_Q>(&words, &mut q_buf);
+        for (terms, w) in [(g_terms, W_G), (q_terms, W_Q)] {
+            let bound = 1i32 << (w - 1);
+            let mut last_bit: Option<usize> = None;
+            let mut pos = U512::ZERO;
+            let mut neg = U512::ZERO;
+            for term in terms {
+                let bit = usize::from(term.bit);
+                let d = term.digit;
+                assert_ne!(d, 0, "zero wNAF term at bit {bit} for k={k:#x}");
+                assert_ne!(d & 1, 0, "even wNAF digit {d} at bit {bit} for k={k:#x}");
+                assert!(
+                    i32::from(d).abs() < bound,
+                    "digit {d} out of range for W={w}"
+                );
+                if let Some(prev) = last_bit {
+                    assert!(
+                        bit >= prev + w,
+                        "digits at {prev} and {bit} closer than W={w}"
+                    );
+                }
+                last_bit = Some(bit);
+                let val = U512::from(u64::from(d.unsigned_abs())) << bit;
+                if d > 0 {
+                    pos += val;
+                } else {
+                    neg += val;
+                }
+            }
+            assert_eq!(
+                pos - neg,
+                U512::from(k),
+                "wNAF(W={w}) mismatch for k={k:#x}"
+            );
+        }
+    };
+
+    let boundaries = [
+        U256::ZERO,
+        U256::ONE,
+        U256::from(2),
+        U256::from(3),
+        U256::from(127),
+        U256::from(128),
+        U256::from(1u64 << 63),
+        U256::ONE << 64,
+        (U256::ONE << 64) - U256::ONE,
+        U256::ONE << 128,
+        U256::ONE << 192,
+        U256::ONE << 255,
+        N - U256::ONE,
+        N,
+        P,
+        U256::MAX - U256::ONE,
+        U256::MAX,
+        U256::from_limbs([0x5555_5555_5555_5555; 4]),
+        U256::from_limbs([0xaaaa_aaaa_aaaa_aaaa; 4]),
+    ];
+    for k in boundaries {
+        check_wnaf(k);
+    }
+    let mut state = 0x243f_6a88_85a3_08d3;
+    for _ in 0..256 {
+        check_wnaf(U256::from_be_bytes(random_word(&mut state)));
+    }
+}
+
+// keep: (c) field subtraction limb-borrow boundaries and affine ladder doubling/cancellation edges.
+#[test]
+fn field_sub_and_special_point_edges() {
+    let values = [
+        U256::ZERO,
+        U256::ONE,
+        U256::from(2),
+        U256::from(u64::MAX),
+        U256::ONE << 64,
+        (U256::ONE << 64) + U256::ONE,
+        (U256::ONE << 96) - U256::ONE,
+        U256::ONE << 96,
+        U256::ONE << 128,
+        U256::ONE << 192,
+        P - U256::from(2),
+        P - U256::ONE,
+    ];
+    for &a in &values {
+        let mut x = Words(*a.as_limbs());
+        sub_1_in_place(&mut x);
+        let expected_minus_1 = if a.is_zero() {
+            P - U256::ONE
+        } else {
+            a - U256::ONE
+        };
+        assert_eq!(U256::from_limbs(x.0), expected_minus_1, "sub_1({a:#x})");
+        for &b in &values {
+            let diff = sub_p(&Words(*a.as_limbs()), &Words(*b.as_limbs()));
+            let expected = if a >= b { a - b } else { a + (P - b) };
+            assert_eq!(U256::from_limbs(diff.0), expected, "sub_p({a:#x}, {b:#x})");
+        }
+    }
+
+    // Small multiples Q = ±kG exercise add_same_x (doubling and cancellation) inside the wNAF loop.
+    for k in [2u64, 3, 7, 15, 63, 127] {
+        let key = SigningKey::from_slice(&U256::from(k).to_be_bytes::<32>()).unwrap();
+        let pt = key.verifying_key().to_encoded_point(false);
+        let qx = U256::from_be_slice(&pt.as_bytes()[1..33]);
+        let qy = U256::from_be_slice(&pt.as_bytes()[33..65]);
+        // u1 = -k, u2 = 1 => u1*G + u2*(kG) = O (must reject).
+        assert_same(
+            &encode(N - U256::from(k), U256::ONE, U256::ONE, qx, qy),
+            false,
+        );
+        // u1 = k, u2 = 1 => u1*G + u2*(kG) = 2kG (add_same_x doubling branch).
+        let dbl = SigningKey::from_slice(&U256::from(2 * k).to_be_bytes::<32>()).unwrap();
+        let dbl_x =
+            U256::from_be_slice(&dbl.verifying_key().to_encoded_point(false).as_bytes()[1..33]);
+        let r = if dbl_x < N { dbl_x } else { dbl_x - N };
+        let z = U256::from(k).mul_mod(r, N);
+        assert_same(&encode(z, r, r, qx, qy), true);
+        // Negated key Q = -kG with u1 = k, u2 = 1 => O (must reject).
+        assert_same(
+            &encode(U256::from(k), U256::ONE, U256::ONE, qx, P - qy),
+            false,
+        );
     }
 }
