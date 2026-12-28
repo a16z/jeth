@@ -14,7 +14,9 @@
 )]
 
 use crate::advice::{advice_assert_eq, advice_u64};
-use crate::container::{self, popcnt16, TrieIndex};
+use crate::container::{
+    self, popcnt16, popcnt16_sparse, TrieIndex, META_KIND_BRANCH, META_KIND_SHIFT,
+};
 use crate::keccak_memo::AlignedB256;
 use crate::walk::{
     self, InlineStep, ParsedBranch, ParsedEntry, ParsedExt, TAG_EMPTY, TAG_INLINE_FLAG,
@@ -25,7 +27,6 @@ use alloy_primitives::{keccak256, Bytes, B256, U256};
 use alloy_trie::EMPTY_ROOT_HASH;
 use core::ops::Range;
 use tries::StatelessTrieError;
-use zeth_mpt::le_words_32;
 
 pub(crate) mod post_root;
 
@@ -51,6 +52,9 @@ pub(crate) const KIND_SLOW: u64 = 3;
 pub(crate) const SLOW_INLINE_BRANCH_BIT: u64 = 1u64 << 61;
 pub(crate) const PLAIN_OFF3_BIT: u64 = 1u64 << 61;
 pub(crate) const HASH_VALID_BIT: u64 = 1u64 << 60;
+pub(crate) const PLAIN_EDGE_EXACT_BIT: u64 = 1u64 << 59;
+pub(crate) const PLAIN_SINGLE_CHILD_BIT: u64 = 1u64 << 58;
+pub(crate) const PLAIN_CACHED_INDEX_MASK: u64 = (1u64 << 26) - 1;
 
 #[inline(always)]
 fn is_branch_info(info: u64) -> bool {
@@ -74,6 +78,15 @@ pub(crate) fn words_eq<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+#[inline(always)]
+fn assert_digest_eq(have: &[u64; 4], expected: &[u64; 4]) {
+    let diff = (have[0] ^ expected[0])
+        | (have[1] ^ expected[1])
+        | (have[2] ^ expected[2])
+        | (have[3] ^ expected[3]);
+    advice_assert_eq!(diff, 0);
 }
 
 #[inline(always)]
@@ -133,12 +146,6 @@ pub(crate) fn plain_branch_child_off(info: u64, nib: usize) -> usize {
 }
 
 #[inline(always)]
-fn encode_plain_branch_info(payload_off: u8, present_mask: u16) -> u64 {
-    let off_bit = if payload_off == 3 { PLAIN_OFF3_BIT } else { 0 };
-    (KIND_PLAIN_BRANCH << KIND_SHIFT) | off_bit | HASH_VALID_BIT | (u64::from(present_mask) << 16)
-}
-
-#[inline(always)]
 fn encode_leaf_info(path_off: u8, path_len: u8, val_off: u16) -> u64 {
     (KIND_LEAF << KIND_SHIFT)
         | HASH_VALID_BIT
@@ -168,8 +175,10 @@ enum SlotLookup {
 pub(crate) struct ResolverState {
     verified: Vec<[u64; 4]>,
     /// Per-slot descriptor (`0` = unhashed & unparsed; bit 60 = `HASH_VALID_BIT`):
-    /// - `KIND_PLAIN_BRANCH`: bit 61 = `payload_off - 2`, bits 16..32 = `present_mask`,
-    ///   bits 0..16 = `verified_mask` (pre-indexed mode only)
+    /// - `KIND_PLAIN_BRANCH`: bit 61 = `payload_off - 2`,
+    ///   bit 59 = `PLAIN_EDGE_EXACT_BIT` (`bits 32..58` hold `edge_offset`),
+    ///   bit 58 = `PLAIN_SINGLE_CHILD_BIT` (`bits 32..58` hold the sole `child_slot`),
+    ///   bits 16..32 = `present_mask`, bits 0..16 = `verified_mask` (pre-indexed mode only)
     /// - `KIND_LEAF`: bits 24..30 = `path_off`, bits 16..24 = `path_len`, bits 0..16 = `val_off`
     /// - `KIND_SLOW`: bit 61 = `0` (`exts[idx]`) or `1` (`inline_branches[idx]`), bits 0..32 = `idx`
     pub(crate) node_info: Vec<u64>,
@@ -180,9 +189,20 @@ pub(crate) struct ResolverState {
     /// parsed as a non-branch (or `< 32`-byte node) with a matching digest is rejected.
     unresolved_ext_children: Vec<[u64; 4]>,
     lookup: SlotLookup,
+    /// Preserves the exact `alloy_rlp::Error` across raw `u64`-returning auth
+    /// calls so the hot path returns `node_info` in a single register.
+    last_err: Option<alloy_rlp::Error>,
 }
 
 impl ResolverState {
+    #[cold]
+    #[inline(never)]
+    fn take_last_err(&mut self) -> alloy_rlp::Error {
+        self.last_err
+            .take()
+            .unwrap_or(alloy_rlp::Error::UnexpectedLength)
+    }
+
     #[inline(always)]
     pub(crate) fn verified_digest(&self, slot: usize) -> [u64; 4] {
         assert!(
@@ -192,8 +212,52 @@ impl ResolverState {
         self.verified[slot]
     }
 
+    #[inline(never)]
+    pub(crate) fn preindexed_branch_child_verified_non_single(
+        &self,
+        parent_slot: usize,
+        info: u64,
+        nib: usize,
+    ) -> usize {
+        let SlotLookup::PreIndexed(idx) = &self.lookup else {
+            unreachable!("verified_mask bit is only set in pre-indexed mode");
+        };
+        if (info & PLAIN_EDGE_EXACT_BIT) != 0 {
+            let offset = ((info >> 32) & PLAIN_CACHED_INDEX_MASK) as usize;
+            let present_mask = plain_branch_present_mask(info);
+            let rank = if present_mask == 0xffff {
+                nib
+            } else {
+                popcnt16(present_mask & ((1u16 << nib) - 1))
+            };
+            return (idx.edges[offset + rank] - 1) as usize;
+        }
+        idx.branch_child_verified(parent_slot, nib)
+    }
+
     #[inline(always)]
-    pub(crate) fn preindexed_branch_child_verified(&self, parent_slot: usize, nib: usize) -> usize {
+    pub(crate) fn preindexed_branch_child_verified_info(
+        &self,
+        parent_slot: usize,
+        info: u64,
+        nib: usize,
+    ) -> usize {
+        if (info & PLAIN_EDGE_EXACT_BIT) != 0 {
+            let SlotLookup::PreIndexed(idx) = &self.lookup else {
+                unreachable!("verified_mask bit is only set in pre-indexed mode");
+            };
+            let offset = ((info >> 32) & PLAIN_CACHED_INDEX_MASK) as usize;
+            let present_mask = plain_branch_present_mask(info);
+            let rank = if present_mask == 0xffff {
+                nib
+            } else {
+                popcnt16(present_mask & ((1u16 << nib) - 1))
+            };
+            return (idx.edges[offset + rank] - 1) as usize;
+        }
+        if (info & PLAIN_SINGLE_CHILD_BIT) != 0 {
+            return ((info >> 32) & PLAIN_CACHED_INDEX_MASK) as usize;
+        }
         match &self.lookup {
             SlotLookup::PreIndexed(idx) => idx.branch_child_verified(parent_slot, nib),
             SlotLookup::Legacy { .. } => {
@@ -299,9 +363,7 @@ impl ResolverState {
         if inserted {
             self.unresolved_ext_children.push(digest);
         }
-        let auth = self.authenticate_child_slot(
-            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
-        );
+        let auth = self.authenticate_child_words(witness, child_slot, &digest);
         if inserted {
             if let Some(pos) = self
                 .unresolved_ext_children
@@ -322,22 +384,46 @@ impl ResolverState {
     }
 
     #[inline(always)]
-    fn parse_and_store_info(&mut self, witness: &[Bytes], slot: usize) -> alloy_rlp::Result<u64> {
-        let entry = &witness[slot];
-        if let Some((payload_off, present_mask)) = walk::parse_plain_branch_fast(entry) {
-            let new_info = encode_plain_branch_info(payload_off, present_mask);
-            self.node_info[slot] = new_info;
-            return Ok(new_info);
+    fn parse_and_store_info_raw(&mut self, witness: &[Bytes], slot: usize, entry: &[u8]) -> u64 {
+        let info = walk::parse_plain_branch_info(entry);
+        if info != 0 {
+            self.node_info[slot] = info;
+            return info;
         }
-        if let Some((path_off, path_len, val_off)) = walk::parse_leaf_fast(entry) {
+        let info = walk::parse_leaf_info(entry);
+        if info != 0 {
             if !self.unresolved_ext_children.is_empty() {
-                self.reject_if_unresolved_ext_child(slot)?;
+                if let Err(err) = self.reject_if_unresolved_ext_child(slot) {
+                    self.last_err = Some(err);
+                    return 0;
+                }
             }
-            let new_info = encode_leaf_info(path_off, path_len, val_off);
-            self.node_info[slot] = new_info;
-            return Ok(new_info);
+            self.node_info[slot] = info;
+            return info;
         }
-        self.parse_slow_and_store(witness, slot)
+        self.parse_slow_and_store_raw(witness, slot)
+    }
+
+    #[inline]
+    fn parse_and_store_info(&mut self, witness: &[Bytes], slot: usize) -> alloy_rlp::Result<u64> {
+        let info = self.parse_and_store_info_raw(witness, slot, &witness[slot]);
+        if info == 0 {
+            Err(self.take_last_err())
+        } else {
+            Ok(info)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_slow_and_store_raw(&mut self, witness: &[Bytes], slot: usize) -> u64 {
+        match self.parse_slow_and_store(witness, slot) {
+            Ok(info) => info,
+            Err(err) => {
+                self.last_err = Some(err);
+                0
+            }
+        }
     }
 
     #[cold]
@@ -367,7 +453,7 @@ impl ResolverState {
                 let info = (KIND_SLOW << KIND_SHIFT) | HASH_VALID_BIT | u64::from(idx);
                 self.node_info[slot] = info;
                 if child_tag == TAG_UNVERIFIED_DIGEST {
-                    let digest = le_words_32(&witness[slot][child_off + 1..]);
+                    let digest = walk::read_le_words_32(&witness[slot][child_off + 1..]);
                     if let Err(err) =
                         self.validate_ext_child_digest(witness, slot, idx as usize, digest)
                     {
@@ -394,78 +480,59 @@ impl ResolverState {
         }
     }
 
-    /// Authenticate `witness[slot]` against `(w0, w1, w2, w3)`, parse it if
-    /// needed, and return its updated `node_info` descriptor. Keeping the four
-    /// digest words as scalar parameters keeps them in `a4..a7` and returns
-    /// `Result<u64>` in `a0..a1` with zero stack spills on riscv64.
     #[inline(never)]
-    fn authenticate_slot(
+    fn authenticate_slot_words_raw(
         &mut self,
         witness: &[Bytes],
         slot: usize,
-        w0: u64,
-        w1: u64,
-        w2: u64,
-        w3: u64,
-    ) -> alloy_rlp::Result<u64> {
+        expected: &[u64; 4],
+    ) -> u64 {
         assert!(slot < witness.len(), "MPT: witness slot out of bounds");
         let info = self.node_info[slot];
         if info == 0 {
-            let have = keccak256_words(&witness[slot]);
-            advice_assert_eq!(have[0], w0);
-            advice_assert_eq!(have[1], w1);
-            advice_assert_eq!(have[2], w2);
-            advice_assert_eq!(have[3], w3);
+            let entry = &witness[slot];
+            let have = keccak256_words(entry);
+            assert_digest_eq(&have, expected);
             self.verified[slot] = have;
-            return self.parse_and_store_info(witness, slot);
+            return self.parse_and_store_info_raw(witness, slot, entry);
         }
-        self.authenticate_slot_warm(witness, slot, w0, w1, w2, w3)
+        self.authenticate_slot_warm_raw(witness, slot, expected)
     }
 
-    /// Authenticate a non-root child referenced by a 32-byte digest.
-    ///
-    /// Canonical Ethereum MPT (Yellow Paper Appendix D) embeds children shorter
-    /// than 32 bytes inline rather than referencing them by digest; enforcing
-    /// `len >= 32` keeps `post_root`'s re-encoding consistent with `zeth-mpt`
-    /// digest caching.
     #[inline(always)]
-    fn authenticate_child_slot(
+    fn authenticate_child_words(
         &mut self,
         witness: &[Bytes],
         slot: usize,
-        w0: u64,
-        w1: u64,
-        w2: u64,
-        w3: u64,
+        expected: &[u64; 4],
     ) -> alloy_rlp::Result<u64> {
         assert!(slot < witness.len(), "MPT: witness slot out of bounds");
         if witness[slot].len() < 32 {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
-        self.authenticate_slot(witness, slot, w0, w1, w2, w3)
+        let info = self.authenticate_slot_words_raw(witness, slot, expected);
+        if info == 0 {
+            Err(self.take_last_err())
+        } else {
+            Ok(info)
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn authenticate_slot_warm(
+    fn authenticate_slot_warm_raw(
         &mut self,
         witness: &[Bytes],
         slot: usize,
-        w0: u64,
-        w1: u64,
-        w2: u64,
-        w3: u64,
-    ) -> alloy_rlp::Result<u64> {
+        expected: &[u64; 4],
+    ) -> u64 {
         let info = self.node_info[slot];
         let have = self.verified[slot];
-        advice_assert_eq!(have[0], w0);
-        advice_assert_eq!(have[1], w1);
-        advice_assert_eq!(have[2], w2);
-        advice_assert_eq!(have[3], w3);
+        assert_digest_eq(&have, expected);
         if (info >> KIND_SHIFT) != 0 {
-            return Ok(info);
+            return info;
         }
-        self.parse_and_store_info(witness, slot)
+        self.parse_and_store_info_raw(witness, slot, &witness[slot])
     }
 
     #[cold]
@@ -473,16 +540,124 @@ impl ResolverState {
     fn resolve_legacy_child(
         &mut self,
         witness: &[Bytes],
-        w0: u64,
-        w1: u64,
-        w2: u64,
-        w3: u64,
+        digest: &[u64; 4],
     ) -> alloy_rlp::Result<(usize, u64)> {
-        let hint = advice_u64!(self.legacy_hint([w0, w1, w2, w3]));
+        let hint = advice_u64!(self.legacy_hint(*digest));
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
-        let child_info = self.authenticate_child_slot(witness, child_slot, w0, w1, w2, w3)?;
+        let child_info = self.authenticate_child_words(witness, child_slot, digest)?;
         Ok((child_slot, child_info))
+    }
+
+    /// Resolve and authenticate an unverified child edge of an authenticated
+    /// plain branch in pre-indexed mode. Enforces `entry.len() >= 32` (Yellow
+    /// Paper Appendix D) and returns `(child_slot, child_info)` in registers
+    /// (`child_info == 0` with `self.last_err` populated on error).
+    #[inline(never)]
+    fn resolve_plain_child_preindexed_raw(
+        &mut self,
+        witness: &[Bytes],
+        parent_slot: usize,
+        info: u64,
+        nib: usize,
+    ) -> (usize, u64) {
+        let present_mask = plain_branch_present_mask(info);
+        let bit = 1u64 << nib;
+        let (rlp_rank, off) = if present_mask == 0xffff {
+            (nib, 3 + nib + (nib << 5))
+        } else {
+            let r = popcnt16(present_mask & ((1u16 << nib) - 1));
+            (r, plain_branch_payload_off(info) + nib + (r << 5))
+        };
+        let SlotLookup::PreIndexed(idx) = &self.lookup else {
+            unreachable!("checked PreIndexed in caller");
+        };
+        let (hint, extra_bits) = if (info & PLAIN_EDGE_EXACT_BIT) == 0 {
+            let meta = idx.node_meta[parent_slot];
+            assert!(
+                (meta >> META_KIND_SHIFT) == META_KIND_BRANCH,
+                "MPT: unresolved node access"
+            );
+            let meta_mask = meta & 0xffff;
+            assert!((meta_mask & bit) != 0, "MPT: unresolved node access");
+            let offset = ((meta >> 16) & 0xffff_ffff) as usize;
+            if meta_mask == bit {
+                let h = idx.edges[offset];
+                let c = h.wrapping_sub(1) as usize;
+                let extra = if h != 0 && c <= PLAIN_CACHED_INDEX_MASK as usize {
+                    PLAIN_SINGLE_CHILD_BIT | ((c as u64) << 32)
+                } else {
+                    0
+                };
+                (h, extra)
+            } else if meta_mask == u64::from(present_mask) {
+                let extra = if offset <= PLAIN_CACHED_INDEX_MASK as usize {
+                    PLAIN_EDGE_EXACT_BIT | ((offset as u64) << 32)
+                } else {
+                    0
+                };
+                (idx.edges[offset + rlp_rank], extra)
+            } else {
+                let rank = popcnt16_sparse((meta_mask as u16) & ((1u16 << nib) - 1));
+                (idx.edges[offset + rank], 0)
+            }
+        } else {
+            let offset = ((info >> 32) & PLAIN_CACHED_INDEX_MASK) as usize;
+            (idx.edges[offset + rlp_rank], 0u64)
+        };
+        assert!(hint != 0, "MPT: unresolved node access");
+        let c = (hint - 1) as usize;
+        assert!(c < witness.len(), "MPT: witness slot out of bounds");
+        let entry = &witness[c];
+        if entry.len() < 32 {
+            self.last_err = Some(alloy_rlp::Error::UnexpectedLength);
+            return (0, 0);
+        }
+        let Some(expected) = witness[parent_slot]
+            .get(off + 1..off + 33)
+            .and_then(<[u8]>::first_chunk::<32>)
+        else {
+            unreachable!("authenticated plain branch child digest in bounds");
+        };
+        let updated_parent_info = info | bit | extra_bits;
+        let child_info = self.node_info[c];
+        let ci = if child_info == 0 {
+            let have = keccak256_words(entry);
+            let want = walk::read_le_words_32_array(expected);
+            assert_digest_eq(&have, &want);
+            self.verified[c] = have;
+            self.parse_and_store_info_raw(witness, c, entry)
+        } else {
+            let want = walk::read_le_words_32_array(expected);
+            self.authenticate_slot_warm_raw(witness, c, &want)
+        };
+        if ci == 0 {
+            return (0, 0);
+        }
+        self.node_info[parent_slot] = updated_parent_info;
+        (c, ci)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resolve_plain_branch_child(
+        &mut self,
+        witness: &[Bytes],
+        parent_slot: usize,
+        info: u64,
+        nib: usize,
+    ) -> alloy_rlp::Result<usize> {
+        if matches!(self.lookup, SlotLookup::PreIndexed(_)) {
+            let (c, ci) = self.resolve_plain_child_preindexed_raw(witness, parent_slot, info, nib);
+            if ci == 0 {
+                return Err(self.take_last_err());
+            }
+            return Ok(c);
+        }
+        let off = plain_branch_child_off(info, nib);
+        let digest = walk::read_le_words_32(&witness[parent_slot][off + 1..]);
+        let (c, _) = self.resolve_legacy_child(witness, &digest)?;
+        Ok(c)
     }
 
     #[inline]
@@ -499,9 +674,7 @@ impl ResolverState {
         };
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
-        self.authenticate_child_slot(
-            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
-        )?;
+        self.authenticate_child_words(witness, child_slot, &digest)?;
         Ok((child_slot, is_preindexed))
     }
 
@@ -518,9 +691,7 @@ impl ResolverState {
         };
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
-        let child_info = self.authenticate_child_slot(
-            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
-        )?;
+        let child_info = self.authenticate_child_words(witness, child_slot, &digest)?;
         if !is_branch_info(child_info) {
             return Err(alloy_rlp::Error::Custom(
                 "extension node with invalid child",
@@ -542,11 +713,17 @@ impl ResolverState {
         };
         assert!(hint != 0, "MPT: unresolved node access");
         let child_slot = (hint - 1) as usize;
-        self.authenticate_slot(
-            witness, child_slot, digest[0], digest[1], digest[2], digest[3],
-        )?;
+        let info = self.authenticate_slot_words_raw(witness, child_slot, &digest);
+        if info == 0 {
+            return Err(self.take_last_err());
+        }
         Ok(child_slot)
     }
+}
+
+enum SlowStep {
+    Continue(usize, u64, usize),
+    Done(Option<(usize, Range<usize>)>),
 }
 
 #[derive(Debug, Clone)]
@@ -566,7 +743,7 @@ impl WitnessResolver {
                 assert_eq!(digests.len(), n, "trusted digest count");
                 let mut words = Vec::with_capacity(n);
                 for d in digests {
-                    words.push(le_words_32(d));
+                    words.push(walk::read_le_words_32_array(d));
                 }
                 (words, alloc::vec![HASH_VALID_BIT; n], true)
             }
@@ -591,6 +768,7 @@ impl WitnessResolver {
                 exts: Vec::new(),
                 unresolved_ext_children: Vec::new(),
                 lookup,
+                last_err: None,
             },
         }
     }
@@ -647,6 +825,7 @@ impl WitnessResolver {
                 exts: Vec::new(),
                 unresolved_ext_children: Vec::new(),
                 lookup: SlotLookup::PreIndexed(index),
+                last_err: None,
             },
         }
     }
@@ -678,7 +857,7 @@ impl WitnessResolver {
         &mut self,
         pre_state_root: B256,
     ) -> Result<AccountRoot, StatelessTrieError> {
-        let root_words = le_words_32(pre_state_root.as_slice());
+        let root_words = walk::read_le_words_32_array(&pre_state_root.0);
         if words_eq(&root_words, &EMPTY_ROOT_WORDS) {
             if matches!(
                 self.state.lookup,
@@ -749,7 +928,78 @@ impl WitnessResolver {
         }
     }
 
-    fn walk_from_slot_at(
+    #[cold]
+    #[inline(never)]
+    fn walk_slow_step(
+        &mut self,
+        slot: usize,
+        info: u64,
+        key: &B256,
+        mut depth: usize,
+    ) -> alloy_rlp::Result<SlowStep> {
+        let idx = (info & 0xffff_ffff) as usize;
+        if (info & SLOW_INLINE_BRANCH_BIT) != 0 {
+            if depth >= 64 {
+                return Ok(SlowStep::Done(None));
+            }
+            let nib = walk::key_nibble(key, depth) as usize;
+            depth += 1;
+            let tag = self.state.inline_branches[idx].tags[nib];
+            if tag == TAG_EMPTY {
+                Ok(SlowStep::Done(None))
+            } else if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
+                let next_slot = (tag - TAG_SLOT_BASE) as usize;
+                let next_info = self.state.node_info[next_slot];
+                Ok(SlowStep::Continue(next_slot, next_info, depth))
+            } else if tag == TAG_UNVERIFIED_DIGEST {
+                let off = self.state.inline_branches[idx].offsets[nib] as usize;
+                let digest = walk::read_le_words_32(&self.witness[slot][off + 1..]);
+                let (child_slot, _) =
+                    self.state
+                        .resolve_branch_child(&self.witness, slot, nib, digest)?;
+                self.state.inline_branches[idx].tags[nib] = TAG_SLOT_BASE + child_slot as u32;
+                let next_info = self.state.node_info[child_slot];
+                Ok(SlowStep::Continue(child_slot, next_info, depth))
+            } else {
+                let off = self.state.inline_branches[idx].offsets[nib] as usize;
+                let len = (tag & !TAG_INLINE_FLAG) as usize;
+                Ok(SlowStep::Done(
+                    self.walk_inline_from_span(slot, off, len, key, depth)?,
+                ))
+            }
+        } else {
+            let ext = self.state.exts[idx];
+            let compact =
+                &self.witness[slot][ext.path_off as usize..(ext.path_off + ext.path_len) as usize];
+            let Some(matched) = walk::match_path(compact, key, depth, false) else {
+                return Ok(SlowStep::Done(None));
+            };
+            depth += matched;
+            let tag = ext.child_tag;
+            if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
+                let next_slot = (tag - TAG_SLOT_BASE) as usize;
+                let next_info = self.state.node_info[next_slot];
+                Ok(SlowStep::Continue(next_slot, next_info, depth))
+            } else if tag == TAG_UNVERIFIED_DIGEST {
+                let off = ext.child_off as usize;
+                let digest = walk::read_le_words_32(&self.witness[slot][off + 1..]);
+                let child_slot = self.state.resolve_ext_child(&self.witness, slot, digest)?;
+                self.state.exts[idx].child_tag = TAG_SLOT_BASE + child_slot as u32;
+                let next_info = self.state.node_info[child_slot];
+                Ok(SlowStep::Continue(child_slot, next_info, depth))
+            } else {
+                let off = ext.child_off as usize;
+                let len = (tag & !TAG_INLINE_FLAG) as usize;
+                Ok(SlowStep::Done(
+                    self.walk_inline_from_span(slot, off, len, key, depth)?,
+                ))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn walk_legacy_at(
         &mut self,
         start_slot: usize,
         key: &B256,
@@ -770,101 +1020,100 @@ impl WitnessResolver {
                 if (u64::from(present_mask) & bit) == 0 {
                     return Ok(None);
                 }
+                let off = plain_branch_child_off(info, nib);
+                let digest = walk::read_le_words_32(&self.witness[slot][off + 1..]);
+                let (child_slot, child_info) =
+                    self.state.resolve_legacy_child(&self.witness, &digest)?;
+                slot = child_slot;
+                info = child_info;
+            } else if kind == KIND_LEAF {
+                let path_off = ((info >> 24) & 0x3f) as usize;
+                let path_len = ((info >> 16) & 0xff) as usize;
+                let val_off = (info & 0xffff) as usize;
+                let entry = &self.witness[slot];
+                if walk::match_leaf_path(&entry[path_off..path_off + path_len], key, depth) {
+                    return Ok(Some((slot, val_off..entry.len())));
+                }
+                return Ok(None);
+            } else if kind == KIND_SLOW {
+                match self.walk_slow_step(slot, info, key, depth)? {
+                    SlowStep::Continue(s, i, d) => {
+                        slot = s;
+                        info = i;
+                        depth = d;
+                    }
+                    SlowStep::Done(res) => return Ok(res),
+                }
+            } else {
+                unreachable!("walk_from_slot_at requires a verified slot");
+            }
+        }
+    }
+
+    fn walk_from_slot_at(
+        &mut self,
+        start_slot: usize,
+        key: &B256,
+        mut depth: usize,
+    ) -> alloy_rlp::Result<Option<(usize, Range<usize>)>> {
+        if !matches!(self.state.lookup, SlotLookup::PreIndexed(_)) {
+            return self.walk_legacy_at(start_slot, key, depth);
+        }
+        let key_w0 = u64::from_le_bytes(key.0.as_chunks::<8>().0[0]);
+        let mut slot = start_slot;
+        let mut info = self.state.node_info[slot];
+        loop {
+            let kind = info >> KIND_SHIFT;
+            if kind == KIND_PLAIN_BRANCH {
+                let nib = if depth < 16 {
+                    ((key_w0 >> ((depth ^ 1) << 2)) & 0xf) as usize
+                } else {
+                    if depth >= 64 {
+                        return Ok(None);
+                    }
+                    walk::key_nibble(key, depth) as usize
+                };
+                depth += 1;
+                let bit = 1u64 << nib;
+                let present_mask = plain_branch_present_mask(info);
+                if (u64::from(present_mask) & bit) == 0 {
+                    return Ok(None);
+                }
                 if (info & bit) != 0 {
-                    slot = self.state.preindexed_branch_child_verified(slot, nib);
+                    slot = self
+                        .state
+                        .preindexed_branch_child_verified_info(slot, info, nib);
                     info = self.state.node_info[slot];
                 } else {
-                    let off = plain_branch_child_off(info, nib);
-                    let [w0, w1, w2, w3] = le_words_32(&self.witness[slot][off + 1..]);
-                    let (child_slot, child_info) = match &self.state.lookup {
-                        SlotLookup::PreIndexed(idx) => {
-                            let hint = idx.branch_child(slot, nib);
-                            assert!(hint != 0, "MPT: unresolved node access");
-                            let c = (hint - 1) as usize;
-                            let ci = self.state.authenticate_child_slot(
-                                &self.witness,
-                                c,
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                            )?;
-                            self.state.node_info[slot] = info | bit;
-                            (c, ci)
-                        }
-                        SlotLookup::Legacy { .. } => {
-                            self.state
-                                .resolve_legacy_child(&self.witness, w0, w1, w2, w3)?
-                        }
-                    };
-                    slot = child_slot;
-                    info = child_info;
+                    let (c, ci) = self.state.resolve_plain_child_preindexed_raw(
+                        &self.witness,
+                        slot,
+                        info,
+                        nib,
+                    );
+                    if ci == 0 {
+                        return Err(self.state.take_last_err());
+                    }
+                    slot = c;
+                    info = ci;
                 }
             } else if kind == KIND_LEAF {
                 let path_off = ((info >> 24) & 0x3f) as usize;
                 let path_len = ((info >> 16) & 0xff) as usize;
                 let val_off = (info & 0xffff) as usize;
                 let entry = &self.witness[slot];
-                if walk::match_path(&entry[path_off..path_off + path_len], key, depth, true)
-                    .is_some()
-                {
+                if walk::match_leaf_path(&entry[path_off..path_off + path_len], key, depth) {
                     return Ok(Some((slot, val_off..entry.len())));
                 }
                 return Ok(None);
             } else if kind == KIND_SLOW {
-                let idx = (info & 0xffff_ffff) as usize;
-                if (info & SLOW_INLINE_BRANCH_BIT) != 0 {
-                    if depth >= 64 {
-                        return Ok(None);
+                match self.walk_slow_step(slot, info, key, depth)? {
+                    SlowStep::Continue(s, i, d) => {
+                        slot = s;
+                        info = i;
+                        depth = d;
                     }
-                    let nib = walk::key_nibble(key, depth) as usize;
-                    depth += 1;
-                    let tag = self.state.inline_branches[idx].tags[nib];
-                    if tag == TAG_EMPTY {
-                        return Ok(None);
-                    } else if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
-                        slot = (tag - TAG_SLOT_BASE) as usize;
-                        info = self.state.node_info[slot];
-                    } else if tag == TAG_UNVERIFIED_DIGEST {
-                        let off = self.state.inline_branches[idx].offsets[nib] as usize;
-                        let digest = le_words_32(&self.witness[slot][off + 1..]);
-                        let (child_slot, _) =
-                            self.state
-                                .resolve_branch_child(&self.witness, slot, nib, digest)?;
-                        self.state.inline_branches[idx].tags[nib] =
-                            TAG_SLOT_BASE + child_slot as u32;
-                        slot = child_slot;
-                        info = self.state.node_info[slot];
-                    } else {
-                        let off = self.state.inline_branches[idx].offsets[nib] as usize;
-                        let len = (tag & !TAG_INLINE_FLAG) as usize;
-                        return self.walk_inline_from_span(slot, off, len, key, depth);
-                    }
-                } else {
-                    let ext = self.state.exts[idx];
-                    let compact = &self.witness[slot]
-                        [ext.path_off as usize..(ext.path_off + ext.path_len) as usize];
-                    let Some(matched) = walk::match_path(compact, key, depth, false) else {
-                        return Ok(None);
-                    };
-                    depth += matched;
-                    let tag = ext.child_tag;
-                    if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
-                        slot = (tag - TAG_SLOT_BASE) as usize;
-                        info = self.state.node_info[slot];
-                    } else if tag == TAG_UNVERIFIED_DIGEST {
-                        let off = ext.child_off as usize;
-                        let digest = le_words_32(&self.witness[slot][off + 1..]);
-                        let child_slot =
-                            self.state.resolve_ext_child(&self.witness, slot, digest)?;
-                        self.state.exts[idx].child_tag = TAG_SLOT_BASE + child_slot as u32;
-                        slot = child_slot;
-                        info = self.state.node_info[slot];
-                    } else {
-                        let off = ext.child_off as usize;
-                        let len = (tag & !TAG_INLINE_FLAG) as usize;
-                        return self.walk_inline_from_span(slot, off, len, key, depth);
-                    }
+                    SlowStep::Done(res) => return Ok(res),
                 }
             } else {
                 unreachable!("walk_from_slot_at requires a verified slot");
@@ -879,7 +1128,7 @@ impl WitnessResolver {
     ) -> alloy_rlp::Result<Option<U256>> {
         match self.walk_from_slot(root_slot, key)? {
             None => Ok(None),
-            Some((slot, range)) => alloy_rlp::decode_exact(&self.witness[slot][range]).map(Some),
+            Some((slot, range)) => decode_u256_fast(&self.witness[slot][range]).map(Some),
         }
     }
 
@@ -899,6 +1148,94 @@ impl WitnessResolver {
             scratch,
         )
     }
+}
+
+#[inline(always)]
+fn read_be_u64_short(bytes: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in bytes {
+        v = (v << 8) | u64::from(b);
+    }
+    v
+}
+
+#[inline]
+pub(crate) fn decode_u256_fast_inner(bytes: &[u8]) -> Option<U256> {
+    let (&b0, rest) = bytes.split_first()?;
+    if rest.is_empty() {
+        if b0 == 0x80 {
+            return Some(U256::ZERO);
+        }
+        if b0 > 0 && b0 < 0x80 {
+            return Some(U256::from_limbs([u64::from(b0), 0, 0, 0]));
+        }
+        return None;
+    }
+    let len = rest.len();
+    if len > 32 || b0 != 0x80u8.wrapping_add(len as u8) {
+        return None;
+    }
+    let first = rest[0];
+    if first == 0 || (len == 1 && first < 0x80) {
+        return None;
+    }
+    if len <= 8 {
+        let lo = match rest.first_chunk::<8>() {
+            Some(arr) => u64::from_be_bytes(*arr),
+            None => read_be_u64_short(rest),
+        };
+        return Some(U256::from_limbs([lo, 0, 0, 0]));
+    }
+    if len <= 16 {
+        let (hi, lo) = rest.split_at(len - 8);
+        let Some(lo_arr) = lo.first_chunk::<8>() else {
+            unreachable!("lo has 8 bytes");
+        };
+        return Some(U256::from_limbs([
+            u64::from_be_bytes(*lo_arr),
+            read_be_u64_short(hi),
+            0,
+            0,
+        ]));
+    }
+    if len <= 24 {
+        let (hi, lo16) = rest.split_at(len - 16);
+        let Some(lo_arr) = lo16.first_chunk::<16>() else {
+            unreachable!("lo16 has 16 bytes");
+        };
+        let chunks = lo_arr.as_chunks::<8>().0;
+        return Some(U256::from_limbs([
+            u64::from_be_bytes(chunks[1]),
+            u64::from_be_bytes(chunks[0]),
+            read_be_u64_short(hi),
+            0,
+        ]));
+    }
+    if let Some(arr) = rest.first_chunk::<32>() {
+        let chunks = arr.as_chunks::<8>().0;
+        return Some(U256::from_limbs([
+            u64::from_be_bytes(chunks[3]),
+            u64::from_be_bytes(chunks[2]),
+            u64::from_be_bytes(chunks[1]),
+            u64::from_be_bytes(chunks[0]),
+        ]));
+    }
+    let (hi, lo24) = rest.split_at(len - 24);
+    let Some(lo_arr) = lo24.first_chunk::<24>() else {
+        unreachable!("lo24 has 24 bytes");
+    };
+    let chunks = lo_arr.as_chunks::<8>().0;
+    Some(U256::from_limbs([
+        u64::from_be_bytes(chunks[2]),
+        u64::from_be_bytes(chunks[1]),
+        u64::from_be_bytes(chunks[0]),
+        read_be_u64_short(hi),
+    ]))
+}
+
+#[inline]
+pub(crate) fn decode_u256_fast(bytes: &[u8]) -> alloy_rlp::Result<U256> {
+    decode_u256_fast_inner(bytes).ok_or(alloy_rlp::Error::Custom("invalid u256 rlp"))
 }
 
 #[cfg(test)]
@@ -1862,7 +2199,7 @@ mod tests {
                     };
                     let warm_key = if n1 < n2 { k1 } else { k2 };
                     assert!(resolver.walk_from_slot(root_slot, &warm_key).is_ok());
-                    let wrong_digest = le_words_32(rng.b256().as_slice());
+                    let wrong_digest = walk::read_le_words_32(rng.b256().as_slice());
                     let storage_alias =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             resolver.resolve_storage_root(2, wrong_digest)
@@ -1884,6 +2221,45 @@ mod tests {
             total += check_malformed_rlp(&mut rng, 1_500);
             total += check_warm_slot_aliasing(&mut rng, 1_000);
             assert_eq!(total, 10_000);
+        }
+
+        #[test]
+        fn decode_u256_fast_matches_alloy_rlp_boundaries() {
+            let valid_vals = [
+                U256::ZERO,
+                U256::from(1u64),
+                U256::from(0x7fu64),
+                U256::from(0x80u64),
+                U256::from(0xffu64),
+                U256::from(u64::MAX),
+                U256::from_limbs([0, 1, 0, 0]),
+                U256::from_limbs([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00, 0x1234, 0]),
+                U256::MAX,
+            ];
+            for val in valid_vals {
+                let enc = alloy_rlp::encode(val);
+                assert_eq!(decode_u256_fast(&enc), Ok(val));
+            }
+            let invalid: &[&[u8]] = &[
+                &[],
+                &[0x00],
+                &[0x81],
+                &[0x81, 0x00],
+                &[0x81, 0x7f],
+                &[0x82, 0x00, 0x01],
+                &[0x82, 0x01, 0x02, 0x03],
+                &[0xc1, 0x01],
+                &[0x80, 0x00],
+                &[0x01, 0x02],
+                &[
+                    0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ];
+            for &raw in invalid {
+                assert!(alloy_rlp::decode_exact::<U256>(raw).is_err());
+                assert!(decode_u256_fast(raw).is_err());
+            }
         }
     }
 }
