@@ -13,9 +13,13 @@ use super::entry::JournalEntryTr;
 use auto_impl::auto_impl;
 use database_interface::Database;
 use primitives::{
-    hash_map::Entry, Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY,
-    U256,
+    Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY, U256,
 };
+#[cfg(not(all(
+    not(feature = "std"),
+    any(target_arch = "riscv64", feature = "hashbrown-cache")
+)))]
+use primitives::hash_map::Entry;
 use state::{Account, Bytecode, EvmStorageSlot};
 use std::vec::Vec;
 
@@ -163,60 +167,262 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
     /// If storage is cold and skip_cold_load is true, it will return [`JournalLoadError::ColdLoadSkipped`] error.
     ///
     /// Does not erase the db error.
-    #[inline(never)]
+    #[inline]
     pub fn sload_concrete_error(
         &mut self,
         key: StorageKey,
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        let is_newly_created = self.account.is_created();
-        let (slot, is_cold) = match self.account.storage.entry(key) {
+        let mut hint = usize::MAX;
+        self.sload_concrete_error_cached(key, skip_cold_load, &mut hint)
+    }
+
+    /// Loads the storage slot using an optional `hashbrown` bucket hint on `no_std`.
+    #[doc(hidden)]
+    #[cfg(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    ))]
+    #[inline(always)]
+    pub fn sload_concrete_error_cached(
+        &mut self,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        Self::sload_parts_cached(
+            self.account,
+            self.db,
+            self.access_list,
+            self.journal_entries,
+            self.transaction_id,
+            self.address,
+            key,
+            skip_cold_load,
+            storage_hint,
+        )
+    }
+
+    /// Loads the storage slot directly from disjoint journal fields to avoid
+    /// materializing `JournaledAccount` on the stack on the hot path.
+    #[doc(hidden)]
+    #[cfg(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    ))]
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint journal fields avoid spilling a temporary JournaledAccount on the hot path"
+    )]
+    pub fn sload_parts_cached<'acc>(
+        account: &'acc mut Account,
+        db: &mut DB,
+        access_list: &AddressMap<HashSet<StorageKey>>,
+        journal_entries: &mut Vec<ENTRY>,
+        transaction_id: usize,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let storage_ptr: *mut _ = &mut account.storage;
+        // SAFETY: `storage_ptr` derives from `&mut account.storage`. On `Some`,
+        // we return immediately without touching `account` again; on `None`, no
+        // borrow survives into `sload_vacant_parts`.
+        if let Some(slot) = unsafe { (*storage_ptr).get_mut_cached(storage_hint, &key) } {
+            let is_cold = if slot.is_cold_transaction_id(transaction_id) {
+                Self::sload_warm_existing(
+                    slot,
+                    access_list,
+                    journal_entries,
+                    transaction_id,
+                    address,
+                    key,
+                    skip_cold_load,
+                )?
+            } else {
+                false
+            };
+            return Ok(StateLoad::new(slot, is_cold));
+        }
+        Self::sload_vacant_parts(
+            account,
+            db,
+            access_list,
+            journal_entries,
+            transaction_id,
+            address,
+            key,
+            skip_cold_load,
+            storage_hint,
+        )
+    }
+
+    #[cfg(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn sload_warm_existing(
+        slot: &mut EvmStorageSlot,
+        access_list: &AddressMap<HashSet<StorageKey>>,
+        journal_entries: &mut Vec<ENTRY>,
+        transaction_id: usize,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<bool, JournalLoadError<DB::Error>> {
+        let is_cold = access_list
+            .get(&address)
+            .and_then(|v| v.get(&key))
+            .is_none();
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+        slot.mark_warm_with_transaction_id(transaction_id);
+        if is_cold {
+            journal_entries.push(ENTRY::storage_warmed(address, key));
+        }
+        Ok(is_cold)
+    }
+
+    #[cfg(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    ))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint journal fields avoid spilling a temporary JournaledAccount on the hot path"
+    )]
+    fn sload_vacant_parts<'acc>(
+        account: &'acc mut Account,
+        db: &mut DB,
+        access_list: &AddressMap<HashSet<StorageKey>>,
+        journal_entries: &mut Vec<ENTRY>,
+        transaction_id: usize,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let is_cold = access_list
+            .get(&address)
+            .and_then(|v| v.get(&key))
+            .is_none();
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+        let value = if account.is_created() {
+            StorageValue::ZERO
+        } else {
+            db.storage(address, key)?
+        };
+        if account.storage.capacity() == 0 {
+            account.storage.reserve(8);
+        }
+        let slot = account.storage.insert_cached(
+            storage_hint,
+            key,
+            EvmStorageSlot::new(value, transaction_id),
+        );
+        if is_cold {
+            journal_entries.push(ENTRY::storage_warmed(address, key));
+        }
+        Ok(StateLoad::new(slot, is_cold))
+    }
+
+    /// Loads the storage slot (fallback ignoring the bucket hint when `hashbrown` hints are unavailable).
+    #[doc(hidden)]
+    #[cfg(not(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    )))]
+    #[inline]
+    pub fn sload_concrete_error_cached(
+        &mut self,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        Self::sload_parts_cached(
+            self.account,
+            self.db,
+            self.access_list,
+            self.journal_entries,
+            self.transaction_id,
+            self.address,
+            key,
+            skip_cold_load,
+            storage_hint,
+        )
+    }
+
+    /// Loads the storage slot directly from disjoint journal fields.
+    #[doc(hidden)]
+    #[cfg(not(all(
+        not(feature = "std"),
+        any(target_arch = "riscv64", feature = "hashbrown-cache")
+    )))]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the no_std signature used by JournalInner"
+    )]
+    pub fn sload_parts_cached<'acc>(
+        account: &'acc mut Account,
+        db: &mut DB,
+        access_list: &AddressMap<HashSet<StorageKey>>,
+        journal_entries: &mut Vec<ENTRY>,
+        transaction_id: usize,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+        _storage_hint: &mut usize,
+    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let is_newly_created = account.is_created();
+        let (slot, is_cold) = match account.storage.entry(key) {
             Entry::Occupied(occ) => {
                 let slot = occ.into_mut();
-                // skip load if account is cold.
                 let mut is_cold = false;
-                if slot.is_cold_transaction_id(self.transaction_id) {
-                    // is storage cold
-                    is_cold = self
-                        .access_list
-                        .get(&self.address)
+                if slot.is_cold_transaction_id(transaction_id) {
+                    is_cold = access_list
+                        .get(&address)
                         .and_then(|v| v.get(&key))
                         .is_none();
 
                     if is_cold && skip_cold_load {
                         return Err(JournalLoadError::ColdLoadSkipped);
                     }
+                    slot.mark_warm_with_transaction_id(transaction_id);
                 }
-                slot.mark_warm_with_transaction_id(self.transaction_id);
                 (slot, is_cold)
             }
             Entry::Vacant(vac) => {
-                // is storage cold
-                let is_cold = self
-                    .access_list
-                    .get(&self.address)
+                let is_cold = access_list
+                    .get(&address)
                     .and_then(|v| v.get(&key))
                     .is_none();
 
                 if is_cold && skip_cold_load {
                     return Err(JournalLoadError::ColdLoadSkipped);
                 }
-                // if storage was cleared, we don't need to ping db.
                 let value = if is_newly_created {
                     StorageValue::ZERO
                 } else {
-                    self.db.storage(self.address, key)?
+                    db.storage(address, key)?
                 };
 
-                let slot = vac.insert(EvmStorageSlot::new(value, self.transaction_id));
+                let slot = vac.insert(EvmStorageSlot::new(value, transaction_id));
                 (slot, is_cold)
             }
         };
 
         if is_cold {
-            // add it to journal as cold loaded.
-            self.journal_entries
-                .push(ENTRY::storage_warmed(self.address, key));
+            journal_entries.push(ENTRY::storage_warmed(address, key));
         }
 
         Ok(StateLoad::new(slot, is_cold))
@@ -234,33 +440,52 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         new: StorageValue,
         skip_cold_load: bool,
     ) -> Result<StateLoad<SStoreResult>, JournalLoadError<DB::Error>> {
+        let mut hint = usize::MAX;
+        self.sstore_concrete_error_cached(key, new, skip_cold_load, &mut hint)
+    }
+
+    /// Stores the storage slot using an optional `hashbrown` bucket hint on `no_std`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn sstore_concrete_error_cached(
+        &mut self,
+        key: StorageKey,
+        new: StorageValue,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<SStoreResult>, JournalLoadError<DB::Error>> {
         // touch the account so changes are tracked.
         self.touch();
 
         // assume that acc exists and load the slot.
-        let slot = self.sload_concrete_error(key, skip_cold_load)?;
-
-        let ret = Ok(StateLoad::new(
-            SStoreResult {
-                original_value: slot.original_value(),
-                present_value: slot.present_value(),
-                new_value: new,
-            },
-            slot.is_cold,
-        ));
+        let slot = self.sload_concrete_error_cached(key, skip_cold_load, storage_hint)?;
+        let is_cold = slot.is_cold;
+        let original_value = slot.data.original_value;
+        let present_value = slot.data.present_value;
 
         // when new value is different from present, we need to add a journal entry and make a change.
-        if slot.present_value != new {
-            let previous_value = slot.present_value;
-            // insert value into present state.
+        if present_value != new {
             slot.data.present_value = new;
-
-            // add journal entry.
             self.journal_entries
-                .push(ENTRY::storage_changed(self.address, key, previous_value));
+                .push(ENTRY::storage_changed(self.address, key, present_value));
         }
 
-        ret
+        Ok(StateLoad::new(
+            SStoreResult {
+                original_value,
+                present_value,
+                new_value: new,
+            },
+            is_cold,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_cold(&mut self) {
+        self.account.mark_touch();
+        self.journal_entries
+            .push(ENTRY::account_touched(self.address));
     }
 
     /// Loads the code of the account. and returns it as reference.
@@ -321,12 +546,10 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccountTr
     }
 
     /// Touches the account.
-    #[inline]
+    #[inline(always)]
     fn touch(&mut self) {
         if !self.account.status.is_touched() {
-            self.account.mark_touch();
-            self.journal_entries
-                .push(ENTRY::account_touched(self.address));
+            self.touch_cold();
         }
     }
 

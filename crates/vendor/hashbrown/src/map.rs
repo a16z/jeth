@@ -1428,6 +1428,70 @@ where
         }
     }
 
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn get_mut_cached<Q>(&mut self, hint: &mut usize, k: &Q) -> Option<&mut V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        if let Some(bucket) = self.table.checked_bucket(*hint) {
+            // SAFETY: `checked_bucket` verified the bucket is in-bounds and occupied,
+            // and `&mut self` grants exclusive access to the entry.
+            let entry = unsafe { bucket.as_mut() };
+            if k.equivalent(&entry.0) {
+                return Some(&mut entry.1);
+            }
+        }
+        self.get_mut_cached_miss(hint, k)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_mut_cached_miss<Q>(&mut self, hint: &mut usize, k: &Q) -> Option<&mut V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        if self.table.is_empty() {
+            return None;
+        }
+        let hash = make_hash::<Q, S>(&self.hash_builder, k);
+        match self.table.find(hash, equivalent_key(k)) {
+            Some(bucket) => {
+                // SAFETY: `bucket` was returned by `find` on `self.table`.
+                *hint = unsafe { self.table.bucket_index(&bucket) };
+                // SAFETY: `bucket` belongs to `self.table` and `&mut self` is exclusive.
+                Some(unsafe { &mut bucket.as_mut().1 })
+            }
+            None => None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn insert_cached(&mut self, hint: &mut usize, k: K, v: V) -> &mut V {
+        let hash = make_hash(&self.hash_builder, &k);
+        let equivalent = equivalent_key(&k);
+        let hasher = make_hasher(&self.hash_builder);
+        match self
+            .table
+            .find_or_find_insert_index(hash, equivalent, hasher)
+        {
+            Ok(bucket) => {
+                // SAFETY: `bucket` was returned by `find_or_find_insert_index` on `self.table`.
+                *hint = unsafe { self.table.bucket_index(&bucket) };
+                let val = unsafe { &mut bucket.as_mut().1 };
+                *val = v;
+                val
+            }
+            Err(index) => {
+                // SAFETY: `index` is the vacant slot returned by `find_or_find_insert_index`.
+                let bucket = unsafe { self.table.insert_at_index(hash, index, (k, v)) };
+                *hint = index;
+                unsafe { &mut bucket.as_mut().1 }
+            }
+        }
+    }
+
     /// Attempts to get mutable references to `N` values in the map at once.
     ///
     /// Returns an array of length `N` with the results of each query. For soundness, at most one
@@ -7026,5 +7090,28 @@ mod test_map_with_mmap_allocations {
             "failed: {capacity} < {}",
             map.capacity()
         );
+    }
+
+    #[test]
+    fn bucket_hint_lookup_survives_rehash_remove_and_clear() {
+        let mut map: HashMap<u64, u64> = HashMap::new();
+        let mut hint = usize::MAX;
+        assert_eq!(map.get_mut_cached(&mut hint, &1), None);
+
+        *map.insert_cached(&mut hint, 1, 10) += 1;
+        assert_eq!(map.get_mut_cached(&mut hint, &1).copied(), Some(11));
+
+        for k in 2..200u64 {
+            map.insert(k, k * 10);
+        }
+        assert_eq!(map.get_mut_cached(&mut hint, &1).copied(), Some(11));
+        assert_eq!(map.get_mut_cached(&mut hint, &150).copied(), Some(1500));
+
+        map.remove(&150);
+        assert_eq!(map.get_mut_cached(&mut hint, &150), None);
+        assert_eq!(map.get_mut_cached(&mut hint, &1).copied(), Some(11));
+
+        map.clear();
+        assert_eq!(map.get_mut_cached(&mut hint, &1), None);
     }
 }

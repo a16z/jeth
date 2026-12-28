@@ -46,6 +46,7 @@ rustdoc-args = [
 
 [features]
 default = ["std"]
+hashbrown-cache = []
 serde = [
     "dep:serde",
     "primitives/serde",
@@ -122,3 +123,10 @@ priority = -1
 
 [lints.rustdoc]
 all = "warn"
+
+[patch.crates-io]
+revm-bytecode = { path = "../revm-bytecode" }
+revm-state = { path = "../revm-state" }
+foldhash = { path = "../foldhash" }
+alloy-primitives = { path = "../alloy-primitives" }
+hashbrown = { path = "../hashbrown" }

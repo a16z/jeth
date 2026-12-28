@@ -1,6 +1,3 @@
-// jeth patch (vendored alloy-primitives 1.6.1, guest only): `write_bytes_unrolled` reads its
-// 8-/4-byte key chunks with a riscv64 containing-word gather instead of `from_ne_bytes` on an
-// align-1 array (8 `lbu` + shifts per word on the Jolt guest); see `gather` at the bottom.
 use super::*;
 use crate::{Address, B256, FixedBytes, Selector, U256};
 use cfg_if::cfg_if;
@@ -120,9 +117,8 @@ impl<const N: usize> Hasher for FbHasher<N> {
         self.inner.finish()
     }
 
-    // jeth patch: `inline(always)` (upstream `inline`) — with the gather below the body
-    // grew past LLVM's threshold and `FbHasher<32>::write` went out of line (+1.7M rows on
-    // block 25905781); inlined, known-aligned callers fold the gather to plain `ld`s.
+    // jeth patch: `inline(always)` (upstream `inline`) keeps `N` specialized at callers
+    // so `write_bytes_unrolled` unrolls to direct `ld`/`lwu` loads under Zicclsm.
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         // SAFETY: Precondition.
@@ -156,7 +152,7 @@ impl<const N: usize> Hasher for FbHasher<N> {
 #[inline(always)]
 fn write_bytes_unrolled(hasher: &mut FbHasherInner, mut bytes: &[u8]) {
     while let Some((chunk, rest)) = bytes.split_first_chunk() {
-        hasher.write_usize(read_ne_usize(chunk));
+        hasher.write_usize(usize::from_ne_bytes(*chunk));
         bytes = rest;
     }
     if usize::BITS > 64 {
@@ -167,7 +163,7 @@ fn write_bytes_unrolled(hasher: &mut FbHasherInner, mut bytes: &[u8]) {
     }
     if usize::BITS > 32 {
         if let Some((chunk, rest)) = bytes.split_first_chunk() {
-            hasher.write_u32(read_ne_u32(chunk));
+            hasher.write_u32(u32::from_ne_bytes(*chunk));
             bytes = rest;
         }
     }
@@ -187,88 +183,6 @@ fn write_bytes_unrolled(hasher: &mut FbHasherInner, mut bytes: &[u8]) {
     debug_assert!(bytes.is_empty());
 }
 
-#[inline(always)]
-fn read_ne_usize(chunk: &[u8; core::mem::size_of::<usize>()]) -> usize {
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: `chunk` is a live 8-byte array (usize is 8 bytes on riscv64).
-        unsafe { gather::load_le(chunk.as_ptr(), 8) as usize }
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        usize::from_ne_bytes(*chunk)
-    }
-}
-
-#[inline(always)]
-fn read_ne_u32(chunk: &[u8; 4]) -> u32 {
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: `chunk` is a live 4-byte array.
-        unsafe { gather::load_le(chunk.as_ptr(), 4) as u32 }
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        u32::from_ne_bytes(*chunk)
-    }
-}
-
-/// jeth patch: containing-word loads for the riscv64 Jolt guest (same helper as the
-/// vendored foldhash's `gather`).
-///
-/// `from_ne_bytes` on an align-1 `[u8; 8]` lowers to 8 `lbu` + 14 shift/or on riscv64imac
-/// (no unaligned loads), and Jolt expands every `lbu` into a multi-row virtual sequence:
-/// about 46 trace rows per 8-byte word of key material. Gathering the bytes from the one
-/// or two aligned words that contain them costs 1-2 `ld` + 3 ALU ops instead, and yields
-/// exactly the bytes the byte-wise read would (native = little endian on the guest).
-///
-/// Soundness of the over-read: the containing words reach up to 7 bytes past the key, which
-/// no Rust memory access may touch, so each word is read by an inline-asm `ld` that the
-/// abstract machine and LLVM see only as an opaque read through the pointer; the bytes
-/// outside the key are shifted out (or land in the unspecified high bits). The machine-level
-/// load is in bounds because Jolt guest RAM is one flat, word-granular address space whose
-/// regions all start 8-aligned (see the module comment of the guest's
-/// `crates/guest/src/mem.rs`), and only words containing at least one live byte of the
-/// caller's range are loaded. Guest target only; native builds keep the upstream reads.
-#[cfg(target_arch = "riscv64")]
-mod gather {
-    use core::arch::asm;
-
-    /// Read the `n` (4 or 8) bytes at `p` into the low bytes of a `u64`, little-endian,
-    /// using only aligned word loads of words that contain live bytes of `p..p + n`.
-    /// Bits above `8 * n` are unspecified.
-    ///
-    /// # Safety
-    /// `p..p + n` must be readable, and the aligned words containing that range must be
-    /// mapped (true on the Jolt guest, see the module comment).
-    #[inline(always)]
-    pub(super) unsafe fn load_le(p: *const u8, n: usize) -> u64 {
-        debug_assert!(n == 4 || n == 8);
-        let addr = p as usize;
-        let k = addr & 7;
-        let a = (addr & !7) as *const u64;
-        let w0: u64;
-        // SAFETY: `a` is the aligned word containing byte `p`, a live byte of the caller's
-        // range (precondition), hence mapped.
-        unsafe {
-            asm!("ld {w}, 0({a})", a = in(reg) a, w = lateout(reg) w0,
-                 options(pure, readonly, nostack, preserves_flags));
-        }
-        let s = (k * 8) as u32;
-        if k + n <= 8 {
-            return w0 >> s;
-        }
-        let w1: u64;
-        // SAFETY: k + n > 8, so `p..p + n` spills into the next aligned word, which
-        // therefore holds live bytes of the range and is mapped.
-        unsafe {
-            asm!("ld {w}, 8({a})", a = in(reg) a, w = lateout(reg) w1,
-                 options(pure, readonly, nostack, preserves_flags));
-        }
-        (w0 >> s) | (w1 << (64 - s))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,58 +191,42 @@ mod tests {
         FbBuildHasher::<N>::default().hash_one(&FixedBytes::<N>::ZERO)
     }
 
-    #[cfg(target_arch = "riscv64")]
     #[test]
-    fn gather_matches_from_ne_bytes() {
-        #[repr(align(8))]
-        struct Aligned([u8; 32]);
-        let mut buf = Aligned([0; 32]);
-        for (i, b) in buf.0.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(0x9d) ^ 0x5a;
-        }
-        for base in [0usize, 8, 16] {
-            for off in 0..8 {
-                let at = base + off;
-                let p = unsafe { buf.0.as_ptr().add(at) };
-                let want8 = u64::from_ne_bytes(buf.0[at..at + 8].try_into().unwrap());
-                let want4 = u32::from_ne_bytes(buf.0[at..at + 4].try_into().unwrap());
-                assert_eq!(unsafe { gather::load_le(p, 8) }, want8, "u64 at {at}");
-                assert_eq!(unsafe { gather::load_le(p, 4) } as u32, want4, "u32 at {at}");
-            }
-        }
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    #[test]
-    fn write_gather_matches_from_ne_bytes() {
+    fn write_unaligned_matches_aligned() {
         fn check<const N: usize>(buf: &[u8; 48]) {
             let build = FbBuildHasher::<N>::default();
+            let mut aligned = [0u8; N];
             for off in 0..8 {
                 let key = &buf[off..off + N];
+                aligned.copy_from_slice(key);
                 let mut got = build.build_hasher();
                 got.write(key);
                 let mut want = build.build_hasher();
-                let mut rest = key;
-                while let Some((c, r)) = rest.split_first_chunk() {
-                    want.inner.write_usize(usize::from_ne_bytes(*c));
-                    rest = r;
-                }
-                if let Some((c, r)) = rest.split_first_chunk() {
-                    want.inner.write_u32(u32::from_ne_bytes(*c));
-                    rest = r;
-                }
-                if let Some((c, r)) = rest.split_first_chunk() {
-                    want.inner.write_u16(u16::from_ne_bytes(*c));
-                    rest = r;
-                }
-                if let Some(&b) = rest.first() {
-                    want.inner.write_u8(b);
-                }
+                want.write(&aligned);
                 assert_eq!(got.finish(), want.finish(), "N={N} off={off}");
             }
         }
         let buf: [u8; 48] = core::array::from_fn(|i| (i as u8).wrapping_mul(0x9d) ^ 0x5a);
         ruint::const_for!(N in [4, 5, 7, 8, 12, 15, 20, 31, 32] { check::<N>(&buf); });
+
+        let addr_build = FbBuildHasher::<20>::default();
+        let b256_build = FbBuildHasher::<32>::default();
+        for off in 0..8 {
+            let addr = Address::from_slice(&buf[off..off + 20]);
+            let mut raw = addr_build.build_hasher();
+            raw.write(&buf[off..off + 20]);
+            assert_eq!(addr_build.hash_one(addr), raw.finish(), "Address off={off}");
+
+            let word = B256::from_slice(&buf[off..off + 32]);
+            let mut raw = b256_build.build_hasher();
+            raw.write(&buf[off..off + 32]);
+            assert_eq!(b256_build.hash_one(word), raw.finish(), "B256 off={off}");
+
+            let u = U256::from_le_slice(&buf[off..off + 32]);
+            let mut raw = b256_build.build_hasher();
+            raw.write(&u.as_le_bytes());
+            assert_eq!(b256_build.hash_one(u), raw.finish(), "U256 off={off}");
+        }
     }
 
     #[test]
