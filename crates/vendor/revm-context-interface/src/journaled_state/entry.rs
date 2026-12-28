@@ -6,7 +6,8 @@
 //! or removal of the storage slot. Check [`JournalEntryTr`] for more details.
 
 use primitives::{Address, StorageKey, StorageValue, KECCAK_EMPTY, PRECOMPILE3, U256};
-use state::{EvmState, TransientStorage};
+use state::{Account, EvmState, EvmStorageSlot, TransientStorage};
+use std::vec::Vec;
 
 /// Trait for tracking and reverting state changes in the EVM.
 /// Journal entry contains information about state changes that can be reverted.
@@ -88,6 +89,23 @@ pub trait JournalEntryTr {
         transient_storage: Option<&mut TransientStorage>,
         is_spurious_dragon_enabled: bool,
     );
+
+    /// Returns true if this entry already records a `StorageChanged` revert for `(address, key)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn is_storage_changed_for(&self, _address: &Address, _key: &StorageKey) -> bool {
+        false
+    }
+
+    /// Reverts all entries in `entries[start..]` in reverse order and truncates `entries` to `start`.
+    fn revert_slice(
+        entries: &mut Vec<Self>,
+        start: usize,
+        state: &mut EvmState,
+        transient_storage: Option<&mut TransientStorage>,
+        is_spurious_dragon_enabled: bool,
+    ) where
+        Self: Sized;
 }
 
 /// Status of selfdestruction revert.
@@ -230,11 +248,205 @@ pub enum JournalEntry {
         address: Address,
     },
 }
+// No revert arm inserts into or removes from `state` or `account.storage`,
+// so cached raw pointers stay valid until replaced or cleared before a new map lookup.
+struct RevertCache {
+    addr: Option<Address>,
+    acc: *mut Account,
+    slot_key: StorageKey,
+    slot: *mut EvmStorageSlot,
+}
+
+impl RevertCache {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            addr: None,
+            acc: core::ptr::null_mut(),
+            slot_key: StorageKey::ZERO,
+            slot: core::ptr::null_mut(),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.addr = None;
+        self.acc = core::ptr::null_mut();
+        self.slot = core::ptr::null_mut();
+    }
+
+    #[inline(always)]
+    fn account<'a>(&mut self, state: &'a mut EvmState, addr: &Address) -> &'a mut Account {
+        self.slot = core::ptr::null_mut();
+        if self.addr.as_ref() == Some(addr) {
+            // SAFETY: `self.acc` points to `state[addr]`, no structural mutation occurred,
+            // and no other reference into `state` is active.
+            unsafe { &mut *self.acc }
+        } else {
+            self.account_miss(state, addr)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn account_miss<'a>(&mut self, state: &'a mut EvmState, addr: &Address) -> &'a mut Account {
+        let acc = state.get_mut(addr).unwrap();
+        self.addr = Some(*addr);
+        self.acc = acc as *mut Account;
+        // SAFETY: derived from `self.acc` with exclusive access to `state`.
+        unsafe { &mut *self.acc }
+    }
+
+    #[inline(always)]
+    fn storage_slot<'a>(
+        &mut self,
+        state: &'a mut EvmState,
+        addr: &Address,
+        key: &StorageKey,
+    ) -> &'a mut EvmStorageSlot {
+        if !self.slot.is_null() && self.slot_key == *key && self.addr.as_ref() == Some(addr) {
+            // SAFETY: `self.slot` points to `state[addr].storage[key]` and no
+            // structural mutation or conflicting borrow occurred.
+            return unsafe { &mut *self.slot };
+        }
+        self.storage_slot_miss(state, addr, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn storage_slot_miss<'a>(
+        &mut self,
+        state: &'a mut EvmState,
+        addr: &Address,
+        key: &StorageKey,
+    ) -> &'a mut EvmStorageSlot {
+        let acc = self.account(state, addr);
+        let slot = acc.storage.get_mut(key).unwrap();
+        self.slot_key = *key;
+        self.slot = slot as *mut EvmStorageSlot;
+        // SAFETY: derived from `self.slot` with exclusive access to `state`.
+        unsafe { &mut *self.slot }
+    }
+}
+
+impl JournalEntry {
+    #[inline(always)]
+    fn revert_with_cache(
+        &self,
+        cache: &mut RevertCache,
+        state: &mut EvmState,
+        transient_storage: Option<&mut TransientStorage>,
+        is_spurious_dragon_enabled: bool,
+    ) {
+        match self {
+            JournalEntry::StorageChanged {
+                address,
+                key,
+                had_value,
+            } => {
+                cache.storage_slot(state, address, key).present_value = *had_value;
+            }
+            JournalEntry::StorageWarmed { address, key } => {
+                cache.storage_slot(state, address, key).mark_cold();
+            }
+            JournalEntry::AccountWarmed { address } => {
+                cache.account(state, address).mark_cold();
+            }
+            JournalEntry::AccountTouched { address } => {
+                if is_spurious_dragon_enabled && *address == PRECOMPILE3 {
+                    return;
+                }
+                cache.account(state, address).unmark_touch();
+            }
+            JournalEntry::AccountDestroyed {
+                address,
+                target,
+                destroyed_status,
+                had_balance,
+            } => {
+                cache.clear();
+                let account = state.get_mut(address).unwrap();
+                match destroyed_status {
+                    SelfdestructionRevertStatus::GloballySelfdestroyed => {
+                        account.unmark_selfdestruct();
+                        account.unmark_selfdestructed_locally();
+                    }
+                    SelfdestructionRevertStatus::LocallySelfdestroyed => {
+                        account.unmark_selfdestructed_locally();
+                    }
+                    SelfdestructionRevertStatus::RepeatedSelfdestruction => (),
+                }
+                account.info.balance += *had_balance;
+                if address != target {
+                    let target_acc = state.get_mut(target).unwrap();
+                    target_acc.info.balance -= *had_balance;
+                }
+            }
+            JournalEntry::BalanceChange {
+                address,
+                old_balance,
+            } => {
+                cache.account(state, address).info.balance = *old_balance;
+            }
+            JournalEntry::BalanceTransfer { from, to, balance } => {
+                cache.clear();
+                let from_acc = state.get_mut(from).unwrap();
+                from_acc.info.balance += *balance;
+                let to_acc = state.get_mut(to).unwrap();
+                to_acc.info.balance -= *balance;
+            }
+            JournalEntry::NonceChange {
+                address,
+                previous_nonce,
+            } => {
+                cache.account(state, address).info.nonce = *previous_nonce;
+            }
+            JournalEntry::NonceBump { address } => {
+                let nonce = &mut cache.account(state, address).info.nonce;
+                *nonce = nonce.saturating_sub(1);
+            }
+            JournalEntry::AccountCreated {
+                address,
+                is_created_globally,
+            } => {
+                let account = cache.account(state, address);
+                account.unmark_created_locally();
+                if *is_created_globally {
+                    account.unmark_created();
+                }
+                account.info.nonce = 0;
+            }
+            JournalEntry::TransientStorageChange {
+                address,
+                key,
+                had_value,
+            } => {
+                let Some(ts) = transient_storage else {
+                    return;
+                };
+                let tkey = (*address, *key);
+                if had_value.is_zero() {
+                    ts.remove(&tkey);
+                } else {
+                    ts.insert(tkey, *had_value);
+                }
+            }
+            JournalEntry::CodeChange { address } => {
+                let acc = cache.account(state, address);
+                acc.info.code_hash = KECCAK_EMPTY;
+                acc.info.code = None;
+            }
+        }
+    }
+}
+
 impl JournalEntryTr for JournalEntry {
+    #[inline(always)]
     fn account_warmed(address: Address) -> Self {
         JournalEntry::AccountWarmed { address }
     }
 
+    #[inline(always)]
     fn account_destroyed(
         address: Address,
         target: Address,
@@ -249,10 +461,12 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn account_touched(address: Address) -> Self {
         JournalEntry::AccountTouched { address }
     }
 
+    #[inline(always)]
     fn balance_changed(address: Address, old_balance: U256) -> Self {
         JournalEntry::BalanceChange {
             address,
@@ -260,10 +474,12 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn balance_transfer(from: Address, to: Address, balance: U256) -> Self {
         JournalEntry::BalanceTransfer { from, to, balance }
     }
 
+    #[inline(always)]
     fn account_created(address: Address, is_created_globally: bool) -> Self {
         JournalEntry::AccountCreated {
             address,
@@ -271,6 +487,7 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn storage_changed(address: Address, key: StorageKey, had_value: StorageValue) -> Self {
         JournalEntry::StorageChanged {
             address,
@@ -279,6 +496,7 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn nonce_changed(address: Address, previous_nonce: u64) -> Self {
         JournalEntry::NonceChange {
             address,
@@ -286,14 +504,17 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn nonce_bumped(address: Address) -> Self {
         JournalEntry::NonceBump { address }
     }
 
+    #[inline(always)]
     fn storage_warmed(address: Address, key: StorageKey) -> Self {
         JournalEntry::StorageWarmed { address, key }
     }
 
+    #[inline(always)]
     fn transient_storage_changed(
         address: Address,
         key: StorageKey,
@@ -306,6 +527,7 @@ impl JournalEntryTr for JournalEntry {
         }
     }
 
+    #[inline(always)]
     fn code_changed(address: Address) -> Self {
         JournalEntry::CodeChange { address }
     }
@@ -316,125 +538,187 @@ impl JournalEntryTr for JournalEntry {
         transient_storage: Option<&mut TransientStorage>,
         is_spurious_dragon_enabled: bool,
     ) {
-        match self {
-            JournalEntry::AccountWarmed { address } => {
-                state.get_mut(&address).unwrap().mark_cold();
-            }
-            JournalEntry::AccountTouched { address } => {
-                if is_spurious_dragon_enabled && address == PRECOMPILE3 {
-                    return;
-                }
-                // remove touched status
-                state.get_mut(&address).unwrap().unmark_touch();
-            }
-            JournalEntry::AccountDestroyed {
-                address,
-                target,
-                destroyed_status,
-                had_balance,
-            } => {
-                let account = state.get_mut(&address).unwrap();
-                // set previous state of selfdestructed flag, as there could be multiple
-                // selfdestructs in one transaction.
-                match destroyed_status {
-                    SelfdestructionRevertStatus::GloballySelfdestroyed => {
-                        account.unmark_selfdestruct();
-                        account.unmark_selfdestructed_locally();
-                    }
-                    SelfdestructionRevertStatus::LocallySelfdestroyed => {
-                        account.unmark_selfdestructed_locally();
-                    }
-                    // do nothing on repeated selfdestruction
-                    SelfdestructionRevertStatus::RepeatedSelfdestruction => (),
-                }
+        let mut cache = RevertCache::new();
+        self.revert_with_cache(
+            &mut cache,
+            state,
+            transient_storage,
+            is_spurious_dragon_enabled,
+        );
+    }
 
-                account.info.balance += had_balance;
+    #[inline(always)]
+    fn is_storage_changed_for(&self, addr: &Address, k: &StorageKey) -> bool {
+        matches!(
+            self,
+            JournalEntry::StorageChanged { address, key, .. } if address == addr && key == k
+        )
+    }
 
-                if address != target {
-                    let target = state.get_mut(&target).unwrap();
-                    target.info.balance -= had_balance;
-                }
-            }
-            JournalEntry::BalanceChange {
-                address,
-                old_balance,
-            } => {
-                let account = state.get_mut(&address).unwrap();
-                account.info.balance = old_balance;
-            }
-            JournalEntry::BalanceTransfer { from, to, balance } => {
-                // we don't need to check overflow and underflow when adding and subtracting the balance.
-                let from = state.get_mut(&from).unwrap();
-                from.info.balance += balance;
-                let to = state.get_mut(&to).unwrap();
-                to.info.balance -= balance;
-            }
-            JournalEntry::NonceChange {
-                address,
-                previous_nonce,
-            } => {
-                state.get_mut(&address).unwrap().info.nonce = previous_nonce;
-            }
-            JournalEntry::NonceBump { address } => {
-                let nonce = &mut state.get_mut(&address).unwrap().info.nonce;
-                *nonce = nonce.saturating_sub(1);
-            }
-            JournalEntry::AccountCreated {
-                address,
-                is_created_globally,
-            } => {
-                let account = &mut state.get_mut(&address).unwrap();
-                account.unmark_created_locally();
-                if is_created_globally {
-                    account.unmark_created();
-                }
-                // only account that have nonce == 0 can be created so it is safe to set it to 0.
-                account.info.nonce = 0;
-            }
-            JournalEntry::StorageWarmed { address, key } => {
-                state
-                    .get_mut(&address)
-                    .unwrap()
-                    .storage
-                    .get_mut(&key)
-                    .unwrap()
-                    .mark_cold();
-            }
-            JournalEntry::StorageChanged {
-                address,
-                key,
-                had_value,
-            } => {
-                state
-                    .get_mut(&address)
-                    .unwrap()
-                    .storage
-                    .get_mut(&key)
-                    .unwrap()
-                    .present_value = had_value;
-            }
-            JournalEntry::TransientStorageChange {
-                address,
-                key,
-                had_value,
-            } => {
-                let Some(transient_storage) = transient_storage else {
-                    return;
-                };
-                let tkey = (address, key);
-                if had_value.is_zero() {
-                    // if previous value is zero, remove it
-                    transient_storage.remove(&tkey);
-                } else {
-                    // if not zero, reinsert old value to transient storage.
-                    transient_storage.insert(tkey, had_value);
-                }
-            }
-            JournalEntry::CodeChange { address } => {
-                let acc = state.get_mut(&address).unwrap();
-                acc.info.code_hash = KECCAK_EMPTY;
-                acc.info.code = None;
-            }
+    fn revert_slice(
+        entries: &mut Vec<Self>,
+        start: usize,
+        state: &mut EvmState,
+        mut transient_storage: Option<&mut TransientStorage>,
+        is_spurious_dragon_enabled: bool,
+    ) {
+        let mut cache = RevertCache::new();
+        for entry in entries[start..].iter().rev() {
+            entry.revert_with_cache(
+                &mut cache,
+                state,
+                transient_storage.as_deref_mut(),
+                is_spurious_dragon_enabled,
+            );
         }
+        entries.truncate(start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primitives::{address, B256};
+    use state::{bytecode::Bytecode, Account, AccountInfo, AccountStatus, EvmStorageSlot};
+
+    #[test]
+    fn revert_slice_restores_all_variants_and_spurious_dragon_precompile3() {
+        let a = address!("00000000000000000000000000000000000000a1");
+        let b = address!("00000000000000000000000000000000000000b2");
+        let k1 = StorageKey::from(1);
+        let k2 = StorageKey::from(2);
+
+        let mut acc_a = Account::from(AccountInfo {
+            balance: U256::from(500),
+            nonce: 5,
+            code_hash: B256::repeat_byte(0x11),
+            code: Some(Bytecode::new_legacy([0x00].into())),
+            account_id: None,
+        });
+        acc_a.status = AccountStatus::Touched
+            | AccountStatus::Created
+            | AccountStatus::CreatedLocal
+            | AccountStatus::SelfDestructed
+            | AccountStatus::SelfDestructedLocal;
+        acc_a.transaction_id = 1;
+        acc_a
+            .storage
+            .insert(k1, EvmStorageSlot::new_changed(U256::from(10), U256::from(30), 1));
+        acc_a
+            .storage
+            .insert(k2, EvmStorageSlot::new(U256::from(7), 1));
+
+        let mut acc_b = Account::from(AccountInfo {
+            balance: U256::from(900),
+            nonce: 3,
+            code_hash: KECCAK_EMPTY,
+            code: None,
+            account_id: None,
+        });
+        acc_b.status = AccountStatus::Touched;
+        acc_b.transaction_id = 1;
+
+        let mut pre3 = Account::from(AccountInfo::default());
+        pre3.status = AccountStatus::Touched;
+        pre3.transaction_id = 1;
+
+        let mut state: EvmState = EvmState::default();
+        state.insert(a, acc_a);
+        state.insert(b, acc_b);
+        state.insert(PRECOMPILE3, pre3);
+
+        let mut transient = TransientStorage::default();
+        transient.insert((a, k1), U256::from(99));
+        transient.insert((a, k2), U256::from(88));
+
+        let sentinel = JournalEntry::AccountWarmed { address: b };
+        let mut entries = std::vec![
+            sentinel.clone(),
+            JournalEntry::AccountWarmed { address: a },
+            JournalEntry::AccountTouched { address: b },
+            JournalEntry::AccountTouched {
+                address: PRECOMPILE3,
+            },
+            JournalEntry::StorageWarmed {
+                address: a,
+                key: k2,
+            },
+            JournalEntry::StorageChanged {
+                address: a,
+                key: k1,
+                had_value: U256::from(10),
+            },
+            JournalEntry::StorageChanged {
+                address: a,
+                key: k1,
+                had_value: U256::from(20),
+            },
+            JournalEntry::BalanceChange {
+                address: a,
+                old_balance: U256::from(400),
+            },
+            JournalEntry::BalanceTransfer {
+                from: a,
+                to: b,
+                balance: U256::from(50),
+            },
+            JournalEntry::AccountDestroyed {
+                address: a,
+                target: b,
+                destroyed_status: SelfdestructionRevertStatus::GloballySelfdestroyed,
+                had_balance: U256::from(25),
+            },
+            JournalEntry::NonceChange {
+                address: a,
+                previous_nonce: 2,
+            },
+            JournalEntry::NonceBump { address: b },
+            JournalEntry::AccountCreated {
+                address: a,
+                is_created_globally: true,
+            },
+            JournalEntry::TransientStorageChange {
+                address: a,
+                key: k1,
+                had_value: U256::ZERO,
+            },
+            JournalEntry::TransientStorageChange {
+                address: a,
+                key: k2,
+                had_value: U256::from(42),
+            },
+            JournalEntry::CodeChange { address: a },
+        ];
+
+        JournalEntry::revert_slice(&mut entries, 1, &mut state, Some(&mut transient), true);
+        assert_eq!(entries, std::vec![sentinel]);
+
+        let ra = &state[&a];
+        assert!(ra.is_cold_transaction_id(1));
+        assert!(!ra.is_created());
+        assert!(!ra.is_created_locally());
+        assert!(!ra.is_selfdestructed());
+        assert!(!ra.is_selfdestructed_locally());
+        assert_eq!(ra.info.nonce, 2);
+        assert_eq!(ra.info.balance, U256::from(400));
+        assert_eq!(ra.info.code_hash, KECCAK_EMPTY);
+        assert!(ra.info.code.is_none());
+        assert_eq!(ra.storage[&k1].present_value, U256::from(10));
+        assert!(ra.storage[&k2].is_cold_transaction_id(1));
+
+        let rb = &state[&b];
+        assert!(!rb.is_touched());
+        assert_eq!(rb.info.nonce, 2);
+        assert_eq!(rb.info.balance, U256::from(900 - 25 - 50));
+
+        assert!(state[&PRECOMPILE3].is_touched());
+        let mut pre3_entries = std::vec![JournalEntry::AccountTouched {
+            address: PRECOMPILE3,
+        }];
+        JournalEntry::revert_slice(&mut pre3_entries, 0, &mut state, None, false);
+        assert!(!state[&PRECOMPILE3].is_touched());
+
+        assert_eq!(transient.get(&(a, k1)), None);
+        assert_eq!(transient.get(&(a, k2)), Some(&U256::from(42)));
     }
 }

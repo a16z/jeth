@@ -83,8 +83,13 @@ zeth-mpt = { path = "crates/vendor/zeth-mpt" }
 # code. Applies to every registry dependent (revm-precompile, ark-ec, ark-bn254, ark-bls12-381,
 # jeth-core); the a16z fork used by the jolt crates is a different source and is untouched.
 [patch.crates-io]
-# Word-aligned journal tags/payloads reduce guest sub-word accesses.
+# Word-aligned journal tags/payloads and cached storage/revert fast paths.
 revm-context-interface = { path = "crates/vendor/revm-context-interface" }
+revm-context = { path = "crates/vendor/revm-context" }
+revm-database = { path = "crates/vendor/revm-database" }
+revm-handler = { path = "crates/vendor/revm-handler" }
+revm-state = { path = "crates/vendor/revm-state" }
+hashbrown = { path = "crates/vendor/hashbrown" }
 ark-ff = { path = "crates/vendor/ark-ff" }
 revm-bytecode = { path = "crates/vendor/revm-bytecode" }
 

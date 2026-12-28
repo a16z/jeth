@@ -54,6 +54,14 @@ impl BitMask {
         // use swap_bytes (REV) + leading_zeroes instead.
         if cfg!(target_arch = "arm") && BITMASK_STRIDE % 8 == 0 {
             self.0.swap_bytes().leading_zeros() as usize / BITMASK_STRIDE
+        } else if cfg!(all(target_arch = "riscv64", not(target_feature = "zbb")))
+            && BITMASK_STRIDE == 8
+            && core::mem::size_of::<BitMaskWord>() == 8
+        {
+            match NonZeroBitMaskWord::new(self.0) {
+                Some(nonzero) => Self::nonzero_trailing_zeros(nonzero),
+                None => 8,
+            }
         } else {
             self.0.trailing_zeros() as usize / BITMASK_STRIDE
         }
@@ -66,6 +74,11 @@ impl BitMask {
             // SAFETY: A byte-swapped non-zero value is still non-zero.
             let swapped = unsafe { NonZeroBitMaskWord::new_unchecked(nonzero.get().swap_bytes()) };
             swapped.leading_zeros() as usize / BITMASK_STRIDE
+        } else if cfg!(all(target_arch = "riscv64", not(target_feature = "zbb")))
+            && BITMASK_STRIDE == 8
+            && core::mem::size_of::<BitMaskWord>() == 8
+        {
+            lane_index_msb_u64(u64::from(nonzero.get()))
         } else {
             nonzero.trailing_zeros() as usize / BITMASK_STRIDE
         }
@@ -103,5 +116,31 @@ impl Iterator for BitMaskIter {
         let bit = self.0.lowest_set_bit()?;
         self.0 = self.0.remove_lowest_bit();
         Some(bit)
+    }
+}
+
+/// Computes the lowest set lane index `0..8` for a non-zero 64-bit generic group mask
+/// where only bit 7 of each byte (`0x80 << (8 * k)`) may be set.
+#[inline]
+fn lane_index_msb_u64(mask: u64) -> usize {
+    let low = mask & mask.wrapping_neg();
+    ((low >> 7).wrapping_mul(0x0001_0203_0405_0607) >> 56) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lane_index_msb_u64;
+
+    #[test]
+    fn lane_index_msb_u64_matches_trailing_zeros_for_all_lane_masks() {
+        for bits in 1u16..=255 {
+            let mut mask = 0u64;
+            for lane in 0..8 {
+                if (bits & (1 << lane)) != 0 {
+                    mask |= 0x80u64 << (lane * 8);
+                }
+            }
+            assert_eq!(lane_index_msb_u64(mask), mask.trailing_zeros() as usize / 8);
+        }
     }
 }
