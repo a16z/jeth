@@ -70,15 +70,7 @@ impl Group {
     /// Loads a group of tags starting at the given address.
     #[inline]
     pub(crate) unsafe fn load(ptr: *const Tag) -> Self {
-        #[cfg(target_arch = "riscv64")]
-        {
-            // SAFETY: the caller guarantees `ptr..ptr + WIDTH` is readable ctrl memory.
-            unsafe { Group(super::load_gathered(ptr.cast())) }
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            unsafe { Group(ptr::read_unaligned(ptr.cast())) }
-        }
+        unsafe { Group(ptr::read_unaligned(ptr.cast())) }
     }
 
     /// Loads a group of tags starting at the given address, which must be

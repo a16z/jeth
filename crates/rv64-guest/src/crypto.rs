@@ -19,6 +19,7 @@ use revm_precompile::{
     Crypto, PrecompileHalt,
 };
 
+mod blake2f;
 mod bls12_381;
 #[cfg(feature = "xbigint")]
 mod bn254;
@@ -93,6 +94,10 @@ impl Crypto for GuestCrypto {
             hash[..12].fill(0);
             Ok(hash.0)
         }
+    }
+
+    fn blake2_compress(&self, rounds: u32, h: &mut [u64; 8], m: &[u64; 16], t: &[u64; 2], f: bool) {
+        blake2f::compress(rounds, h, m, t, f);
     }
 
     #[cfg(feature = "xbigint")]

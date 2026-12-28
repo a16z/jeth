@@ -13,11 +13,112 @@ use super::entry::JournalEntryTr;
 use auto_impl::auto_impl;
 use database_interface::Database;
 use primitives::{
-    hash_map::Entry, Address, AddressMap, HashSet, StorageKey, StorageValue, B256, KECCAK_EMPTY,
-    U256,
+    hash_map::Entry, Address, AddressMap, HashMap, HashSet, StorageKey, StorageValue, B256,
+    KECCAK_EMPTY, U256,
 };
 use state::{Account, Bytecode, EvmStorageSlot};
 use std::vec::Vec;
+
+/// Fallback map lookup/insertion used when `primitives::HashMap` is `std::collections::HashMap`;
+/// shadowed by `hashbrown::HashMap`'s inherent cached methods when `hashbrown` backs the map.
+#[doc(hidden)]
+pub trait MapCacheFallback<K, V> {
+    /// Looks up `key`, ignoring `hint` when the underlying map lacks bucket-hint probing.
+    fn get_mut_cached(&mut self, hint: &mut usize, key: &K) -> Option<&mut V>;
+
+    /// Inserts or replaces `(key, value)`, ignoring `hint` when bucket-hint probing is unavailable.
+    fn insert_cached(&mut self, hint: &mut usize, key: K, value: V) -> &mut V;
+}
+
+impl<K, V, S> MapCacheFallback<K, V> for HashMap<K, V, S>
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    #[inline(always)]
+    fn get_mut_cached(&mut self, _hint: &mut usize, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline(always)]
+    fn insert_cached(&mut self, _hint: &mut usize, key: K, value: V) -> &mut V {
+        match self.entry(key) {
+            Entry::Occupied(occ) => {
+                let slot = occ.into_mut();
+                *slot = value;
+                slot
+            }
+            Entry::Vacant(vac) => vac.insert(value),
+        }
+    }
+}
+
+/// Looks up `key` in `map`. Callers may pass any stale `hint` (including `usize::MAX`).
+#[doc(hidden)]
+#[inline(always)]
+pub fn map_get_mut_cached<'a, K, V, S>(
+    map: &'a mut HashMap<K, V, S>,
+    hint: &mut usize,
+    key: &K,
+) -> Option<&'a mut V>
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    map.get_mut_cached(hint, key)
+}
+
+/// Inserts or replaces `(key, value)` in `map` and updates `hint` when supported.
+/// Callers may pass any stale `hint` (including `usize::MAX`).
+#[doc(hidden)]
+#[inline(always)]
+pub fn map_insert_cached<'a, K, V, S>(
+    map: &'a mut HashMap<K, V, S>,
+    hint: &mut usize,
+    key: K,
+    value: V,
+) -> &'a mut V
+where
+    K: core::hash::Hash + Eq,
+    S: core::hash::BuildHasher,
+{
+    map.insert_cached(hint, key, value)
+}
+
+/// Borrowed journal state shared by storage slot loaders.
+#[doc(hidden)]
+pub struct SlotLoadCtx<'a, DB, ENTRY> {
+    db: &'a mut DB,
+    access_list: &'a AddressMap<HashSet<StorageKey>>,
+    journal_entries: &'a mut Vec<ENTRY>,
+    transaction_id: usize,
+}
+
+impl<DB, ENTRY> core::fmt::Debug for SlotLoadCtx<'_, DB, ENTRY> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotLoadCtx")
+            .field("transaction_id", &self.transaction_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, DB, ENTRY> SlotLoadCtx<'a, DB, ENTRY> {
+    /// Creates a borrowed slot-loading context from disjoint journal fields.
+    #[inline(always)]
+    pub fn new(
+        db: &'a mut DB,
+        access_list: &'a AddressMap<HashSet<StorageKey>>,
+        journal_entries: &'a mut Vec<ENTRY>,
+        transaction_id: usize,
+    ) -> Self {
+        Self {
+            db,
+            access_list,
+            journal_entries,
+            transaction_id,
+        }
+    }
+}
 
 /// Trait that contains database and journal of all changes that were made to the account.
 #[auto_impl(&mut, Box)]
@@ -163,62 +264,128 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
     /// If storage is cold and skip_cold_load is true, it will return [`JournalLoadError::ColdLoadSkipped`] error.
     ///
     /// Does not erase the db error.
-    #[inline(never)]
+    #[inline]
     pub fn sload_concrete_error(
         &mut self,
         key: StorageKey,
         skip_cold_load: bool,
     ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
-        let is_newly_created = self.account.is_created();
-        let (slot, is_cold) = match self.account.storage.entry(key) {
-            Entry::Occupied(occ) => {
-                let slot = occ.into_mut();
-                // skip load if account is cold.
-                let mut is_cold = false;
-                if slot.is_cold_transaction_id(self.transaction_id) {
-                    // is storage cold
-                    is_cold = self
-                        .access_list
-                        .get(&self.address)
-                        .and_then(|v| v.get(&key))
-                        .is_none();
+        let mut hint = usize::MAX;
+        self.sload_concrete_error_cached(key, skip_cold_load, &mut hint)
+    }
 
-                    if is_cold && skip_cold_load {
-                        return Err(JournalLoadError::ColdLoadSkipped);
-                    }
-                }
-                slot.mark_warm_with_transaction_id(self.transaction_id);
-                (slot, is_cold)
-            }
-            Entry::Vacant(vac) => {
-                // is storage cold
-                let is_cold = self
-                    .access_list
-                    .get(&self.address)
-                    .and_then(|v| v.get(&key))
-                    .is_none();
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn sload_concrete_error_cached(
+        &mut self,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let mut ctx = SlotLoadCtx::new(
+            self.db,
+            self.access_list,
+            self.journal_entries,
+            self.transaction_id,
+        );
+        Self::sload_parts_cached(
+            self.account,
+            &mut ctx,
+            self.address,
+            key,
+            skip_cold_load,
+            storage_hint,
+        )
+    }
 
-                if is_cold && skip_cold_load {
-                    return Err(JournalLoadError::ColdLoadSkipped);
-                }
-                // if storage was cleared, we don't need to ping db.
-                let value = if is_newly_created {
-                    StorageValue::ZERO
-                } else {
-                    self.db.storage(self.address, key)?
-                };
-
-                let slot = vac.insert(EvmStorageSlot::new(value, self.transaction_id));
-                (slot, is_cold)
-            }
-        };
-
-        if is_cold {
-            // add it to journal as cold loaded.
-            self.journal_entries
-                .push(ENTRY::storage_warmed(self.address, key));
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn sload_parts_cached<'acc>(
+        account: &'acc mut Account,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let storage_ptr: *mut _ = &mut account.storage;
+        // SAFETY: `storage_ptr` derives from `&mut account.storage`. On `Some`,
+        // we return immediately without touching `account` again; on `None`, no
+        // borrow survives into `sload_vacant_parts`.
+        if let Some(slot) = unsafe { map_get_mut_cached(&mut *storage_ptr, storage_hint, &key) } {
+            let is_cold = if slot.is_cold_transaction_id(ctx.transaction_id) {
+                Self::sload_warm_existing(slot, ctx, address, key, skip_cold_load)?
+            } else {
+                false
+            };
+            return Ok(StateLoad::new(slot, is_cold));
         }
+        Self::sload_vacant_parts(account, ctx, address, key, skip_cold_load, storage_hint)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn sload_warm_existing(
+        slot: &mut EvmStorageSlot,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+    ) -> Result<bool, JournalLoadError<DB::Error>> {
+        let is_cold = ctx
+            .access_list
+            .get(&address)
+            .and_then(|v| v.get(&key))
+            .is_none();
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+        slot.mark_warm_with_transaction_id(ctx.transaction_id);
+        if is_cold {
+            ctx.journal_entries.push(ENTRY::storage_warmed(address, key));
+        }
+        Ok(is_cold)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sload_vacant_parts<'acc>(
+        account: &'acc mut Account,
+        ctx: &mut SlotLoadCtx<'_, DB, ENTRY>,
+        address: Address,
+        key: StorageKey,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<&'acc mut EvmStorageSlot>, JournalLoadError<DB::Error>> {
+        let is_cold = ctx
+            .access_list
+            .get(&address)
+            .and_then(|v| v.get(&key))
+            .is_none();
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+        let value = if account.is_created() {
+            StorageValue::ZERO
+        } else {
+            ctx.db.storage(address, key)?
+        };
+        if account.storage.capacity() == 0 {
+            account.storage.reserve(8);
+        }
+        let slot = map_insert_cached(
+            &mut account.storage,
+            storage_hint,
+            key,
+            EvmStorageSlot::new(value, ctx.transaction_id),
+        );
+        if is_cold {
+            ctx.journal_entries.push(ENTRY::storage_warmed(address, key));
+        }
         Ok(StateLoad::new(slot, is_cold))
     }
 
@@ -234,33 +401,53 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccount<'a, DB, ENTRY> {
         new: StorageValue,
         skip_cold_load: bool,
     ) -> Result<StateLoad<SStoreResult>, JournalLoadError<DB::Error>> {
+        let mut hint = usize::MAX;
+        self.sstore_concrete_error_cached(key, new, skip_cold_load, &mut hint)
+    }
+
+    /// Returns [`JournalLoadError::ColdLoadSkipped`] when the slot is cold and `skip_cold_load` is
+    /// true. Callers may pass a stale `storage_hint` bucket index (including `usize::MAX`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn sstore_concrete_error_cached(
+        &mut self,
+        key: StorageKey,
+        new: StorageValue,
+        skip_cold_load: bool,
+        storage_hint: &mut usize,
+    ) -> Result<StateLoad<SStoreResult>, JournalLoadError<DB::Error>> {
         // touch the account so changes are tracked.
         self.touch();
 
         // assume that acc exists and load the slot.
-        let slot = self.sload_concrete_error(key, skip_cold_load)?;
-
-        let ret = Ok(StateLoad::new(
-            SStoreResult {
-                original_value: slot.original_value(),
-                present_value: slot.present_value(),
-                new_value: new,
-            },
-            slot.is_cold,
-        ));
+        let slot = self.sload_concrete_error_cached(key, skip_cold_load, storage_hint)?;
+        let is_cold = slot.is_cold;
+        let original_value = slot.data.original_value;
+        let present_value = slot.data.present_value;
 
         // when new value is different from present, we need to add a journal entry and make a change.
-        if slot.present_value != new {
-            let previous_value = slot.present_value;
-            // insert value into present state.
+        if present_value != new {
             slot.data.present_value = new;
-
-            // add journal entry.
             self.journal_entries
-                .push(ENTRY::storage_changed(self.address, key, previous_value));
+                .push(ENTRY::storage_changed(self.address, key, present_value));
         }
 
-        ret
+        Ok(StateLoad::new(
+            SStoreResult {
+                original_value,
+                present_value,
+                new_value: new,
+            },
+            is_cold,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_cold(&mut self) {
+        self.account.mark_touch();
+        self.journal_entries
+            .push(ENTRY::account_touched(self.address));
     }
 
     /// Loads the code of the account. and returns it as reference.
@@ -321,12 +508,10 @@ impl<'a, DB: Database, ENTRY: JournalEntryTr> JournaledAccountTr
     }
 
     /// Touches the account.
-    #[inline]
+    #[inline(always)]
     fn touch(&mut self) {
         if !self.account.status.is_touched() {
-            self.account.mark_touch();
-            self.journal_entries
-                .push(ENTRY::account_touched(self.address));
+            self.touch_cold();
         }
     }
 
