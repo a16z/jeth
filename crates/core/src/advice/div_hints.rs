@@ -72,51 +72,62 @@ impl HintStream {
 #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
 extern crate std;
 
-#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
-std::thread_local! {
-    static STREAM: core::cell::RefCell<HintStream> = const { core::cell::RefCell::new(HintStream::new()) };
-}
-
-#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 #[repr(C)]
 struct BareMetalStream {
     borrowed: core::cell::Cell<bool>,
     inner: core::cell::UnsafeCell<HintStream>,
 }
 
+impl BareMetalStream {
+    const fn new() -> Self {
+        Self {
+            borrowed: core::cell::Cell::new(false),
+            inner: core::cell::UnsafeCell::new(HintStream::new()),
+        }
+    }
+
+    #[inline(always)]
+    fn with_mut<T>(&self, f: impl FnOnce(&mut HintStream) -> T) -> T {
+        assert!(!self.borrowed.get(), "reentrant div hint stream borrow");
+        self.borrowed.set(true);
+        struct Reset<'a>(&'a core::cell::Cell<bool>);
+        impl Drop for Reset<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&self.borrowed);
+        // SAFETY: `self.borrowed` prevents any re-entrant access (`load_section`,
+        // `with_popped_slice`, `is_exhausted`, `remaining`) until `_reset` drops
+        // after `f` returns; bare-metal RV64 is single-hart with no interrupts and
+        // hosted builds keep `STREAM` thread-local.
+        unsafe { f(&mut *self.inner.get()) }
+    }
+}
+
+#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+std::thread_local! {
+    static STREAM: BareMetalStream = const { BareMetalStream::new() };
+}
+
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 // SAFETY: The bare-metal RV64 guest is single-hart with no threads or interrupts;
-// `with_stream` enforces exclusive access dynamically via `borrowed`.
+// `BareMetalStream::with_mut` enforces exclusive access dynamically via `borrowed`.
 unsafe impl Sync for BareMetalStream {}
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-static STREAM: BareMetalStream = BareMetalStream {
-    borrowed: core::cell::Cell::new(false),
-    inner: core::cell::UnsafeCell::new(HintStream::new()),
-};
+static STREAM: BareMetalStream = BareMetalStream::new();
 
 #[inline(always)]
 fn with_stream<T>(f: impl FnOnce(&mut HintStream) -> T) -> T {
     #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
     {
-        STREAM.with_borrow_mut(f)
+        STREAM.with(|stream| stream.with_mut(f))
     }
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
-        assert!(!STREAM.borrowed.get(), "reentrant div hint stream borrow");
-        STREAM.borrowed.set(true);
-        struct Reset;
-        impl Drop for Reset {
-            #[inline(always)]
-            fn drop(&mut self) {
-                STREAM.borrowed.set(false);
-            }
-        }
-        let _reset = Reset;
-        // SAFETY: Single-hart bare-metal guest with no interrupts; `STREAM.borrowed`
-        // prevents any re-entrant access (`load_section`, `with_popped_slice`,
-        // `is_exhausted`, `remaining`) until `_reset` drops after `f` returns.
-        unsafe { f(&mut *STREAM.inner.get()) }
+        STREAM.with_mut(f)
     }
 }
 
@@ -1120,20 +1131,29 @@ mod tests {
         }))
         .is_err());
 
-        // Re-entrant access (`load` or `pop_word`) from inside a callback must panic.
+        // Exercise `BareMetalStream::with_mut` on the thread-local instance: nested
+        // `load` and nested `pop_word` must each panic, unwind cleanly, and leave the
+        // second word readable before exhaustion.
         load(vec![0xdead_beef, 0xcafe_babe]);
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            with_popped_slice::<1, ()>(1, |_| {
+            with_popped_slice::<1, ()>(1, |w| {
+                assert_eq!(w, &[0xdead_beef]);
                 load(Vec::new());
             });
         }))
         .is_err());
+        assert_eq!(pop_word(), 0xcafe_babe);
+        assert_exhausted();
+
+        load(vec![0x1111_2222, 0x3333_4444]);
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            with_popped_slice::<1, ()>(1, |_| {
+            with_popped_slice::<1, ()>(1, |w| {
+                assert_eq!(w, &[0x1111_2222]);
                 let _ = pop_word();
             });
         }))
         .is_err());
+        assert_eq!(pop_word(), 0x3333_4444);
         assert_exhausted();
 
         // Pending repetition after consuming one full span must fail `assert_exhausted()`.

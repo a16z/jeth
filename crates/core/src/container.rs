@@ -2425,16 +2425,20 @@ mod tests {
             );
         }
 
-        // Uncovered pool word: pool has 2 words, segment covers only word 0, header matches 1.
-        let mut uncovered = w_two.clone();
-        uncovered[hdr_off..hdr_off + 8].copy_from_slice(&1u64.to_le_bytes());
-        uncovered[seg_off..seg_off + 8].copy_from_slice(&0u64.to_le_bytes());
-        uncovered[seg_off + 8..seg_off + 16].copy_from_slice(&1u64.to_le_bytes());
-        uncovered[seg_off + 16..seg_off + 24].copy_from_slice(&1u64.to_le_bytes());
-        assert_eq!(
-            ContainerReader::read(&uncovered[two_start..]).err(),
-            Some(ContainerError::InvalidCount)
-        );
+        // Uncovered pool suffix and prefix: pool has 2 words, sole segment covers only one
+        // word while the header matches 1; `(1, 1, 1)` reaches `pool_len`, isolating `s > reach`.
+        for seg_start in [0u64, 1u64] {
+            let mut uncovered = w_two.clone();
+            uncovered[hdr_off..hdr_off + 8].copy_from_slice(&1u64.to_le_bytes());
+            uncovered[seg_off..seg_off + 8].copy_from_slice(&seg_start.to_le_bytes());
+            uncovered[seg_off + 8..seg_off + 16].copy_from_slice(&1u64.to_le_bytes());
+            uncovered[seg_off + 16..seg_off + 24].copy_from_slice(&1u64.to_le_bytes());
+            assert_eq!(
+                ContainerReader::read(&uncovered[two_start..]).err(),
+                Some(ContainerError::InvalidCount),
+                "uncovered seg_start={seg_start}"
+            );
+        }
 
         // Logical word count disagrees with segment total (header says 3, segment sums to 2).
         let mut bad_total = w_two.clone();
@@ -2455,10 +2459,19 @@ mod tests {
             Some(ContainerError::InvalidCount)
         );
 
-        // Two-segment isolation for `len == 0` and `start.checked_add(len)`: first segment
-        // `(0, 2, 1)` covers the full pool, second segment adds the malformed triple while
-        // keeping `logical_word_count` equal to the wrapped sum.
+        // Two-segment isolation for `len == 0`, `reps == 0`, and `start.checked_add(len)`:
+        // first segment `(0, 2, 1)` covers the full pool, second segment adds the malformed
+        // triple while keeping `logical_word_count` equal to the wrapped sum.
         let mut two_seg_base = w_two;
+        assert_eq!(&two_seg_base[seg_off..seg_off + 8], &0u64.to_le_bytes());
+        assert_eq!(
+            &two_seg_base[seg_off + 8..seg_off + 16],
+            &2u64.to_le_bytes()
+        );
+        assert_eq!(
+            &two_seg_base[seg_off + 16..seg_off + 24],
+            &1u64.to_le_bytes()
+        );
         two_seg_base[hdr_off + 12..hdr_off + 16].copy_from_slice(&2u32.to_le_bytes());
         two_seg_base.extend_from_slice(&[0u8; 24]);
         let ts_pad = two_seg_base[two_start] as usize;
@@ -2468,7 +2481,11 @@ mod tests {
             .copy_from_slice(&ts_total.to_le_bytes());
         let seg2_off = two_seg_base.len() - 24;
 
-        for (logical, seg_s, seg_l, seg_r) in [(2u64, 2u64, 0u64, 1u64), (3u64, u64::MAX, 1, 1)] {
+        for (logical, seg_s, seg_l, seg_r) in [
+            (2u64, 2u64, 0u64, 1u64),
+            (2u64, 0u64, 1u64, 0u64),
+            (3u64, u64::MAX, 1, 1),
+        ] {
             let mut mutated = two_seg_base.clone();
             mutated[hdr_off..hdr_off + 8].copy_from_slice(&logical.to_le_bytes());
             mutated[seg2_off..seg2_off + 8].copy_from_slice(&seg_s.to_le_bytes());
