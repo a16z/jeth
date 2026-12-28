@@ -26,6 +26,16 @@ pub mod memory;
 pub mod stack;
 /// System information instructions (ADDRESS, CALLER, etc.).
 pub mod system;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "riscv64",
+        target_os = "none",
+        feature = "push-jump-fusion",
+        not(feature = "jolt-byte-swap")
+    )
+))]
+pub(crate) mod threaded;
 /// Transaction information instructions (ORIGIN, GASPRICE, etc.).
 pub mod tx_info;
 /// Utility functions and helpers for instruction implementation.
@@ -49,16 +59,61 @@ use primitives::hardfork::SpecId;
 /// of the next opcode, or null once it has halted or yielded the frame (see [`Ip`]). The
 /// pointer travels in the first argument/return register, so the run loop never stores it.
 #[derive(Debug)]
-#[repr(transparent)]
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    )),
+    repr(transparent)
+)]
+#[cfg_attr(
+    any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ),
+    repr(C)
+)]
 pub struct Instruction<W: InterpreterTypes, H: ?Sized> {
     fn_: fn(Ip, InstructionContext<'_, H, W>) -> Ip,
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    pub(crate) threaded_: threaded::ThreadedHandler<W, H>,
 }
 
 impl<W: InterpreterTypes, H: Host + ?Sized> Instruction<W, H> {
     /// Creates a new instruction from its function.
     #[inline]
     pub const fn new(fn_: fn(Ip, InstructionContext<'_, H, W>) -> Ip) -> Self {
-        Self { fn_ }
+        Self {
+            fn_,
+            #[cfg(any(
+                test,
+                all(
+                    target_arch = "riscv64",
+                    target_os = "none",
+                    feature = "push-jump-fusion",
+                    not(feature = "jolt-byte-swap")
+                )
+            ))]
+            threaded_: threaded::cold_trampoline::<W, H>,
+        }
     }
 
     /// Creates an unknown/invalid instruction.
@@ -66,6 +121,16 @@ impl<W: InterpreterTypes, H: Host + ?Sized> Instruction<W, H> {
     pub const fn unknown() -> Self {
         Self {
             fn_: control::unknown,
+            #[cfg(any(
+                test,
+                all(
+                    target_arch = "riscv64",
+                    target_os = "none",
+                    feature = "push-jump-fusion",
+                    not(feature = "jolt-byte-swap")
+                )
+            ))]
+            threaded_: threaded::cold_trampoline::<W, H>,
         }
     }
 
@@ -421,6 +486,16 @@ const fn instruction_table_impl<WIRE: InterpreterTypes, H: Host>() -> [Instructi
         table[LT as usize] = Instruction::new(fusion::cmp_jump::<false, _, _>);
         table[GT as usize] = Instruction::new(fusion::cmp_jump::<true, _, _>);
     }
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    let table = threaded::attach_fast_handlers(table);
     table
 }
 

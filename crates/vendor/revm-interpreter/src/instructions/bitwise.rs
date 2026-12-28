@@ -74,7 +74,6 @@ pub(crate) fn shift_word<const LEFT: bool>(value: U256, shift: usize) -> U256 {
 }
 
 /// Implements the LT instruction - less than comparison.
-#[inline(always)]
 pub fn lt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -87,7 +86,6 @@ pub fn lt<WIRE: InterpreterTypes, H: ?Sized>(
 }
 
 /// Implements the GT instruction - greater than comparison.
-#[inline(always)]
 pub fn gt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -116,7 +114,6 @@ pub fn clz<WIRE: InterpreterTypes, H: ?Sized>(
 /// Implements the SLT instruction.
 ///
 /// Signed less than comparison of two values from stack.
-#[inline(always)]
 pub fn slt<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -187,7 +184,6 @@ pub fn bitand<WIRE: InterpreterTypes, H: ?Sized>(
 /// Implements the OR instruction.
 ///
 /// Bitwise OR of two values from stack.
-#[inline(always)]
 pub fn bitor<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -216,7 +212,6 @@ pub fn bitxor<WIRE: InterpreterTypes, H: ?Sized>(
 /// Implements the NOT instruction.
 ///
 /// Bitwise NOT (negation) of the top stack value.
-#[inline(always)]
 pub fn not<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -249,7 +244,6 @@ pub fn byte<WIRE: InterpreterTypes, H: ?Sized>(
 }
 
 /// EIP-145: Bitwise shifting instructions in EVM
-#[inline(always)]
 pub fn shl<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,
@@ -264,7 +258,6 @@ pub fn shl<WIRE: InterpreterTypes, H: ?Sized>(
 }
 
 /// EIP-145: Bitwise shifting instructions in EVM
-#[inline(always)]
 pub fn shr<WIRE: InterpreterTypes, H: ?Sized>(
     ip: Ip,
     context: InstructionContext<'_, H, WIRE>,

@@ -1,6 +1,6 @@
 use super::MemoryTr;
 use crate::InstructionResult;
-use context_interface::cfg::GasParams;
+use context_interface::cfg::{GasId, GasParams};
 use core::{
     cell::{Ref, RefCell, RefMut},
     cmp::min,
@@ -103,6 +103,11 @@ impl MemoryTr for SharedMemory {
     #[inline(always)]
     fn set_u256(&mut self, offset: usize, value: U256) {
         self.set_u256(offset, value);
+    }
+
+    #[inline(always)]
+    fn memory_witness() -> Option<crate::interpreter_types::TypeWitness<Self, Self>> {
+        Some(crate::interpreter_types::TypeWitness::REFL)
     }
 
     fn size(&self) -> usize {
@@ -314,17 +319,25 @@ impl SharedMemory {
     /// Resizes the memory in-place so that `len` is equal to `new_len`.
     #[inline]
     pub fn resize(&mut self, new_size: usize) {
-        let mut buffer = self.buffer().dbg_borrow_mut();
-        let new_len = self.my_checkpoint + new_size;
+        let mut buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow_mut();
+        let new_len = self
+            .my_checkpoint
+            .checked_add(new_size)
+            .expect("memory size overflow");
         let old_len = buffer.len();
         if new_len > old_len && (old_len | new_len) & 31 == 0 {
-            buffer.reserve(new_len - old_len);
+            if new_len > buffer.capacity() {
+                reserve_cold(&mut buffer, new_len - old_len);
+            }
             let base = buffer.as_mut_ptr();
             if base as usize & 7 == 0 {
-                // SAFETY: reserve provides the full range, its endpoints are
-                // multiples of 32, and the allocation is checked for word
-                // alignment. Initialize every newly visible byte before
-                // setting the length, including storage reused after a child.
+                // SAFETY: capacity >= new_len, endpoints are multiples of 32,
+                // and base is 8-byte aligned. Initialize every newly visible
+                // byte before setting the length, including reused child slots.
                 unsafe {
                     let mut dst = base.add(old_len).cast::<u64>();
                     let end = base.add(new_len).cast::<u64>();
@@ -340,7 +353,180 @@ impl SharedMemory {
                 return;
             }
         }
-        buffer.resize(new_len, 0);
+        resize_unaligned_cold(&mut buffer, new_len);
+    }
+
+    /// Hashes `[offset, offset + len)` in the current context while enforcing a
+    /// live shared borrow and overflow-safe bounds checks.
+    #[inline]
+    pub(crate) fn keccak256_slice_checked(&self, offset: usize, len: usize) -> B256 {
+        let buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
+        let start = self
+            .my_checkpoint
+            .checked_add(offset)
+            .expect("memory offset overflow");
+        let end = start.checked_add(len).expect("memory slice overflow");
+        primitives::keccak256(&buffer[start..end])
+    }
+
+    /// Writes `*value` as a 32-byte big-endian word at `offset` while holding
+    /// a live mutable borrow and checking `[my_checkpoint + offset, +32)`
+    /// against the backing vector's length.
+    #[inline(always)]
+    pub(crate) fn set_u256_ref_checked(&mut self, offset: usize, value: &U256) {
+        let mut buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow_mut();
+        let start = self
+            .my_checkpoint
+            .checked_add(offset)
+            .expect("memory offset overflow");
+        let end = start.checked_add(32).expect("memory word end overflow");
+        super::words::write_u256_be(&mut buffer[start..end], 0, value);
+    }
+
+    /// Writes a single byte at `offset` while enforcing a live mutable borrow and
+    /// overflow-safe bounds checks.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline(always)]
+    pub(crate) fn set_byte_checked(&mut self, offset: usize, value: u8) {
+        let mut buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow_mut();
+        let idx = self
+            .my_checkpoint
+            .checked_add(offset)
+            .expect("memory offset overflow");
+        buffer[idx] = value;
+    }
+
+    /// Expands memory to `new_size` within existing capacity and writes `value` at
+    /// `offset` before publishing the new `Vec` length. Returns `false` if reallocation,
+    /// `memory_limit`, alignment, or bounds require the full resize path.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline(always)]
+    pub(crate) fn try_expand_and_set_u256(
+        &mut self,
+        offset: usize,
+        new_size: usize,
+        value: &U256,
+    ) -> bool {
+        #[cfg(feature = "memory_limit")]
+        if self.limit_reached(offset, 32) {
+            return false;
+        }
+        let Some(word_end) = offset.checked_add(32) else {
+            return false;
+        };
+        if word_end > new_size {
+            return false;
+        }
+        let Some(buf_rc) = self.buffer.as_ref() else {
+            return false;
+        };
+        let mut buffer = buf_rc.borrow_mut();
+        let my_checkpoint = self.my_checkpoint;
+        let Some(new_len) = my_checkpoint.checked_add(new_size) else {
+            return false;
+        };
+        let old_len = buffer.len();
+        let base = buffer.as_mut_ptr();
+        if new_len <= old_len
+            || new_len > buffer.capacity()
+            || ((old_len | new_len) & 31) != 0
+            || (base as usize & 7) != 0
+            || my_checkpoint > old_len
+        {
+            return false;
+        }
+        let zero_end = if (offset & 31) == 0 && word_end == new_size {
+            new_len - 32
+        } else {
+            new_len
+        };
+        // SAFETY: `my_checkpoint <= old_len <= zero_end <= new_len <= capacity`,
+        // `old_len`/`zero_end`/`new_len` are 32-byte multiples, `base` is 8-byte aligned,
+        // and `my_checkpoint + offset + 32 <= new_len`. Zeroing `[old_len, zero_end)` and
+        // writing `value` at `my_checkpoint + offset` initializes every byte in `[0, new_len)`
+        // before `set_len(new_len)`.
+        unsafe {
+            let mut dst = base.add(old_len).cast::<u64>();
+            let end = base.add(zero_end).cast::<u64>();
+            while dst != end {
+                dst.write_volatile(0);
+                dst.add(1).write_volatile(0);
+                dst.add(2).write_volatile(0);
+                dst.add(3).write_volatile(0);
+                dst = dst.add(4);
+            }
+            super::words::write_u256_be_ptr(base.add(my_checkpoint + offset), value);
+            buffer.set_len(new_len);
+        }
+        true
+    }
+
+    /// Reads a 32-byte big-endian calldata word from `range` at `offset` (right-zero-padded
+    /// past the end of `range`) into `dst` while holding a live shared borrow.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for writing a `U256` and must not alias the backing buffer.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "riscv64",
+            target_os = "none",
+            feature = "push-jump-fusion",
+            not(feature = "jolt-byte-swap")
+        )
+    ))]
+    #[inline]
+    pub(crate) unsafe fn read_global_calldata(
+        &self,
+        range: Range<usize>,
+        offset: usize,
+        dst: *mut U256,
+    ) {
+        let len = range.len();
+        if offset >= len {
+            dst.write(U256::ZERO);
+            return;
+        }
+        let buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
+        let slice = &buffer[range];
+        if len - offset >= 32 {
+            super::words::read_u256_be_into(slice, offset, dst);
+        } else {
+            super::words::read_u256_be_partial_into(slice, offset, dst);
+        }
     }
 
     /// Returns a byte slice of the memory region at the given offset.
@@ -437,10 +623,21 @@ impl SharedMemory {
     ///
     /// # Panics
     ///
-    /// Panics on out of bounds in debug builds only.
+    /// Panics if the buffer is missing, mutably borrowed, or `offset + 32` is
+    /// out of bounds.
     #[inline(always)]
     pub fn get_u256(&self, offset: usize) -> U256 {
-        super::words::read_u256_be(self.context_bytes(), offset)
+        let buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
+        let start = self
+            .my_checkpoint
+            .checked_add(offset)
+            .expect("memory offset overflow");
+        let end = start.checked_add(32).expect("memory word end overflow");
+        super::words::read_u256_be(&buffer[start..end], 0)
     }
 
     /// Sets the `byte` at the given `index`.
@@ -471,40 +668,11 @@ impl SharedMemory {
     ///
     /// # Panics
     ///
-    /// Panics on out of bounds in debug builds only.
+    /// Panics if the buffer is missing, already borrowed, or `offset + 32` is
+    /// out of bounds.
     #[inline(always)]
     pub fn set_u256(&mut self, offset: usize, value: U256) {
-        super::words::write_u256_be(self.context_bytes_mut(), offset, &value);
-    }
-
-    /// The current context's memory without a `RefCell` guard: the MLOAD /
-    /// MSTORE path skips the guard's borrow-flag update and restore.
-    ///
-    /// Relies on the invariant [`Self::buffer_ref`] / [`Self::buffer_ref_mut`]
-    /// already assume — in release builds they treat a conflicting live borrow
-    /// as unreachable: the interpreter never holds a `Ref`/`RefMut` on the
-    /// shared buffer across a `MemoryTr` call.
-    #[inline(always)]
-    fn context_bytes(&self) -> &[u8] {
-        // SAFETY: no live `RefMut` on the buffer (invariant above), so the
-        // shared view is valid for `'_`; `my_checkpoint <= len` is the struct
-        // invariant (checked in `context_memory` the same way).
-        unsafe {
-            let buf = &*self.buffer().as_ptr();
-            debug_assert!(self.my_checkpoint <= buf.len());
-            buf.get_unchecked(self.my_checkpoint..)
-        }
-    }
-
-    #[inline(always)]
-    fn context_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `context_bytes`; `&mut self` plus no live `Ref`/`RefMut`
-        // on the buffer make the exclusive view unique for `'_`.
-        unsafe {
-            let buf = &mut *self.buffer().as_ptr();
-            debug_assert!(self.my_checkpoint <= buf.len());
-            buf.get_unchecked_mut(self.my_checkpoint..)
-        }
+        self.set_u256_ref_checked(offset, &value);
     }
 
     /// Set memory region at given `offset`.
@@ -670,8 +838,10 @@ pub(crate) fn memory_fits_word<Memory: MemoryTr>(
     }
     #[cfg(not(feature = "memory_limit"))]
     let _ = memory;
-    let (end, ovf) = offset.overflowing_add(31);
-    !ovf && (end >> 5) < gas.memory().words_num
+    // `words_num <= isize::MAX / 32`, so any offset with the sign bit set cannot fit;
+    // checking `(offset as isize) >= 0` compiles to a single `bltz` and rules out
+    // `offset + 31` overflow without loading `usize::MAX - 31`.
+    (offset as isize) >= 0 && ((offset + 31) >> 5) < gas.memory().words_num
 }
 
 /// Returns `true` when `[offset, offset + 1)` fits in already-allocated memory
@@ -715,13 +885,40 @@ pub fn resize_memory<Memory: MemoryTr>(
 
 #[cold]
 #[inline(never)]
+fn reserve_cold(buffer: &mut Vec<u8>, additional: usize) {
+    buffer.reserve(additional);
+}
+
+#[cold]
+#[inline(never)]
+fn resize_unaligned_cold(buffer: &mut Vec<u8>, new_len: usize) {
+    buffer.resize(new_len, 0);
+}
+
+#[inline(always)]
+fn memory_cost_fast(gas_table: &GasParams, new_num_words: usize) -> u64 {
+    let len = new_num_words as u64;
+    let linear = gas_table.get(GasId::memory_linear_cost());
+    let quad = gas_table.get(GasId::memory_quadratic_reduction());
+    // For len <= u32::MAX with standard (linear=3, quad=512), 3*len < 2^34,
+    // len*len <= (2^32 - 1)^2 < 2^64, and their sum < 2^56, so none of the
+    // operations can overflow and division by 512 is an exact shift by 9.
+    if (len >> 32) == 0 && linear == 3 && quad == 512 {
+        (len << 1) + len + ((len * len) >> 9)
+    } else {
+        gas_table.memory_cost(new_num_words)
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn resize_memory_cold<Memory: MemoryTr>(
     gas: &mut crate::Gas,
     memory: &mut Memory,
     gas_table: &GasParams,
     new_num_words: usize,
 ) -> Result<(), InstructionResult> {
-    let cost = gas_table.memory_cost(new_num_words);
+    let cost = memory_cost_fast(gas_table, new_num_words);
     let cost = unsafe {
         gas.memory_mut()
             .set_words_num(new_num_words, cost)
@@ -937,5 +1134,65 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn get_and_set_u256_check_bounds_and_borrow() {
+        let mut invalid = SharedMemory::invalid();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invalid.get_u256(0))).is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            invalid.set_u256(0, U256::from(1));
+        }));
+        assert!(res.is_err());
+
+        let mut empty = SharedMemory::with_capacity(0);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| empty.get_u256(0))).is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            empty.set_u256(0, U256::from(1));
+        }));
+        assert!(res.is_err());
+
+        let mut short = SharedMemory::with_capacity(32);
+        short.resize(32);
+        let sentinel = U256::from(0x1234_5678_u64);
+        short.set_u256(0, sentinel);
+        assert_eq!(short.get_u256(0), sentinel);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(1))).is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(usize::MAX)))
+                .is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(1, U256::from(9));
+        }));
+        assert!(res.is_err());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(usize::MAX, U256::from(9));
+        }));
+        assert!(res.is_err());
+        assert_eq!(short.get_u256(0), sentinel);
+
+        {
+            let _mut_guard = short.buffer_ref_mut();
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(0)))
+                    .is_err()
+            );
+        }
+        let cloned = short.clone();
+        let _shared_guard = cloned.buffer_ref();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(0, U256::from(9));
+        }));
+        assert!(res.is_err());
+        drop(_shared_guard);
+        assert_eq!(short.get_u256(0), sentinel);
     }
 }
