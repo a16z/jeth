@@ -15,18 +15,19 @@
 //! exponentiation. Any invalid witness aborts the guest.
 
 use ark_bls12_381::{g1, Fq, Fq12, Fq2, Fr, G1Affine, G1Projective};
-use ark_ec::{scalar_mul::glv::GLVConfig, AffineRepr, CurveGroup, PrimeGroup};
-use ark_ff::{AdditiveGroup, BigInt, Field, One, PrimeField, Zero};
-use ark_serialize::CanonicalDeserialize;
-use jeth_core::advice::{
-    kzg_witnesses::{self, check_witness},
-    KzgWitness,
-};
-use revm_precompile::{primitives::OnceLock, PrecompileHalt};
+use ark_ec::{scalar_mul::glv::GLVConfig, short_weierstrass::SWCurveConfig, AffineRepr};
+#[cfg(not(target_arch = "riscv64"))]
+use ark_ff::One;
+use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
+use jeth_core::advice::{bls_hints::is_lex_largest_fq, kzg_witnesses, KzgWitness};
+use revm_precompile::PrecompileHalt;
 
+#[cfg(not(target_arch = "riscv64"))]
+use super::bls12_381::pairing::final_exponentiation;
 use super::bls12_381::{
-    msm::batch_normalize_g1,
-    pairing::{final_exponentiation, flush_line, fq12_square_in_place, push_line, Line014},
+    codec::{is_zero_48, read_fq},
+    hints,
+    pairing::{flush_line, fq12_square_in_place, push_line, Line014},
     subgroup::{g1_double_in_place, is_in_g1_subgroup},
 };
 
@@ -157,24 +158,305 @@ fn kzg_multi_miller_loop(lhs: G1Affine, proof: G1Affine) -> Fq12 {
     out
 }
 
-/// Precomputed affine odd multiples `[1, 3, …, 15]·G₁` and their endomorphism
-/// images, normalized once per block with a single batch inversion.
-fn g1_gen_tables() -> &'static ([G1Affine; TABLE], [G1Affine; TABLE]) {
-    static TABLES: OnceLock<([G1Affine; TABLE], [G1Affine; TABLE])> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let g = G1Projective::generator();
-        let twice = g.double();
-        let mut proj = [g; TABLE];
-        for i in 1..TABLE {
-            proj[i] = proj[i - 1] + twice;
-        }
-        let affine_vec = G1Projective::normalize_batch(&proj);
-        let base: [G1Affine; TABLE] = core::array::from_fn(|i| affine_vec[i]);
-        let endo: [G1Affine; TABLE] =
-            core::array::from_fn(|i| g1::Config::endomorphism_affine(&base[i]));
-        (base, endo)
-    })
+const fn g1_aff_mont(x: [u64; 6], y: [u64; 6]) -> G1Affine {
+    G1Affine::new_unchecked(Fq::new_unchecked(BigInt(x)), Fq::new_unchecked(BigInt(y)))
 }
+
+/// Precomputed affine odd multiples `[1, 3, …, 15]·G₁` in Montgomery limbs.
+static G1_GEN_BASE: [G1Affine; TABLE] = [
+    g1_aff_mont(
+        [
+            0x5cb3_8790_fd53_0c16,
+            0x7817_fc67_9976_fff5,
+            0x154f_95c7_143b_a1c1,
+            0xf0ae_6acd_f3d0_e747,
+            0xedce_6ecc_21db_f440,
+            0x1201_7741_9e0b_fb75,
+        ],
+        [
+            0xbaac_93d5_0ce7_2271,
+            0x8c22_631a_7918_fd8e,
+            0xdd59_5f13_5707_25ce,
+            0x51ac_5829_5040_5194,
+            0x0e1c_8c3f_ad00_59c0,
+            0x0bbc_3efc_5008_a26a,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0xce80_364b_3ee0_9382,
+            0x7e4e_721b_3a6e_0766,
+            0xcf25_9a9e_f74a_07e0,
+            0x73d0_b400_52ff_79d0,
+            0x6c6b_6546_b30b_edba,
+            0x10be_1306_4157_08a0,
+        ],
+        [
+            0xf17a_411f_150c_5168,
+            0xd691_5159_0093_dd51,
+            0xad71_0783_f1ae_7249,
+            0xe123_a127_d3eb_6169,
+            0x2dc6_f6f5_3c9c_21a1,
+            0x1638_9a58_d0a1_5a39,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x6c3a_ea95_6edc_0d65,
+            0xb031_cca2_d46d_20db,
+            0x89f3_afc4_4b4f_d7f2,
+            0x0593_bb36_cbf5_d7d2,
+            0xfa0c_d241_53cb_8d71,
+            0x0bef_b962_052d_5be4,
+        ],
+        [
+            0xafc4_3ba2_7a23_863c,
+            0x39ff_5eb5_d2a4_f6b9,
+            0xf978_a25d_58dd_4102,
+            0x83af_773c_28f5_fce6,
+            0x7906_a800_fc34_3bbb,
+            0x149a_008e_9c02_17f8,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0xbf6f_80fa_d984_9c75,
+            0x0182_9825_4a48_192d,
+            0xa858_8f92_35e2_e40d,
+            0x5508_d390_e218_ff49,
+            0xf29c_6756_cc2d_d13a,
+            0x0d30_56fc_0db4_365f,
+        ],
+        [
+            0x94ce_eaaf_2517_3e97,
+            0xed6b_86ac_4a43_7cb8,
+            0xa158_f28b_5eff_937f,
+            0x4869_c5dd_a756_bdfe,
+            0x54b1_5b24_176e_e9d2,
+            0x092a_b1a7_57dc_00ed,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x7a2c_80ec_3289_fbfb,
+            0x6168_ecd3_11aa_e712,
+            0x95c5_473c_e056_fae2,
+            0x7830_3ccb_2447_1267,
+            0xc11d_1a84_6e21_3bdb,
+            0x139f_7415_f9a3_eafb,
+        ],
+        [
+            0x581e_9917_e0aa_274d,
+            0x57b8_b553_45ac_cb55,
+            0x1863_1dc5_48b6_68e8,
+            0x0142_fcd9_5cdc_9d61,
+            0x495c_8c27_65b9_293e,
+            0x06a7_ede1_3e25_df26,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0xb1ac_7cf0_99fc_51b2,
+            0x7f1c_b3f7_7c4b_af15,
+            0xb42e_7355_fe55_acd5,
+            0xa9af_7cdb_471c_6718,
+            0xabde_0908_4ec0_06dd,
+            0x11ed_146b_a301_3e0d,
+        ],
+        [
+            0xc9c2_22fe_d687_fd36,
+            0x3d5d_3a74_f41b_0938,
+            0x9556_0ac8_6d6b_2410,
+            0x9d93_247e_7233_1aac,
+            0xfe8e_ad7d_f8f6_b29c,
+            0x1206_6233_1f75_4831,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x8a16_8440_c71c_832e,
+            0x74bc_b6ad_405d_87c3,
+            0x9b95_0211_ac94_a9bb,
+            0x2d63_a72f_0c28_c875,
+            0x9204_dc80_94a3_3b24,
+            0x07ed_7ad1_4770_cb04,
+        ],
+        [
+            0xbfc3_40b7_cf44_9f11,
+            0x4571_54a9_ede0_7a9e,
+            0x0952_2293_8277_bb0b,
+            0x7658_c988_5f56_51a8,
+            0x9de2_68bb_7fff_9885,
+            0x0d8c_30af_3199_a4e5,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x4bd9_3ae8_e899_3ea9,
+            0x219f_0055_3ccb_5556,
+            0xc840_f941_c2f3_4ffd,
+            0x0e0f_44d9_9e02_4f83,
+            0x094f_1ad1_98b7_c7c2,
+            0x126e_dcd2_b55f_d85d,
+        ],
+        [
+            0xcad0_eb9d_5da4_e2b9,
+            0x4aab_596f_385d_bd02,
+            0x8eca_abbc_a553_150e,
+            0xced1_0bff_f2f8_ab9e,
+            0x56ab_7031_208f_0870,
+            0x137a_1b3a_c667_8365,
+        ],
+    ),
+];
+
+/// Precomputed endomorphism images `phi([1, 3, …, 15]·G₁)` in Montgomery limbs.
+static G1_GEN_ENDO: [G1Affine; TABLE] = [
+    g1_aff_mont(
+        [
+            0x0bd6_e46c_87cb_18f5,
+            0x4280_3136_f512_d18d,
+            0xa1ad_eba5_d205_57ea,
+            0xeaf3_743b_01de_11e0,
+            0x5eed_ecd6_4578_239f,
+            0x0058_d44c_6014_3eca,
+        ],
+        [
+            0xbaac_93d5_0ce7_2271,
+            0x8c22_631a_7918_fd8e,
+            0xdd59_5f13_5707_25ce,
+            0x51ac_5829_5040_5194,
+            0x0e1c_8c3f_ad00_59c0,
+            0x0bbc_3efc_5008_a26a,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x3377_4e5f_f180_5e3c,
+            0xf338_ca11_1640_3497,
+            0x210d_5fe5_3e86_a0fb,
+            0x29df_46b0_3638_10c3,
+            0xfac1_2524_585b_612f,
+            0x176a_6e77_8f3f_b65f,
+        ],
+        [
+            0xf17a_411f_150c_5168,
+            0xd691_5159_0093_dd51,
+            0xad71_0783_f1ae_7249,
+            0xe123_a127_d3eb_6169,
+            0x2dc6_f6f5_3c9c_21a1,
+            0x1638_9a58_d0a1_5a39,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0xffda_d44b_3c6b_4edf,
+            0x52d8_b116_83c1_0e3d,
+            0xe6ab_519d_b839_2469,
+            0xabde_e682_9a18_17d1,
+            0x9383_d06c_9e8c_d2dc,
+            0x045b_eed8_6ef9_dbc2,
+        ],
+        [
+            0xafc4_3ba2_7a23_863c,
+            0x39ff_5eb5_d2a4_f6b9,
+            0xf978_a25d_58dd_4102,
+            0x83af_773c_28f5_fce6,
+            0x7906_a800_fc34_3bbb,
+            0x149a_008e_9c02_17f8,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x7a94_d640_61fa_39cc,
+            0xc204_e8a5_e5e7_9deb,
+            0xbedc_94d3_0b43_dd90,
+            0x2a11_2158_d362_d27b,
+            0x6f92_9b1a_91bd_1ade,
+            0x0ff8_197c_0bb2_f495,
+        ],
+        [
+            0x94ce_eaaf_2517_3e97,
+            0xed6b_86ac_4a43_7cb8,
+            0xa158_f28b_5eff_937f,
+            0x4869_c5dd_a756_bdfe,
+            0x54b1_5b24_176e_e9d2,
+            0x092a_b1a7_57dc_00ed,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x2dc5_16ae_570a_9396,
+            0x4d7a_791f_0fbe_67dd,
+            0x6b81_5070_cc9b_176c,
+            0x11b2_9980_fddd_4263,
+            0x1fea_6a2c_d0c8_5639,
+            0x17f0_cbab_944d_813b,
+        ],
+        [
+            0x581e_9917_e0aa_274d,
+            0x57b8_b553_45ac_cb55,
+            0x1863_1dc5_48b6_68e8,
+            0x0142_fcd9_5cdc_9d61,
+            0x495c_8c27_65b9_293e,
+            0x06a7_ede1_3e25_df26,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0xd9f6_869f_a7be_558b,
+            0xcd11_d360_6d4a_4e3d,
+            0x5dee_1ebd_696a_76cf,
+            0x899e_91d2_da85_b7d8,
+            0xe02a_9b0a_ddf2_ddfd,
+            0x05b4_92c6_55e8_04cb,
+        ],
+        [
+            0xc9c2_22fe_d687_fd36,
+            0x3d5d_3a74_f41b_0938,
+            0x9556_0ac8_6d6b_2410,
+            0x9d93_247e_7233_1aac,
+            0xfe8e_ad7d_f8f6_b29c,
+            0x1206_6233_1f75_4831,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x2bfd_2b8d_bcdf_a731,
+            0x414e_397c_c0e7_0f72,
+            0xfdcd_5d1d_af1f_7333,
+            0x2c2b_43ad_5e94_97a2,
+            0x59ec_9438_3142_4a2a,
+            0x0a90_4f33_bce4_e5df,
+        ],
+        [
+            0xbfc3_40b7_cf44_9f11,
+            0x4571_54a9_ede0_7a9e,
+            0x0952_2293_8277_bb0b,
+            0x7658_c988_5f56_51a8,
+            0x9de2_68bb_7fff_9885,
+            0x0d8c_30af_3199_a4e5,
+        ],
+    ),
+    g1_aff_mont(
+        [
+            0x7391_0e0d_0460_d039,
+            0x2750_7e08_c511_9d58,
+            0xdaf0_4999_3422_7aad,
+            0x8e51_fcff_3185_7091,
+            0xf5e9_360a_1862_d443,
+            0x081d_f663_49f9_897b,
+        ],
+        [
+            0xcad0_eb9d_5da4_e2b9,
+            0x4aab_596f_385d_bd02,
+            0x8eca_abbc_a553_150e,
+            0xced1_0bff_f2f8_ab9e,
+            0x56ab_7031_208f_0870,
+            0x137a_1b3a_c667_8365,
+        ],
+    ),
+];
 
 pub(crate) fn verify(
     z: &[u8; 32],
@@ -204,17 +486,31 @@ fn verify_bool(z: &[u8; 32], y: &[u8; 32], commitment: &[u8; 48], proof: &[u8; 4
     check_pairing(&f, kzg_witnesses::next())
 }
 
-/// Verifies `f` via a host-supplied ePrint 2024/640 residue witness when one is
-/// present, falling back to full final exponentiation when no witness is given
-/// or `available == 0`. Any invalid witness aborts the guest so a prover cannot
-/// forge a failed precompile on a valid KZG opening.
+/// Verifies `f` via a host-supplied ePrint 2024/640 residue witness (`available == 1`)
+/// or a non-one `G_T` witness from `FLAG_BLS_HINTS` (`available == 0`). On `riscv64`,
+/// missing or invalid witnesses abort with zero fallback to final exponentiation.
 fn check_pairing(f: &Fq12, supplied: Option<KzgWitness>) -> bool {
+    let hinted = hints::use_hints();
     let Some(witness) = supplied else {
+        assert!(!hinted, "missing KZG pairing witness");
+        #[cfg(not(target_arch = "riscv64"))]
         return final_exponentiation(*f).is_some_and(|out| out.is_one());
+        #[cfg(target_arch = "riscv64")]
+        return false;
     };
     assert!(witness.available <= 1, "pairing witness flag");
     if witness.available == 0 {
+        if hinted {
+            if f.is_zero() {
+                return false;
+            }
+            hints::check_pairing_residue_non_one(f);
+            return false;
+        }
+        #[cfg(not(target_arch = "riscv64"))]
         return final_exponentiation(*f).is_some_and(|out| out.is_one());
+        #[cfg(target_arch = "riscv64")]
+        return false;
     }
     let mut canonical_limbs = true;
     let coefficients = witness.limbs.map(|words| {
@@ -223,18 +519,35 @@ fn check_pairing(f: &Fq12, supplied: Option<KzgWitness>) -> bool {
         coefficient.unwrap_or_default()
     });
     assert!(canonical_limbs, "canonical pairing witness coefficient");
-    let w = Fq12::from_base_prime_field_elems(coefficients);
-    assert!(
-        w.is_some_and(|w| check_witness(f, &w)),
-        "invalid pairing residue witness"
-    );
+    let w_opt = Fq12::from_base_prime_field_elems(coefficients);
+    assert!(w_opt.is_some(), "invalid pairing residue witness");
+    let w = w_opt.unwrap_or_default();
+    hints::check_pairing_residue_one(f, &w);
     true
 }
 
-/// Compressed G1 deserialization with Scott's fast subgroup check
-/// (ePrint 2021/1130 §6): `[-|x|²]P == phi(P)`.
+/// Compressed G1 deserialization (Zcash / EIP-4844 wire format) using hinted `Fq`
+/// square root and hinted G1 subgroup check.
 fn read_g1(bytes: &[u8; 48]) -> Option<G1Affine> {
-    let point = G1Affine::deserialize_compressed_unchecked(&bytes[..]).ok()?;
+    let flags = bytes[0] & 0xe0;
+    let is_compressed = (flags & 0x80) != 0;
+    let is_infinity = (flags & 0x40) != 0;
+    let is_largest = (flags & 0x20) != 0;
+    if !is_compressed || (is_infinity && is_largest) {
+        return None;
+    }
+    let mut x_bytes = *bytes;
+    x_bytes[0] &= 0x1f;
+    if is_infinity {
+        return is_zero_48(&x_bytes).then_some(G1Affine::zero());
+    }
+    let x = read_fq(&x_bytes).ok()?;
+    let rhs = x.square() * x + g1::Config::COEFF_B;
+    let mut y = hints::fq_sqrt(&rhs)?;
+    if !y.is_zero() && is_lex_largest_fq(&y) != is_largest {
+        y = -y;
+    }
+    let point = G1Affine::new_unchecked(x, y);
     is_in_g1_subgroup(&point).then_some(point)
 }
 
@@ -309,7 +622,8 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
             cur += twice;
             *slot = cur;
         }
-        let norm = batch_normalize_g1(&proj_odd);
+        let norm: [G1Affine; TABLE - 1] =
+            core::array::from_fn(|i| hints::g1_into_affine(&proj_odd[i]));
         let base: [G1Affine; TABLE] =
             core::array::from_fn(|i| if i == 0 { proof } else { norm[i - 1] });
         let endo: [G1Affine; TABLE] =
@@ -319,8 +633,7 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
         (None, None)
     };
     let (gen_odd, endo_gen_odd) = if has_gen {
-        let (base, endo) = g1_gen_tables();
-        (Some(base), Some(endo))
+        (Some(&G1_GEN_BASE), Some(&G1_GEN_ENDO))
     } else {
         (None, None)
     };
@@ -373,7 +686,7 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
     }
 
     acc += commitment;
-    acc.into_affine()
+    hints::g1_into_affine(&acc)
 }
 
 /// A big-endian scalar below `r`. REVM reduces it and compares the round trip

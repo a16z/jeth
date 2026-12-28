@@ -2,13 +2,14 @@
 use alloc::vec::Vec;
 
 use ark_bls12_381::{Fq, Fq12, Fq2, Fq6, G1Affine, G2Affine};
-use ark_ff::{AdditiveGroup, CyclotomicMultSubgroup, Field, MontFp, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, CyclotomicMultSubgroup, Field, MontFp, PrimeField, Zero};
 use revm_precompile::{
     bls12_381::{G1Point, G2Point},
     PrecompileHalt,
 };
 
 use super::codec::{is_zero_48, read_g1, read_g2};
+use super::hints::{check_pairing_0x0f, fq2_div};
 
 const ABS_X: u64 = 0xd201_0000_0001_0000;
 const FQ_MODULUS: [u64; 6] = Fq::MODULUS.0;
@@ -253,36 +254,68 @@ pub(crate) fn mul_014_by_014(a: &Line014, b: &Line014) -> Line01245 {
     reason = "avoid 96-byte by-value Fq2 copies across RV64 field asm calls"
 )]
 fn fq6_mul_by_012_into(out: &mut Fq6, a: &Fq6, b0: &Fq2, b1: &Fq2, b2: &Fq2) {
-    let ad = &a.c0 * b0;
-    let be = &a.c1 * b1;
-    let mut cf = &a.c2 * b2;
+    #[cfg(target_arch = "riscv64")]
+    {
+        let out_refs = [
+            &mut out.c0.c0.0 .0,
+            &mut out.c0.c1.0 .0,
+            &mut out.c1.c0.0 .0,
+            &mut out.c1.c1.0 .0,
+            &mut out.c2.c0.0 .0,
+            &mut out.c2.c1.0 .0,
+        ];
+        let a_refs = [
+            &a.c0.c0.0 .0,
+            &a.c0.c1.0 .0,
+            &a.c1.c0.0 .0,
+            &a.c1.c1.0 .0,
+            &a.c2.c0.0 .0,
+            &a.c2.c1.0 .0,
+        ];
+        let b_refs = [
+            &b0.c0.0 .0,
+            &b0.c1.0 .0,
+            &b1.c0.0 .0,
+            &b1.c1.0 .0,
+            &b2.c0.0 .0,
+            &b2.c1.0 .0,
+        ];
+        ark_ff::bls12_381_sw::rv64::fq6_mul(out_refs, a_refs, b_refs);
+        return;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let ad = &a.c0 * b0;
+        let be = &a.c1 * b1;
+        let mut cf = &a.c2 * b2;
 
-    let mut c0 = &a.c1 + &a.c2;
-    let s1 = b1 + b2;
-    c0 *= &s1;
-    c0 -= &be;
-    c0 -= &cf;
-    mul_fq2_by_nr_in_place(&mut c0);
-    c0 += &ad;
+        let mut c0 = &a.c1 + &a.c2;
+        let s1 = b1 + b2;
+        c0 *= &s1;
+        c0 -= &be;
+        c0 -= &cf;
+        mul_fq2_by_nr_in_place(&mut c0);
+        c0 += &ad;
 
-    let mut c2 = &a.c0 + &a.c2;
-    let s2 = b0 + b2;
-    c2 *= &s2;
-    c2 -= &ad;
-    c2 += &be;
-    c2 -= &cf;
+        let mut c2 = &a.c0 + &a.c2;
+        let s2 = b0 + b2;
+        c2 *= &s2;
+        c2 -= &ad;
+        c2 += &be;
+        c2 -= &cf;
 
-    let mut c1 = &a.c0 + &a.c1;
-    let s3 = b0 + b1;
-    c1 *= &s3;
-    c1 -= &ad;
-    c1 -= &be;
-    mul_fq2_by_nr_in_place(&mut cf);
-    c1 += &cf;
+        let mut c1 = &a.c0 + &a.c1;
+        let s3 = b0 + b1;
+        c1 *= &s3;
+        c1 -= &ad;
+        c1 -= &be;
+        mul_fq2_by_nr_in_place(&mut cf);
+        c1 += &cf;
 
-    out.c0 = c0;
-    out.c1 = c1;
-    out.c2 = c2;
+        out.c0 = c0;
+        out.c1 = c1;
+        out.c2 = c2;
+    }
 }
 
 /// Multiplies `Fq6` by `(0, d4, d5)` in 5 `Fq2` muls.
@@ -292,19 +325,143 @@ fn fq6_mul_by_012_into(out: &mut Fq6, a: &Fq6, b0: &Fq2, b1: &Fq2, b2: &Fq2) {
     reason = "avoid 96-byte by-value Fq2 copies across RV64 field asm calls"
 )]
 fn fq6_mul_by_12(x: &Fq6, d4: &Fq2, d5: &Fq2) -> Fq6 {
-    let p1 = &x.c1 * d4;
-    let p2 = &x.c2 * d5;
-    let mut c0 = &x.c1 + &x.c2;
-    let sd = d4 + d5;
-    c0 *= &sd;
-    c0 -= &p1;
-    c0 -= &p2;
-    mul_fq2_by_nr_in_place(&mut c0);
-    let mut c1 = &x.c0 * d4;
-    c1 += &mul_fq2_by_nr(&p2);
-    let mut c2 = &x.c0 * d5;
-    c2 += &p1;
-    Fq6::new(c0, c1, c2)
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut out = Fq6::ZERO;
+        let out_refs = [
+            &mut out.c0.c0.0 .0,
+            &mut out.c0.c1.0 .0,
+            &mut out.c1.c0.0 .0,
+            &mut out.c1.c1.0 .0,
+            &mut out.c2.c0.0 .0,
+            &mut out.c2.c1.0 .0,
+        ];
+        let a_refs = [
+            &x.c0.c0.0 .0,
+            &x.c0.c1.0 .0,
+            &x.c1.c0.0 .0,
+            &x.c1.c1.0 .0,
+            &x.c2.c0.0 .0,
+            &x.c2.c1.0 .0,
+        ];
+        let b12_refs = [&d4.c0.0 .0, &d4.c1.0 .0, &d5.c0.0 .0, &d5.c1.0 .0];
+        ark_ff::bls12_381_sw::rv64::fq6_mul_by_12(out_refs, a_refs, b12_refs);
+        out
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let p1 = &x.c1 * d4;
+        let p2 = &x.c2 * d5;
+        let mut c0 = &x.c1 + &x.c2;
+        let sd = d4 + d5;
+        c0 *= &sd;
+        c0 -= &p1;
+        c0 -= &p2;
+        mul_fq2_by_nr_in_place(&mut c0);
+        let mut c1 = &x.c0 * d4;
+        c1 += &mul_fq2_by_nr(&p2);
+        let mut c2 = &x.c0 * d5;
+        c2 += &p1;
+        Fq6::new(c0, c1, c2)
+    }
+}
+
+/// Multiplies `Fq6` by `(b0, b1, 0)` directly into `out`.
+#[inline]
+#[expect(
+    clippy::op_ref,
+    reason = "avoid 96-byte by-value Fq2 copies across RV64 field asm calls"
+)]
+fn fq6_mul_by_01_into(out: &mut Fq6, a: &Fq6, b0: &Fq2, b1: &Fq2) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let out_refs = [
+            &mut out.c0.c0.0 .0,
+            &mut out.c0.c1.0 .0,
+            &mut out.c1.c0.0 .0,
+            &mut out.c1.c1.0 .0,
+            &mut out.c2.c0.0 .0,
+            &mut out.c2.c1.0 .0,
+        ];
+        let a_refs = [
+            &a.c0.c0.0 .0,
+            &a.c0.c1.0 .0,
+            &a.c1.c0.0 .0,
+            &a.c1.c1.0 .0,
+            &a.c2.c0.0 .0,
+            &a.c2.c1.0 .0,
+        ];
+        let b01_refs = [&b0.c0.0 .0, &b0.c1.0 .0, &b1.c0.0 .0, &b1.c1.0 .0];
+        ark_ff::bls12_381_sw::rv64::fq6_mul_by_01(out_refs, a_refs, b01_refs);
+        return;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let ad = &a.c0 * b0;
+        let be = &a.c1 * b1;
+        let p21 = &a.c2 * b1;
+        let p20 = &a.c2 * b0;
+        let mut c0 = mul_fq2_by_nr(&p21);
+        c0 += &ad;
+        let mut c1 = &a.c0 + &a.c1;
+        let sb = b0 + b1;
+        c1 *= &sb;
+        c1 -= &ad;
+        c1 -= &be;
+        let c2 = &p20 + &be;
+        out.c0 = c0;
+        out.c1 = c1;
+        out.c2 = c2;
+    }
+}
+
+/// Karatsuba `Fq12` multiplication backed by lazy-reduced `Fq6` multiplication.
+#[inline]
+#[expect(
+    clippy::op_ref,
+    reason = "avoid 96-288 byte by-value Fq2/Fq6 copies across RV64 field asm calls"
+)]
+pub(crate) fn fq12_mul(a: &Fq12, b: &Fq12) -> Fq12 {
+    let mut aa = Fq6::ZERO;
+    let mut bb = Fq6::ZERO;
+    let mut cc = Fq6::ZERO;
+    fq6_mul_by_012_into(&mut aa, &a.c0, &b.c0.c0, &b.c0.c1, &b.c0.c2);
+    fq6_mul_by_012_into(&mut bb, &a.c1, &b.c1.c0, &b.c1.c1, &b.c1.c2);
+    let sa = &a.c0 + &a.c1;
+    let sb = &b.c0 + &b.c1;
+    fq6_mul_by_012_into(&mut cc, &sa, &sb.c0, &sb.c1, &sb.c2);
+    cc -= &aa;
+    cc -= &bb;
+    let mut c0_c0 = mul_fq2_by_nr(&bb.c2);
+    c0_c0 += &aa.c0;
+    let c0_c1 = &bb.c0 + &aa.c1;
+    let c0_c2 = &bb.c1 + &aa.c2;
+    Fq12::new(Fq6::new(c0_c0, c0_c1, c0_c2), cc)
+}
+
+/// Sparse `Fq12` multiplication by `(c0, c1, 0, 0, c4, 0)` backed by lazy `Fq6` mul_by_01.
+#[inline]
+#[expect(
+    clippy::op_ref,
+    reason = "avoid 96-288 byte by-value Fq2/Fq6 copies across RV64 field asm calls"
+)]
+fn fq12_mul_by_014(f: &mut Fq12, c0: &Fq2, c1: &Fq2, c4: &Fq2) {
+    let mut aa = Fq6::ZERO;
+    fq6_mul_by_01_into(&mut aa, &f.c0, c0, c1);
+    let bb = Fq6::new(
+        mul_fq2_by_nr(&(&f.c1.c2 * c4)),
+        &f.c1.c0 * c4,
+        &f.c1.c1 * c4,
+    );
+    let s0 = &f.c0 + &f.c1;
+    let c14 = c1 + c4;
+    fq6_mul_by_01_into(&mut f.c1, &s0, c0, &c14);
+    f.c1 -= &aa;
+    f.c1 -= &bb;
+    f.c0.c0 = mul_fq2_by_nr(&bb.c2);
+    f.c0.c0 += &aa.c0;
+    f.c0.c1 = &bb.c0 + &aa.c1;
+    f.c0.c2 = &bb.c1 + &aa.c2;
 }
 
 /// Complex squaring in `Fq12` without intermediate `Fq6` copies.
@@ -314,7 +471,8 @@ fn fq6_mul_by_12(x: &Fq6, d4: &Fq2, d5: &Fq2) -> Fq6 {
     reason = "avoid 96-288 byte by-value Fq2/Fq6 copies across RV64 field asm calls"
 )]
 pub(crate) fn fq12_square_in_place(f: &mut Fq12) {
-    let ab = &f.c0 * &f.c1;
+    let mut ab = Fq6::ZERO;
+    fq6_mul_by_012_into(&mut ab, &f.c0, &f.c1.c0, &f.c1.c1, &f.c1.c2);
     let s0 = &f.c0 + &f.c1;
     let mut s1_c0 = mul_fq2_by_nr(&f.c1.c2);
     s1_c0 += &f.c0.c0;
@@ -374,7 +532,7 @@ pub(crate) fn push_line(f: &mut Option<Fq12>, pending: &mut Option<Line014>, lin
 pub(crate) fn flush_line(f: &mut Option<Fq12>, pending: &mut Option<Line014>) {
     if let Some((c0, c1, c4)) = pending.take() {
         if let Some(acc) = f.as_mut() {
-            acc.mul_by_014(&c0, &c1, &c4);
+            fq12_mul_by_014(acc, &c0, &c1, &c4);
         } else {
             *f = Some(Fq12::new(
                 Fq6::new(c0, c1, Fq2::ZERO),
@@ -491,25 +649,23 @@ fn karabina_square_n(x: &mut Fq12, n: usize) {
         num -= &two_g3;
         let mut den = g2;
         den.double_in_place().double_in_place();
-        let Some(inv) = den.inverse() else {
+        let Some(g1) = fq2_div(&num, &den) else {
             for _ in 0..n {
                 x.cyclotomic_square_in_place();
             }
             return;
         };
-        num *= &inv;
-        num
+        g1
     } else if !g3.is_zero() {
         let mut num = &g4 * &g5;
         num.double_in_place();
-        let Some(inv) = g3.inverse() else {
+        let Some(g1) = fq2_div(&num, &g3) else {
             for _ in 0..n {
                 x.cyclotomic_square_in_place();
             }
             return;
         };
-        num *= &inv;
-        num
+        g1
     } else {
         for _ in 0..n {
             x.cyclotomic_square_in_place();
@@ -536,31 +692,40 @@ fn karabina_square_n(x: &mut Fq12, n: usize) {
     x.c1.c2 = g5;
 }
 
-/// Computes `f^x = conj(f^|x|)` in the cyclotomic subgroup for
-/// `|x| = 0xd201_0000_0001_0000`.
-fn exp_by_x(f: &Fq12) -> Fq12 {
+/// Computes `f^|x|` in the cyclotomic subgroup for `|x| = 0xd201_0000_0001_0000`
+/// using Karabina compressed squaring.
+pub(crate) fn exp_by_abs_x(f: &Fq12) -> Fq12 {
     let mut acc = *f;
     acc.cyclotomic_square_in_place();
-    acc *= f;
+    acc = fq12_mul(&acc, f);
     for _ in 0..2 {
         acc.cyclotomic_square_in_place();
     }
-    acc *= f;
+    acc = fq12_mul(&acc, f);
     for _ in 0..3 {
         acc.cyclotomic_square_in_place();
     }
-    acc *= f;
+    acc = fq12_mul(&acc, f);
     karabina_square_n(&mut acc, 9);
-    acc *= f;
+    acc = fq12_mul(&acc, f);
     karabina_square_n(&mut acc, 32);
-    acc *= f;
+    acc = fq12_mul(&acc, f);
     karabina_square_n(&mut acc, 16);
+    acc
+}
+
+/// Computes `f^x = conj(f^|x|)` in the cyclotomic subgroup for
+/// `|x| = 0xd201_0000_0001_0000`.
+#[cfg(not(target_arch = "riscv64"))]
+fn exp_by_x(f: &Fq12) -> Fq12 {
+    let mut acc = exp_by_abs_x(f);
     acc.conjugate_in_place();
     acc
 }
 
 /// BLS12-381 final exponentiation (ePrint 2020/875) with Karabina compressed
 /// cyclotomic squaring.
+#[cfg(not(target_arch = "riscv64"))]
 pub(crate) fn final_exponentiation(f: Fq12) -> Option<Fq12> {
     let mut f1 = f;
     f1.conjugate_in_place();
@@ -624,5 +789,5 @@ pub(crate) fn pairing_check(pairs: &[(G1Point, G2Point)]) -> Result<bool, Precom
     }
 
     let f = multi_miller_loop(&parsed);
-    Ok(final_exponentiation(f).is_some_and(|out| out.is_one()))
+    Ok(check_pairing_0x0f(&f))
 }

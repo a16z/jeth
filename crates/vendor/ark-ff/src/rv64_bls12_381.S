@@ -1514,6 +1514,807 @@ jeth_bls12_381_fq2_square:
     ret
 .size jeth_bls12_381_fq2_square, . - jeth_bls12_381_fq2_square
 
+// Internal lazy-reduction helpers for Fq6 multiplication.
+// jeth_bls12_381_add6_unred: *a0 = *a1 + *a2 (< 2p, no modular reduction).
+//   preserves: a0, a1, a2, s0..s11, t6, ra, sp; returns via jr t2
+.type jeth_bls12_381_add6_unred, @function
+.p2align 2
+jeth_bls12_381_add6_unred:
+    ld   t3, 0(a1)
+    ld   t1, 0(a2)
+    add  t3, t3, t1
+    sltu t0, t3, t1
+    sd   t3, 0(a0)
+.macro ADD6U_LIMB off
+    ld   t3, \off(a1)
+    ld   t1, \off(a2)
+    add  t3, t3, t1
+    sltu t4, t3, t1
+    add  t3, t3, t0
+    sltu t0, t3, t0
+    or   t0, t0, t4
+    sd   t3, \off(a0)
+.endm
+    ADD6U_LIMB 8
+    ADD6U_LIMB 16
+    ADD6U_LIMB 24
+    ADD6U_LIMB 32
+    ld   t3, 40(a1)
+    ld   t1, 40(a2)
+    add  t3, t3, t0
+    add  t3, t3, t1
+    sd   t3, 40(a0)
+    jr   t2
+.size jeth_bls12_381_add6_unred, . - jeth_bls12_381_add6_unred
+
+// jeth_bls12_381_load12: load 12 limbs from 0..88(a0) into s0..s5, a2..a7.
+.type jeth_bls12_381_load12, @function
+.p2align 2
+jeth_bls12_381_load12:
+    ld   s0,  0(a0)
+    ld   s1,  8(a0)
+    ld   s2,  16(a0)
+    ld   s3,  24(a0)
+    ld   s4,  32(a0)
+    ld   s5,  40(a0)
+    ld   a2,  48(a0)
+    ld   a3,  56(a0)
+    ld   a4,  64(a0)
+    ld   a5,  72(a0)
+    ld   a6,  80(a0)
+    ld   a7,  88(a0)
+    jr   t2
+.size jeth_bls12_381_load12, . - jeth_bls12_381_load12
+
+// jeth_bls12_381_store12: store s0..s5, a2..a7 into 0..88(a0).
+.type jeth_bls12_381_store12, @function
+.p2align 2
+jeth_bls12_381_store12:
+    sd   s0,  0(a0)
+    sd   s1,  8(a0)
+    sd   s2,  16(a0)
+    sd   s3,  24(a0)
+    sd   s4,  32(a0)
+    sd   s5,  40(a0)
+    sd   a2,  48(a0)
+    sd   a3,  56(a0)
+    sd   a4,  64(a0)
+    sd   a5,  72(a0)
+    sd   a6,  80(a0)
+    sd   a7,  88(a0)
+    jr   t2
+.size jeth_bls12_381_store12, . - jeth_bls12_381_store12
+
+// jeth_bls12_381_add12_acc: (s0..s5, a2..a7) += [a0] mod 2^768.
+//   preserves: a0, a1, s6..s11, ra, sp; returns via jr t2
+.type jeth_bls12_381_add12_acc, @function
+.p2align 2
+jeth_bls12_381_add12_acc:
+    ld   t3, 0(a0)
+    add  s0, s0, t3
+    sltu t0, s0, t3
+.macro ADD12_PTR_LIMB reg, off
+    ld   t3, \off(a0)
+    add  \reg, \reg, t3
+    sltu t4, \reg, t3
+    add  \reg, \reg, t0
+    sltu t0, \reg, t0
+    or   t0, t0, t4
+.endm
+    ADD12_PTR_LIMB s1, 8
+    ADD12_PTR_LIMB s2, 16
+    ADD12_PTR_LIMB s3, 24
+    ADD12_PTR_LIMB s4, 32
+    ADD12_PTR_LIMB s5, 40
+    ADD12_PTR_LIMB a2, 48
+    ADD12_PTR_LIMB a3, 56
+    ADD12_PTR_LIMB a4, 64
+    ADD12_PTR_LIMB a5, 72
+    ADD12_PTR_LIMB a6, 80
+    ld   t3, 88(a0)
+    add  a7, a7, t0
+    add  a7, a7, t3
+    jr   t2
+.size jeth_bls12_381_add12_acc, . - jeth_bls12_381_add12_acc
+
+// jeth_bls12_381_sub12_acc: (s0..s5, a2..a7) -= [a0] mod 2^768.
+//   preserves: a0, a1, s6..s11, ra, sp; returns via jr t2
+.type jeth_bls12_381_sub12_acc, @function
+.p2align 2
+jeth_bls12_381_sub12_acc:
+    ld   t3, 0(a0)
+    sltu t1, s0, t3
+    sub  s0, s0, t3
+.macro SUB12_PTR_LIMB reg, off
+    ld   t3, \off(a0)
+    sltu t4, \reg, t1
+    sub  \reg, \reg, t1
+    sltu t1, \reg, t3
+    sub  \reg, \reg, t3
+    or   t1, t1, t4
+.endm
+    SUB12_PTR_LIMB s1, 8
+    SUB12_PTR_LIMB s2, 16
+    SUB12_PTR_LIMB s3, 24
+    SUB12_PTR_LIMB s4, 32
+    SUB12_PTR_LIMB s5, 40
+    SUB12_PTR_LIMB a2, 48
+    SUB12_PTR_LIMB a3, 56
+    SUB12_PTR_LIMB a4, 64
+    SUB12_PTR_LIMB a5, 72
+    SUB12_PTR_LIMB a6, 80
+    ld   t3, 88(a0)
+    sub  a7, a7, t1
+    sub  a7, a7, t3
+    jr   t2
+.size jeth_bls12_381_sub12_acc, . - jeth_bls12_381_sub12_acc
+
+// jeth_bls12_381_red_signed12:
+//   in:  s0..s5, a2..a7 = T in (-p*2^384, +p*2^384) (signed 768-bit two's complement)
+//   out: a2..a7 = (T * R^-1) mod p in [0, p)
+//   preserves: a0, a1, sp, ra; returns via jr t2
+.type jeth_bls12_381_red_signed12, @function
+.p2align 2
+jeth_bls12_381_red_signed12:
+    bgez a7, jeth_bls12_381_mont_red6
+    lla  t5, .LBLS12_381_FQ_P
+    ld   t1, 0(t5)
+    add  a2, a2, t1
+    sltu t0, a2, t1
+.macro ADD_P_LIMB reg, off
+    ld   t1, \off(t5)
+    add  \reg, \reg, t1
+    sltu t4, \reg, t1
+    add  \reg, \reg, t0
+    sltu t0, \reg, t0
+    or   t0, t0, t4
+.endm
+    ADD_P_LIMB a3, 8
+    ADD_P_LIMB a4, 16
+    ADD_P_LIMB a5, 24
+    ADD_P_LIMB a6, 32
+    ld   t1, 40(t5)
+    add  a7, a7, t0
+    add  a7, a7, t1
+    j    jeth_bls12_381_mont_red6
+.size jeth_bls12_381_red_signed12, . - jeth_bls12_381_red_signed12
+
+// jeth_bls12_381_fq2_mul_unred:
+//   in:  a0 = out (192B: 0..95 = c0 signed 768-bit, 96..191 = c1 unsigned 768-bit)
+//        a1 = &a0 (< 2p), a2 = &a1 (< 2p), a3 = &b0 (< 2p), a4 = &b1 (< 2p)
+//   Caller must have saved s0..s11; returns via ret.
+.type jeth_bls12_381_fq2_mul_unred, @function
+.p2align 2
+jeth_bls12_381_fq2_mul_unred:
+    addi sp, sp, -144
+    sd   ra,  0(sp)
+    sd   a0,  8(sp)
+    sd   a2,  16(sp)
+    sd   a3,  24(sp)
+    sd   a4,  32(sp)
+
+    // Load a0 into s6..s11 and compute s_a = a0 + a1 (< 4p) into 48(sp).
+    ld   s6,  0(a1)
+    ld   t1,  0(a2)
+    add  t3,  s6, t1
+    sltu t0,  t3, t1
+    sd   t3,  48(sp)
+.macro FQ2U_SA_LIMB reg, off, dst_off
+    ld   \reg, \off(a1)
+    ld   t1,   \off(a2)
+    add  t3,   \reg, t1
+    sltu t4,   t3, t1
+    add  t3,   t3, t0
+    sltu t0,   t3, t0
+    or   t0,   t0, t4
+    sd   t3,   \dst_off(sp)
+.endm
+    FQ2U_SA_LIMB s7,  8,  56
+    FQ2U_SA_LIMB s8,  16, 64
+    FQ2U_SA_LIMB s9,  24, 72
+    FQ2U_SA_LIMB s10, 32, 80
+    ld   s11, 40(a1)
+    ld   t1,  40(a2)
+    add  t3,  s11, t0
+    add  t3,  t3, t1
+    sd   t3,  88(sp)
+
+    // Compute s_b = b0 + b1 (< 4p) into 96(sp).
+    addi a0, sp, 96
+    mv   a1, a3
+    mv   a2, a4
+    jal  t2, jeth_bls12_381_add6_unred
+
+    // P0 = a0 * b0 (s6..s11 already holds a0) -> store temporarily at out + 96.
+    mv   a0, a3
+    jal  t2, jeth_bls12_381_mul6x6
+    ld   t0, 8(sp)
+    addi a0, t0, 96
+    jal  t2, jeth_bls12_381_store12
+
+    // P1 = a1 * b1 -> s0..s5, a2..a7.
+    ld   t0,  16(sp)
+    ld   s6,  0(t0)
+    ld   s7,  8(t0)
+    ld   s8,  16(t0)
+    ld   s9,  24(t0)
+    ld   s10, 32(t0)
+    ld   s11, 40(t0)
+    ld   a0,  32(sp)
+    jal  t2, jeth_bls12_381_mul6x6
+
+    // Single pass: out[96..191] <- S = P0 + P1; out[0..95] <- C0 = P0 - P1 (signed).
+    ld   t6, 8(sp)
+    ld   t3, 96(t6)
+    add  t4, t3, s0
+    sltu t0, t4, s0
+    sd   t4, 96(t6)
+    sltu t1, t3, s0
+    sub  t4, t3, s0
+    sd   t4, 0(t6)
+.macro FQ2U_SD_LIMB reg, c0_off, p0_off
+    ld   t3, \p0_off(t6)
+    add  t4, t3, \reg
+    sltu t5, t4, \reg
+    add  t4, t4, t0
+    sltu t0, t4, t0
+    or   t0, t0, t5
+    sd   t4, \p0_off(t6)
+    sltu t5, t3, t1
+    sub  t4, t3, t1
+    sltu t1, t4, \reg
+    sub  t4, t4, \reg
+    or   t1, t1, t5
+    sd   t4, \c0_off(t6)
+.endm
+    FQ2U_SD_LIMB s1,  8,  104
+    FQ2U_SD_LIMB s2,  16, 112
+    FQ2U_SD_LIMB s3,  24, 120
+    FQ2U_SD_LIMB s4,  32, 128
+    FQ2U_SD_LIMB s5,  40, 136
+    FQ2U_SD_LIMB a2,  48, 144
+    FQ2U_SD_LIMB a3,  56, 152
+    FQ2U_SD_LIMB a4,  64, 160
+    FQ2U_SD_LIMB a5,  72, 168
+    FQ2U_SD_LIMB a6,  80, 176
+    ld   t3, 184(t6)
+    add  t4, t3, a7
+    add  t4, t4, t0
+    sd   t4, 184(t6)
+    sub  t4, t3, t1
+    sub  t4, t4, a7
+    sd   t4, 88(t6)
+
+    // P2 = s_a * s_b -> s0..s5, a2..a7; C1 = P2 - S -> out + 96.
+    ld   s6,  48(sp)
+    ld   s7,  56(sp)
+    ld   s8,  64(sp)
+    ld   s9,  72(sp)
+    ld   s10, 80(sp)
+    ld   s11, 88(sp)
+    addi a0,  sp, 96
+    jal  t2, jeth_bls12_381_mul6x6
+    ld   t6, 8(sp)
+    addi a0, t6, 96
+    jal  t2, jeth_bls12_381_sub12_acc
+    jal  t2, jeth_bls12_381_store12
+
+    ld   ra, 0(sp)
+    addi sp, sp, 144
+    ret
+.size jeth_bls12_381_fq2_mul_unred, . - jeth_bls12_381_fq2_mul_unred
+
+.macro FQ6_REDUCE_STORE out_off
+    jal  t2, jeth_bls12_381_red_signed12
+    ld   t0, 104(sp)
+    ld   t0, \out_off(t0)
+    sd   a2, 0(t0)
+    sd   a3, 8(t0)
+    sd   a4, 16(t0)
+    sd   a5, 24(t0)
+    sd   a6, 32(t0)
+    sd   a7, 40(t0)
+.endm
+
+// void jeth_bls12_381_fq6_mul(u64 *const out[6], const u64 *const a[6], const u64 *const b[6])
+// Karatsuba Fq6 multiplication with lazy 12-limb reduction (6 mont_red6 instead of 12).
+// Every final component lies in (-7p^2, +8p^2) strictly inside (-p*2^384, +p*2^384).
+// Reads all inputs before writing out (supports arbitrary aliasing).
+.globl jeth_bls12_381_fq6_mul
+.type  jeth_bls12_381_fq6_mul, @function
+.p2align 2
+jeth_bls12_381_fq6_mul:
+    addi sp, sp, -1472
+    SAVE_S_REGS
+    sd   ra, 96(sp)
+    sd   a0, 104(sp)
+    sd   a1, 112(sp)
+    sd   a2, 120(sp)
+
+    // ad = a0 * b0 -> 128(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 128
+    ld   a1, 0(t5)
+    ld   a2, 8(t5)
+    ld   a3, 0(t6)
+    ld   a4, 8(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // be = a1 * b1 -> 320(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 320
+    ld   a1, 16(t5)
+    ld   a2, 24(t5)
+    ld   a3, 16(t6)
+    ld   a4, 24(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // cf = a2 * b2 -> 512(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 512
+    ld   a1, 32(t5)
+    ld   a2, 40(t5)
+    ld   a3, 32(t6)
+    ld   a4, 40(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p12 = (a1 + a2) * (b1 + b2) -> 704(sp)
+    ld   t6, 112(sp)
+    addi a0, sp, 1280
+    ld   a1, 16(t6)
+    ld   a2, 32(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1328
+    ld   a1, 24(t6)
+    ld   a2, 40(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    ld   t6, 120(sp)
+    addi a0, sp, 1376
+    ld   a1, 16(t6)
+    ld   a2, 32(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1424
+    ld   a1, 24(t6)
+    ld   a2, 40(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 704
+    addi a1, sp, 1280
+    addi a2, sp, 1328
+    addi a3, sp, 1376
+    addi a4, sp, 1424
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p02 = (a0 + a2) * (b0 + b2) -> 896(sp)
+    ld   t6, 112(sp)
+    addi a0, sp, 1280
+    ld   a1, 0(t6)
+    ld   a2, 32(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1328
+    ld   a1, 8(t6)
+    ld   a2, 40(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    ld   t6, 120(sp)
+    addi a0, sp, 1376
+    ld   a1, 0(t6)
+    ld   a2, 32(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1424
+    ld   a1, 8(t6)
+    ld   a2, 40(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 896
+    addi a1, sp, 1280
+    addi a2, sp, 1328
+    addi a3, sp, 1376
+    addi a4, sp, 1424
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p01 = (a0 + a1) * (b0 + b1) -> 1088(sp)
+    ld   t6, 112(sp)
+    addi a0, sp, 1280
+    ld   a1, 0(t6)
+    ld   a2, 16(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1328
+    ld   a1, 8(t6)
+    ld   a2, 24(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    ld   t6, 120(sp)
+    addi a0, sp, 1376
+    ld   a1, 0(t6)
+    ld   a2, 16(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1424
+    ld   a1, 8(t6)
+    ld   a2, 24(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1088
+    addi a1, sp, 1280
+    addi a2, sp, 1328
+    addi a3, sp, 1376
+    addi a4, sp, 1424
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // t0 = p12.c0 - be.c0 - cf.c0 -> 704(sp); t1 = p12.c1 - be.c1 - cf.c1 -> 800(sp)
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_store12
+
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_store12
+
+    // out.c0.c0 = red(ad.c0 + t0 - t1)
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 0
+
+    // out.c0.c1 = red(ad.c1 + t0 + t1)
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 8
+
+    // out.c1.c0 = red(p01.c0 - ad.c0 - be.c0 + cf.c0 - cf.c1)
+    addi a0, sp, 1088
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 16
+
+    // out.c1.c1 = red(p01.c1 - ad.c1 - be.c1 + cf.c0 + cf.c1)
+    addi a0, sp, 1184
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 24
+
+    // out.c2.c0 = red(p02.c0 - ad.c0 - cf.c0 + be.c0)
+    addi a0, sp, 896
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 32
+
+    // out.c2.c1 = red(p02.c1 - ad.c1 - cf.c1 + be.c1)
+    addi a0, sp, 992
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 40
+
+    ld   ra, 96(sp)
+    RESTORE_S_REGS
+    addi sp, sp, 1472
+    ret
+.size jeth_bls12_381_fq6_mul, . - jeth_bls12_381_fq6_mul
+
+// void jeth_bls12_381_fq6_mul_by_12(u64 *const out[6], const u64 *const a[6], const u64 *const b12[4])
+// Multiplies Fq6 by (0, d4, d5) with lazy 12-limb reduction (6 mont_red6 instead of 10).
+.globl jeth_bls12_381_fq6_mul_by_12
+.type  jeth_bls12_381_fq6_mul_by_12, @function
+.p2align 2
+jeth_bls12_381_fq6_mul_by_12:
+    addi sp, sp, -1280
+    SAVE_S_REGS
+    sd   ra, 96(sp)
+    sd   a0, 104(sp)
+    sd   a1, 112(sp)
+    sd   a2, 120(sp)
+
+    // p1 = a1 * d4 -> 128(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 128
+    ld   a1, 16(t5)
+    ld   a2, 24(t5)
+    ld   a3, 0(t6)
+    ld   a4, 8(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p2 = a2 * d5 -> 320(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 320
+    ld   a1, 32(t5)
+    ld   a2, 40(t5)
+    ld   a3, 16(t6)
+    ld   a4, 24(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p12 = (a1 + a2) * (d4 + d5) -> 512(sp)
+    ld   t6, 112(sp)
+    addi a0, sp, 1088
+    ld   a1, 16(t6)
+    ld   a2, 32(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1136
+    ld   a1, 24(t6)
+    ld   a2, 40(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    ld   t6, 120(sp)
+    addi a0, sp, 1184
+    ld   a1, 0(t6)
+    ld   a2, 16(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1232
+    ld   a1, 8(t6)
+    ld   a2, 24(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 512
+    addi a1, sp, 1088
+    addi a2, sp, 1136
+    addi a3, sp, 1184
+    addi a4, sp, 1232
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p01 = a0 * d4 -> 704(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 704
+    ld   a1, 0(t5)
+    ld   a2, 8(t5)
+    ld   a3, 0(t6)
+    ld   a4, 8(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p02 = a0 * d5 -> 896(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 896
+    ld   a1, 0(t5)
+    ld   a2, 8(t5)
+    ld   a3, 16(t6)
+    ld   a4, 24(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // t0 = p12.c0 - p1.c0 - p2.c0 -> 512(sp); t1 = p12.c1 - p1.c1 - p2.c1 -> 608(sp)
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_store12
+
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_store12
+
+    // out.c0.c0 = red(t0 - t1)
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 0
+
+    // out.c0.c1 = red(t0 + t1)
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 8
+
+    // out.c1.c0 = red(p01.c0 + p2.c0 - p2.c1)
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 16
+
+    // out.c1.c1 = red(p01.c1 + p2.c0 + p2.c1)
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 24
+
+    // out.c2.c0 = red(p02.c0 + p1.c0)
+    addi a0, sp, 896
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 32
+
+    // out.c2.c1 = red(p02.c1 + p1.c1)
+    addi a0, sp, 992
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 40
+
+    ld   ra, 96(sp)
+    RESTORE_S_REGS
+    addi sp, sp, 1280
+    ret
+.size jeth_bls12_381_fq6_mul_by_12, . - jeth_bls12_381_fq6_mul_by_12
+
+// void jeth_bls12_381_fq6_mul_by_01(u64 *const out[6], const u64 *const a[6], const u64 *const b01[4])
+// Multiplies Fq6 by (b0, b1, 0) with lazy 12-limb reduction (6 mont_red6 instead of 10).
+.globl jeth_bls12_381_fq6_mul_by_01
+.type  jeth_bls12_381_fq6_mul_by_01, @function
+.p2align 2
+jeth_bls12_381_fq6_mul_by_01:
+    addi sp, sp, -1280
+    SAVE_S_REGS
+    sd   ra, 96(sp)
+    sd   a0, 104(sp)
+    sd   a1, 112(sp)
+    sd   a2, 120(sp)
+
+    // ad = a0 * b0 -> 128(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 128
+    ld   a1, 0(t5)
+    ld   a2, 8(t5)
+    ld   a3, 0(t6)
+    ld   a4, 8(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // be = a1 * b1 -> 320(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 320
+    ld   a1, 16(t5)
+    ld   a2, 24(t5)
+    ld   a3, 16(t6)
+    ld   a4, 24(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p01 = (a0 + a1) * (b0 + b1) -> 512(sp)
+    ld   t6, 112(sp)
+    addi a0, sp, 1088
+    ld   a1, 0(t6)
+    ld   a2, 16(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1136
+    ld   a1, 8(t6)
+    ld   a2, 24(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    ld   t6, 120(sp)
+    addi a0, sp, 1184
+    ld   a1, 0(t6)
+    ld   a2, 16(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 1232
+    ld   a1, 8(t6)
+    ld   a2, 24(t6)
+    jal  t2, jeth_bls12_381_add6_unred
+    addi a0, sp, 512
+    addi a1, sp, 1088
+    addi a2, sp, 1136
+    addi a3, sp, 1184
+    addi a4, sp, 1232
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p21 = a2 * b1 -> 704(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 704
+    ld   a1, 32(t5)
+    ld   a2, 40(t5)
+    ld   a3, 16(t6)
+    ld   a4, 24(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // p20 = a2 * b0 -> 896(sp)
+    ld   t5, 112(sp)
+    ld   t6, 120(sp)
+    addi a0, sp, 896
+    ld   a1, 32(t5)
+    ld   a2, 40(t5)
+    ld   a3, 0(t6)
+    ld   a4, 8(t6)
+    jal  ra, jeth_bls12_381_fq2_mul_unred
+
+    // out.c0.c0 = red(ad.c0 + p21.c0 - p21.c1)
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 0
+
+    // out.c0.c1 = red(ad.c1 + p21.c0 + p21.c1)
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 704
+    jal  t2, jeth_bls12_381_add12_acc
+    addi a0, sp, 800
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 8
+
+    // out.c1.c0 = red(p01.c0 - ad.c0 - be.c0)
+    addi a0, sp, 512
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 128
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 16
+
+    // out.c1.c1 = red(p01.c1 - ad.c1 - be.c1)
+    addi a0, sp, 608
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 224
+    jal  t2, jeth_bls12_381_sub12_acc
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_sub12_acc
+    FQ6_REDUCE_STORE 24
+
+    // out.c2.c0 = red(p20.c0 + be.c0)
+    addi a0, sp, 896
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 320
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 32
+
+    // out.c2.c1 = red(p20.c1 + be.c1)
+    addi a0, sp, 992
+    jal  t2, jeth_bls12_381_load12
+    addi a0, sp, 416
+    jal  t2, jeth_bls12_381_add12_acc
+    FQ6_REDUCE_STORE 40
+
+    ld   ra, 96(sp)
+    RESTORE_S_REGS
+    addi sp, sp, 1280
+    ret
+.size jeth_bls12_381_fq6_mul_by_01, . - jeth_bls12_381_fq6_mul_by_01
+
 // Internal helpers for Pornin 62-bit binary GCD (jeth_bls12_381_fq_inv_mont).
 .type jeth_bls12_381_bit_len, @function
 .p2align 2

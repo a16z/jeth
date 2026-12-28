@@ -33,7 +33,11 @@ pub const FLAG_SECP_HINTS: u16 = 1 << 9;
 /// triples `(u64 start, u64 len, u64 reps)` covering every pool word (one
 /// literal segment `(0, len, 1)` for incompressible streams).
 pub const FLAG_DIV_HINTS: u16 = 1 << 10;
-const KNOWN_FLAGS: u16 = FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_SECP_HINTS | FLAG_DIV_HINTS;
+/// Bit 11 signals a trailing 8-aligned BLS12-381 hint section immediately after
+/// `FLAG_DIV_HINTS`, using the same segmented word-stream format.
+pub const FLAG_BLS_HINTS: u16 = 1 << 11;
+const KNOWN_FLAGS: u16 =
+    FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_SECP_HINTS | FLAG_DIV_HINTS | FLAG_BLS_HINTS;
 pub const SIGNER_SIZE: usize = 72;
 
 // The fields named by the format occupy 36 bytes. Four trailing reserved bytes
@@ -365,7 +369,12 @@ impl<'a> ContainerReader<'a> {
             crate::recover::hints::SecpHints::default()
         };
         let div_hints = if flags & FLAG_DIV_HINTS != 0 {
-            reader.read_div_hints()?
+            reader.read_hint_section()?
+        } else {
+            crate::advice::div_hints::HintSection::default()
+        };
+        let bls_hints = if flags & FLAG_BLS_HINTS != 0 {
+            reader.read_hint_section()?
         } else {
             crate::advice::div_hints::HintSection::default()
         };
@@ -381,6 +390,7 @@ impl<'a> ContainerReader<'a> {
         crate::advice::kzg_witnesses::load_section(kzg_witnesses);
         crate::recover::hints::load_section(secp_hints);
         crate::advice::div_hints::load_section(div_hints);
+        crate::advice::bls_hints::load_section(bls_hints);
 
         Ok(ContainerView {
             block_rlp,
@@ -677,7 +687,9 @@ impl<'a> ContainerReader<'a> {
         Ok(SecpHints { tx_r_y, ecrecover })
     }
 
-    fn read_div_hints(&mut self) -> Result<crate::advice::div_hints::HintSection, ContainerError> {
+    fn read_hint_section(
+        &mut self,
+    ) -> Result<crate::advice::div_hints::HintSection, ContainerError> {
         use crate::advice::div_hints::{HintSection, HintSegment};
 
         if !(self.bytes.as_ptr() as usize + self.cursor).is_multiple_of(8) {
@@ -923,6 +935,7 @@ pub struct BlockHints<'a> {
     pub kzg_witnesses: &'a [crate::advice::KzgWitness],
     pub secp_hints: Option<&'a crate::recover::hints::SecpHints>,
     pub div_hints: &'a [u64],
+    pub bls_hints: &'a [u64],
 }
 
 #[cfg(feature = "std")]
@@ -936,6 +949,7 @@ pub(crate) struct ContainerSections<'a> {
     pub(crate) kzg_witnesses: &'a [crate::advice::KzgWitness],
     pub(crate) secp_hints: Option<&'a crate::recover::hints::SecpHints>,
     pub(crate) div_hints: &'a [u64],
+    pub(crate) bls_hints: &'a [u64],
 }
 
 #[cfg(feature = "std")]
@@ -978,6 +992,7 @@ impl ContainerWriter {
                 kzg_witnesses,
                 secp_hints: None,
                 div_hints: &[],
+                bls_hints: &[],
             },
         )
     }
@@ -1002,6 +1017,7 @@ impl ContainerWriter {
                 kzg_witnesses: hints.kzg_witnesses,
                 secp_hints: hints.secp_hints,
                 div_hints: hints.div_hints,
+                bls_hints: hints.bls_hints,
             },
             stream_start,
             library_id_lo,
@@ -1083,7 +1099,12 @@ pub(crate) fn write_container_body(
     if !sections.div_hints.is_empty() {
         flags |= FLAG_DIV_HINTS;
         align_body(&mut body);
-        write_div_hints(&mut body, sections.div_hints)?;
+        write_hint_section(&mut body, sections.div_hints)?;
+    }
+    if !sections.bls_hints.is_empty() {
+        flags |= FLAG_BLS_HINTS;
+        align_body(&mut body);
+        write_hint_section(&mut body, sections.bls_hints)?;
     }
 
     let total_len = count_u32(body.len())?;
@@ -1178,7 +1199,7 @@ fn write_trie_index(body: &mut Vec<u8>, index: &TrieIndex) -> Result<(), Contain
 }
 
 #[cfg(feature = "std")]
-fn write_div_hints(body: &mut Vec<u8>, words: &[u64]) -> Result<(), ContainerError> {
+fn write_hint_section(body: &mut Vec<u8>, words: &[u64]) -> Result<(), ContainerError> {
     use crate::advice::div_hints::encode_segments;
 
     debug_assert!(body.len().is_multiple_of(8));
@@ -1521,6 +1542,7 @@ mod tests {
                 kzg_witnesses: &[],
                 secp_hints: None,
                 div_hints: &[],
+                bls_hints: &[],
             },
             stream_start,
             0,
@@ -1780,6 +1802,7 @@ mod tests {
                 kzg_witnesses: &[],
                 secp_hints: None,
                 div_hints: &[],
+                bls_hints: &[],
             })
         };
 
@@ -2124,6 +2147,7 @@ mod tests {
             kzg_witnesses: &[],
             secp_hints: None,
             div_hints: &[],
+            bls_hints: &[],
         });
 
         let view = ContainerReader::read(alias_input).unwrap();
@@ -2253,6 +2277,7 @@ mod tests {
                     kzg_witnesses: &kzg,
                     secp_hints: Some(&hints),
                     div_hints: &[],
+                    bls_hints: &[],
                 },
             )
             .unwrap();
@@ -2299,6 +2324,7 @@ mod tests {
                 kzg_witnesses: &[],
                 secp_hints: Some(&hints),
                 div_hints: &[],
+                bls_hints: &[],
             },
         )
         .unwrap();
@@ -2331,6 +2357,7 @@ mod tests {
                     kzg_witnesses: &[],
                     secp_hints: Some(&wrong_count),
                     div_hints: &[],
+                    bls_hints: &[],
                 },
             )
             .err(),
@@ -2378,7 +2405,7 @@ mod tests {
             bad_flag[header_start + FLAGS_OFFSET],
             bad_flag[header_start + FLAGS_OFFSET + 1],
         ]);
-        let next_flags = cur_flags | (1 << 11);
+        let next_flags = cur_flags | (1 << 12);
         bad_flag[header_start + FLAGS_OFFSET..header_start + FLAGS_OFFSET + 2]
             .copy_from_slice(&next_flags.to_le_bytes());
         assert_eq!(
@@ -2408,6 +2435,7 @@ mod tests {
                 kzg_witnesses: &kzg,
                 secp_hints: Some(&secp),
                 div_hints: &flat_hints,
+                bls_hints: &[],
             },
         )
         .unwrap();
@@ -2456,6 +2484,7 @@ mod tests {
                 kzg_witnesses: &[],
                 secp_hints: None,
                 div_hints: &periodic,
+                bls_hints: &[],
             },
         )
         .unwrap();
@@ -2511,6 +2540,7 @@ mod tests {
                 kzg_witnesses: &[],
                 secp_hints: None,
                 div_hints: &two_words,
+                bls_hints: &[],
             },
         )
         .unwrap();
@@ -2607,5 +2637,61 @@ mod tests {
                 "two-seg logical={logical} seg=({seg_s},{seg_l},{seg_r})"
             );
         }
+    }
+
+    // keep: (x) JEF wire round-trip, reset-on-absent, and truncation rejection for FLAG_BLS_HINTS
+    #[test]
+    fn round_trip_bls_hints_and_rejects_truncation() {
+        let div_words = [0x1111u64, 0x2222];
+        let bls_words = [1u64, 2, 3, 4, 5, 6, 7];
+        let encoded = ContainerWriter::write_with_hints(
+            &[0xc0],
+            &[],
+            &crate::ExecutionWitness::default(),
+            0x1000,
+            0,
+            BlockHints {
+                kzg_witnesses: &[],
+                secp_hints: None,
+                div_hints: &div_words,
+                bls_hints: &bls_words,
+            },
+        )
+        .unwrap();
+        let pad = encoded[0] as usize;
+        let flags = u16::from_le_bytes([
+            encoded[1 + pad + FLAGS_OFFSET],
+            encoded[1 + pad + FLAGS_OFFSET + 1],
+        ]);
+        assert_eq!(flags, FLAG_TRIE_INDEX | FLAG_DIV_HINTS | FLAG_BLS_HINTS);
+        let wrapped = postcard::to_stdvec(&encoded).unwrap();
+        let borrowed: &[u8] = postcard::from_bytes(&wrapped).unwrap();
+        ContainerReader::read(borrowed).unwrap();
+        assert_eq!(crate::advice::div_hints::pop_words::<2>(), div_words);
+        crate::advice::div_hints::assert_exhausted();
+        assert_eq!(crate::advice::bls_hints::pop_words::<7>(), bls_words);
+        crate::advice::bls_hints::assert_exhausted();
+
+        ContainerReader::read(borrowed).unwrap();
+        assert_eq!(crate::advice::bls_hints::remaining(), 7);
+        let plain =
+            ContainerWriter::write(&[0xc0], &[], &crate::ExecutionWitness::default(), 0x1000, 0)
+                .unwrap();
+        let plain_wrapped = postcard::to_stdvec(&plain).unwrap();
+        let plain_borrowed: &[u8] = postcard::from_bytes(&plain_wrapped).unwrap();
+        ContainerReader::read(plain_borrowed).unwrap();
+        crate::advice::bls_hints::assert_exhausted();
+
+        let mut trunc = wrapped;
+        let start = trunc.len() - encoded.len();
+        trunc.truncate(trunc.len() - 8);
+        let t_pad = trunc[start] as usize;
+        let t_total = (trunc.len() - start - (1 + t_pad)) as u32;
+        trunc[start + 1 + t_pad + TOTAL_LEN_OFFSET..start + 1 + t_pad + TOTAL_LEN_OFFSET + 4]
+            .copy_from_slice(&t_total.to_le_bytes());
+        assert_eq!(
+            ContainerReader::read(&trunc[start..]).err(),
+            Some(ContainerError::Truncated)
+        );
     }
 }

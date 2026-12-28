@@ -7,8 +7,9 @@ use revm_precompile::{
 };
 
 use super::codec::{encode_g1, encode_g2, read_g1_no_subgroup, read_g2_no_subgroup};
+use super::hints::{fq2_div, fq_div};
 
-/// Direct affine chord addition in G1 (1 `Fq` inverse, 2 muls, 1-2 squares).
+/// Direct affine chord addition in G1 (1 hinted `Fq` quotient, 1 mul, 1-2 squares).
 #[inline]
 #[expect(
     clippy::op_ref,
@@ -29,19 +30,17 @@ fn add_g1_affine(p1: G1Affine, p2: G1Affine) -> G1Affine {
         let mut num = x2.double();
         num += &x2;
         let den = p1.y.double();
-        let Some(inv) = den.inverse() else {
+        let Some(slope) = fq_div(&num, &den) else {
             return G1Affine::zero();
         };
-        num *= &inv;
-        num
+        slope
     } else {
         let dx = &p2.x - &p1.x;
-        let Some(inv) = dx.inverse() else {
+        let dy = &p2.y - &p1.y;
+        let Some(slope) = fq_div(&dy, &dx) else {
             return G1Affine::zero();
         };
-        let mut dy = &p2.y - &p1.y;
-        dy *= &inv;
-        dy
+        slope
     };
     let mut x3 = lambda.square();
     x3 -= &p1.x;
@@ -52,7 +51,7 @@ fn add_g1_affine(p1: G1Affine, p2: G1Affine) -> G1Affine {
     G1Affine::new_unchecked(x3, y3)
 }
 
-/// Direct affine chord addition in G2 (1 `Fq2` inverse, 2 muls, 1-2 squares).
+/// Direct affine chord addition in G2 (1 hinted `Fq2` quotient, 1 mul, 1-2 squares).
 #[inline]
 #[expect(
     clippy::op_ref,
@@ -73,19 +72,17 @@ fn add_g2_affine(p1: G2Affine, p2: G2Affine) -> G2Affine {
         let mut num = x2.double();
         num += &x2;
         let den = p1.y.double();
-        let Some(inv) = den.inverse() else {
+        let Some(slope) = fq2_div(&num, &den) else {
             return G2Affine::zero();
         };
-        num *= &inv;
-        num
+        slope
     } else {
         let dx = &p2.x - &p1.x;
-        let Some(inv) = dx.inverse() else {
+        let dy = &p2.y - &p1.y;
+        let Some(slope) = fq2_div(&dy, &dx) else {
             return G2Affine::zero();
         };
-        let mut dy = &p2.y - &p1.y;
-        dy *= &inv;
-        dy
+        slope
     };
     let mut x3 = lambda.square();
     x3 -= &p1.x;

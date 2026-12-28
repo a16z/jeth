@@ -284,6 +284,7 @@ impl KzgWitness {
     }
 }
 
+pub mod bls_hints;
 pub mod div_hints;
 
 #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
@@ -659,7 +660,7 @@ pub mod kzg_witnesses {
     }
 
     #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
-    pub use host::compute_for_block;
+    pub use host::{compute_for_block, compute_for_block_with_spec};
 
     #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
     mod host {
@@ -772,13 +773,14 @@ pub mod kzg_witnesses {
             }
         }
 
-        /// Execute `block` natively over the unfiltered `witness` and return one
-        /// [`KzgWitness`] per EIP-4844 point-evaluation call that reaches the
-        /// pairing check, in guest execution order.
-        pub fn compute_for_block(
+        /// Execute `block` natively over the unfiltered `witness` under `chain_spec`
+        /// and return one [`KzgWitness`] per EIP-4844 point-evaluation call that
+        /// reaches the pairing check, in guest execution order.
+        pub fn compute_for_block_with_spec(
             block: &Block,
             signers: &[UncompressedPublicKey],
             witness: &ExecutionWitness,
+            chain_spec: &crate::ChainSpec,
         ) -> Result<Vec<KzgWitness>, StatelessValidationError> {
             let mut collector = KzgCollector {
                 pending: Vec::new(),
@@ -788,10 +790,21 @@ pub mod kzg_witnesses {
                 block,
                 signers,
                 witness,
-                &crate::mainnet_spec(),
+                chain_spec,
                 &mut collector,
             )?;
             Ok(collector.witnesses)
+        }
+
+        /// Execute `block` natively over the unfiltered `witness` on mainnet and
+        /// return one [`KzgWitness`] per EIP-4844 point-evaluation call that
+        /// reaches the pairing check, in guest execution order.
+        pub fn compute_for_block(
+            block: &Block,
+            signers: &[UncompressedPublicKey],
+            witness: &ExecutionWitness,
+        ) -> Result<Vec<KzgWitness>, StatelessValidationError> {
+            compute_for_block_with_spec(block, signers, witness, &crate::mainnet_spec())
         }
     }
 }

@@ -324,6 +324,13 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
 
     let block_rlp = alloy_rlp::encode(&block);
     let (_, signers) = split_cands(&cands);
+    let kzg_witnesses = jeth_core::advice::kzg_witnesses::compute_for_block_with_spec(
+        &block,
+        &signers,
+        &witness,
+        &chain_spec,
+    )
+    .context("computing KZG pairing witnesses")?;
     let secp_hints = jeth_core::container::secp_hints::compute_for_block(
         &block,
         &signers,
@@ -334,6 +341,9 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
     let div_hints =
         jeth_core::advice::div_hints::compute_for_block(&block, &signers, &witness, &chain_spec)
             .context("computing division hints")?;
+    let bls_hints =
+        jeth_core::advice::bls_hints::compute_for_block(&block, &signers, &witness, &chain_spec)
+            .context("computing BLS12-381 hints")?;
     let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         &block_rlp,
         &signers,
@@ -341,9 +351,10 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
         trace::stream_start(trace::Variant::Input),
         jeth_core::code_library::LIBRARY_ID_LO,
         jeth_core::container::BlockHints {
-            kzg_witnesses: &[],
+            kzg_witnesses: &kzg_witnesses,
             secp_hints: Some(&secp_hints),
             div_hints: &div_hints,
+            bls_hints: &bls_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;
