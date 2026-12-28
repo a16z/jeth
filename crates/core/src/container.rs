@@ -788,6 +788,21 @@ fn read_u32_vec(raw: &[u8]) -> Vec<u32> {
     chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
+#[cold]
+#[inline(never)]
+fn mark_referenced(referenced: &mut Option<Vec<u64>>, n: usize, idx: usize) {
+    let bits = referenced.get_or_insert_with(|| vec![0u64; n.div_ceil(64)]);
+    bits[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[cold]
+#[inline(never)]
+fn check_referenced_bit(referenced: &Option<Vec<u64>>, slot: usize) -> bool {
+    referenced
+        .as_deref()
+        .is_some_and(|bits| (bits[slot >> 6] & (1u64 << (slot & 63))) != 0)
+}
+
 /// Structural check on the untrusted trie index: slot 0 is the root, every slot
 /// reference is in bounds, branch edge slices partition `edges` without slack or
 /// overlap, and every slot `s > 0` has at least one incoming edge from a
@@ -810,24 +825,38 @@ pub(crate) fn validate_trie_index(
         return Err(ContainerError::InvalidCount);
     }
 
-    let mut referenced = vec![0u64; n.div_ceil(64)];
-    referenced[0] |= 1;
+    let n_u64 = u64::from(n_u32);
+    // Invariant: every slot `< frontier` is already proven reachable from a
+    // strictly earlier slot (or is root slot 0); `referenced` lazily records
+    // forward edges past `frontier` so BFS-ordered containers allocate nothing.
+    let mut frontier = 1u64;
+    let mut referenced: Option<Vec<u64>> = None;
+    let mut edges_rem = edges;
+    let mut edge_cursor = 0u64;
 
-    let mut edge_cursor = 0usize;
-    for (slot, &meta) in node_meta.iter().enumerate() {
+    for (slot_usize, &meta) in node_meta.iter().enumerate() {
+        let slot = slot_usize as u64;
+        if slot == frontier {
+            if !check_referenced_bit(&referenced, slot_usize) {
+                return Err(ContainerError::InvalidCount);
+            }
+            frontier = slot + 1;
+        }
         match meta >> META_KIND_SHIFT {
             META_KIND_LEAF | META_KIND_EXT => {
                 if ((meta >> 32) & 0x3fff_ffff) != 0 {
                     return Err(ContainerError::InvalidCount);
                 }
-                let child = (meta & 0xffff_ffff) as u32;
-                if child > n_u32 {
-                    return Err(ContainerError::InvalidCount);
-                }
+                let child = meta & 0xffff_ffff;
                 if child != 0 {
-                    let idx = (child - 1) as usize;
-                    if idx > slot {
-                        referenced[idx >> 6] |= 1u64 << (idx & 63);
+                    let idx = child - 1;
+                    if idx >= n_u64 {
+                        return Err(ContainerError::InvalidCount);
+                    }
+                    if idx == frontier {
+                        frontier += 1;
+                    } else if idx > frontier {
+                        mark_referenced(&mut referenced, n, idx as usize);
                     }
                 }
             }
@@ -835,38 +864,53 @@ pub(crate) fn validate_trie_index(
                 if ((meta >> 48) & 0x3fff) != 0 {
                     return Err(ContainerError::InvalidCount);
                 }
-                let mask = (meta & 0xffff) as u16;
-                let offset = ((meta >> 16) & 0xffff_ffff) as usize;
-                let count = popcnt16_sparse(mask);
-                let end = offset + count;
-                if offset != edge_cursor || end > edges.len() {
+                let mask = meta as u16;
+                let offset = (meta >> 16) & 0xffff_ffff;
+                if offset != edge_cursor {
                     return Err(ContainerError::InvalidCount);
                 }
-                for &child in &edges[offset..end] {
-                    if child == 0 || child > n_u32 {
-                        return Err(ContainerError::InvalidCount);
-                    }
-                    let idx = (child - 1) as usize;
-                    if idx > slot {
-                        referenced[idx >> 6] |= 1u64 << (idx & 63);
+                if mask != 0 {
+                    if (mask & mask.wrapping_sub(1)) == 0 {
+                        let Some((&child, rest)) = edges_rem.split_first() else {
+                            return Err(ContainerError::InvalidCount);
+                        };
+                        edges_rem = rest;
+                        edge_cursor += 1;
+                        let idx = u64::from(child).wrapping_sub(1);
+                        if idx >= n_u64 {
+                            return Err(ContainerError::InvalidCount);
+                        }
+                        if idx == frontier {
+                            frontier += 1;
+                        } else if idx > frontier {
+                            mark_referenced(&mut referenced, n, idx as usize);
+                        }
+                    } else {
+                        let count = popcnt16(mask);
+                        let Some((slice, rest)) = edges_rem.split_at_checked(count) else {
+                            return Err(ContainerError::InvalidCount);
+                        };
+                        edges_rem = rest;
+                        edge_cursor += count as u64;
+                        for &child in slice {
+                            let idx = u64::from(child).wrapping_sub(1);
+                            if idx >= n_u64 {
+                                return Err(ContainerError::InvalidCount);
+                            }
+                            if idx == frontier {
+                                frontier += 1;
+                            } else if idx > frontier {
+                                mark_referenced(&mut referenced, n, idx as usize);
+                            }
+                        }
                     }
                 }
-                edge_cursor = end;
             }
             _ => return Err(ContainerError::InvalidCount),
         }
     }
 
-    if edge_cursor != edges.len() {
-        return Err(ContainerError::InvalidCount);
-    }
-
-    let full_words = n / 64;
-    if referenced[..full_words].iter().any(|&w| w != u64::MAX) {
-        return Err(ContainerError::InvalidCount);
-    }
-    let rem = n & 63;
-    if rem != 0 && referenced[full_words] != (1u64 << rem) - 1 {
+    if !edges_rem.is_empty() {
         return Err(ContainerError::InvalidCount);
     }
     Ok(())
@@ -1939,6 +1983,57 @@ mod tests {
             ))
             .err(),
             Some(ContainerError::InvalidCount)
+        );
+    }
+
+    #[test]
+    fn validate_trie_index_frontier_and_lazy_bitset_edges() {
+        let leaf = |child: u32| (META_KIND_LEAF << META_KIND_SHIFT) | u64::from(child);
+        let ext = |child: u32| (META_KIND_EXT << META_KIND_SHIFT) | u64::from(child);
+        let branch = |off: u32, mask: u16| {
+            (META_KIND_BRANCH << META_KIND_SHIFT) | (u64::from(off) << 16) | u64::from(mask)
+        };
+
+        let mut meta = Vec::with_capacity(70);
+        let mut edges = Vec::new();
+        meta.push(branch(0, 0b11));
+        edges.extend_from_slice(&[66, 2]);
+        for s in 1..64u32 {
+            meta.push(ext(s + 2));
+        }
+        meta.push(leaf(0));
+        meta.push(branch(2, 0b1111));
+        edges.extend_from_slice(&[70, 68, 69, 67]);
+        for _ in 66..70 {
+            meta.push(leaf(0));
+        }
+        assert!(validate_trie_index(1, &meta, &edges).is_ok());
+
+        let self_loop = [branch(0, 0b1), branch(1, 0b1)];
+        assert_eq!(
+            validate_trie_index(1, &self_loop, &[1, 2]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b1)], &[0]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b11), leaf(0)], &[2, 0]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b1), leaf(0)], &[2, 2]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert_eq!(
+            validate_trie_index(1, &[branch(0, 0b1), branch(0, 0b1)], &[2]),
+            Err(ContainerError::InvalidCount)
+        );
+        assert!(validate_trie_index(1, &[branch(0, 0)], &[]).is_ok());
+        assert_eq!(
+            validate_trie_index(1, &[leaf(2)], &[]),
+            Err(ContainerError::InvalidCount)
         );
     }
 

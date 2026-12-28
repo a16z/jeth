@@ -2,15 +2,16 @@
     clippy::inline_always,
     reason = "Guest memo access keeps aligned words in registers across callers."
 )]
-use crate::resolver::b256_from_le_words;
+use crate::resolver::{b256_from_le_words, keccak256_words};
 use alloc::vec::Vec;
-use alloy_primitives::{keccak256, Address, B256, U256};
+#[cfg(test)]
+use alloy_primitives::keccak256;
+use alloy_primitives::{Address, B256, U256};
 use core::cell::RefCell;
 use reth_evm::revm::database::BundleAccount;
 use reth_trie_common::{HashedPostState, HashedStorage};
 
 pub(crate) type AddressMemo = KeccakMemo<3>;
-pub(crate) type SlotMemo = KeccakMemo<4>;
 
 /// Flat open-addressing keccak memo: `K` key words → digest words. A
 /// hashbrown probe costs ≈300 rows on Jolt (byte-wise control-group scan,
@@ -42,7 +43,7 @@ impl<const K: usize> MemoEntry<K> {
 
 impl<const K: usize> KeccakMemo<K> {
     pub(crate) fn with_capacity(expected: usize) -> Self {
-        Self::with_slots(expected.next_power_of_two().max(64))
+        Self::with_slots((expected + (expected >> 1)).next_power_of_two().max(64))
     }
 
     fn with_slots(slots: usize) -> Self {
@@ -112,6 +113,112 @@ impl<const K: usize> KeccakMemo<K> {
         for entry in self.entries.iter().filter(|entry| entry.live != 0) {
             let mut i = grown.slot(&entry.key);
             while grown.entries[i].live != 0 {
+                i = (i + 1) & mask;
+            }
+            grown.entries[i] = *entry;
+        }
+        grown.len = self.len;
+        *self = grown;
+    }
+}
+
+/// 64-byte power-of-two entry table for 256-bit storage slots (`i << 6`
+/// indexing instead of `i * 72`). `digest[0] == 0` marks an empty bucket; in
+/// the negligible case a real digest starts with zero, `insert_at` returns it
+/// without caching so lookups remain exact.
+#[derive(Debug, Clone)]
+pub(crate) struct SlotMemo {
+    entries: Vec<SlotMemoEntry>,
+    len: usize,
+    shift: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct SlotMemoEntry {
+    key: [u64; 4],
+    digest: [u64; 4],
+}
+
+impl SlotMemoEntry {
+    const EMPTY: Self = Self {
+        key: [0; 4],
+        digest: [0; 4],
+    };
+}
+
+impl SlotMemo {
+    pub(crate) fn with_capacity(expected: usize) -> Self {
+        Self::with_slots((expected + (expected >> 1)).next_power_of_two().max(64))
+    }
+
+    fn with_slots(slots: usize) -> Self {
+        Self {
+            entries: alloc::vec![SlotMemoEntry::EMPTY; slots],
+            len: 0,
+            shift: 64 - slots.trailing_zeros(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn slot(&self, key: &[u64; 4]) -> usize {
+        let folded = key[0] ^ key[1] ^ key[2] ^ key[3];
+        (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    #[inline(always)]
+    fn get_or_insert_with(&mut self, key: [u64; 4], digest: impl FnOnce() -> [u64; 4]) -> [u64; 4] {
+        let mask = self.entries.len() - 1;
+        let mut i = self.slot(&key);
+        loop {
+            let entry = &self.entries[i];
+            if entry.digest[0] == 0 {
+                return self.insert_at(i, key, digest);
+            }
+            if ((entry.key[0] ^ key[0])
+                | (entry.key[1] ^ key[1])
+                | (entry.key[2] ^ key[2])
+                | (entry.key[3] ^ key[3]))
+                == 0
+            {
+                return entry.digest;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_at(
+        &mut self,
+        i: usize,
+        key: [u64; 4],
+        digest: impl FnOnce() -> [u64; 4],
+    ) -> [u64; 4] {
+        let digest = digest();
+        if digest[0] != 0 {
+            self.entries[i] = SlotMemoEntry { key, digest };
+            self.len += 1;
+            if 10 * self.len > 7 * self.entries.len() {
+                self.grow();
+            }
+        }
+        digest
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let mut grown = Self::with_slots(2 * self.entries.len());
+        let mask = grown.entries.len() - 1;
+        for entry in self.entries.iter().filter(|entry| entry.digest[0] != 0) {
+            let mut i = grown.slot(&entry.key);
+            while grown.entries[i].digest[0] != 0 {
                 i = (i + 1) & mask;
             }
             grown.entries[i] = *entry;
@@ -191,19 +298,44 @@ pub(crate) fn hash_address(address: &Address, memo: &RefCell<AddressMemo>) -> Al
     digest
 }
 
+#[inline(always)]
+fn hash_address_words_in_memo(words: [u64; 3], memo: &mut AddressMemo) -> [u64; 4] {
+    #[repr(C, align(8))]
+    struct Buffer([[u8; 8]; 3]);
+    memo.get_or_insert_with(words, || {
+        let buffer = Buffer(words.map(u64::to_le_bytes));
+        keccak256_words(&buffer.0.as_flattened()[..20])
+    })
+}
+
 /// [`hash_address`] from the address words alone: the miss path rebuilds the
 /// 20 bytes in an 8-aligned buffer (three word stores) for the keccak instead
 /// of borrowing the caller's `Address` — a reference escaping into the
 /// out-of-line miss path would make every caller up the chain copy its
 /// by-value `Address` byte-wise before the call.
 pub(crate) fn hash_address_words(words: [u64; 3], memo: &RefCell<AddressMemo>) -> AlignedB256 {
-    #[repr(C, align(8))]
-    struct Buffer([[u8; 8]; 3]);
-    let digest = memo.borrow_mut().get_or_insert_with(words, || {
-        let buffer = Buffer(words.map(u64::to_le_bytes));
-        zeth_mpt::le_words_32(keccak256(&buffer.0.as_flattened()[..20]).as_slice())
-    });
+    let digest = hash_address_words_in_memo(words, &mut memo.borrow_mut());
     AlignedB256::from_le_words(digest)
+}
+
+#[inline(always)]
+fn hash_slot_in_memo(slot: U256, memo: &mut SlotMemo) -> [u64; 4] {
+    let limbs = *slot.as_limbs();
+    memo.get_or_insert_with(limbs, || {
+        #[repr(C, align(8))]
+        struct Buffer([[u8; 8]; 4]);
+        let buffer = if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+            Buffer([[0; 8], [0; 8], [0; 8], limbs[0].to_be_bytes()])
+        } else {
+            Buffer([
+                limbs[3].to_be_bytes(),
+                limbs[2].to_be_bytes(),
+                limbs[1].to_be_bytes(),
+                limbs[0].to_be_bytes(),
+            ])
+        };
+        keccak256_words(buffer.0.as_flattened())
+    })
 }
 
 pub(crate) fn hashed_post_state<'a>(
@@ -211,40 +343,40 @@ pub(crate) fn hashed_post_state<'a>(
     address_hashes: &RefCell<AddressMemo>,
     slot_hashes: &RefCell<SlotMemo>,
 ) -> HashedPostState {
-    state
-        .into_iter()
-        .map(|(address, account)| {
-            let hashed_address = hash_address(address, address_hashes).0;
-            let hashed_account = account.info.as_ref().map(Into::into);
-            let hashed_storage = HashedStorage::from_iter(
-                account.status.was_destroyed(),
-                account
-                    .storage
-                    .iter()
-                    .map(|(slot, value)| (hash_slot(*slot, slot_hashes).0, value.present_value)),
-            );
-            (
-                hashed_address,
-                hashed_account,
-                (!hashed_storage.is_empty()).then_some(hashed_storage),
-            )
-        })
-        .collect()
+    let iter = state.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = HashedPostState::default();
+    if lower > 0 {
+        out.accounts.reserve(lower);
+        out.storages.reserve(lower / 2);
+    }
+    let mut addr_memo = address_hashes.borrow_mut();
+    let mut slot_memo = slot_hashes.borrow_mut();
+    for (address, account) in iter {
+        let hashed_address = AlignedB256::from_le_words(hash_address_words_in_memo(
+            address_words(address),
+            &mut addr_memo,
+        ))
+        .0;
+        let hashed_account = account.info.as_ref().map(Into::into);
+        out.accounts.insert(hashed_address, hashed_account);
+        let wiped = account.status.was_destroyed();
+        if wiped || !account.storage.is_empty() {
+            let mut storage = HashedStorage::new(wiped);
+            storage.storage.reserve(account.storage.len());
+            for (&slot, value) in &account.storage {
+                let hashed_slot =
+                    AlignedB256::from_le_words(hash_slot_in_memo(slot, &mut slot_memo)).0;
+                storage.storage.insert(hashed_slot, value.present_value);
+            }
+            out.storages.insert(hashed_address, storage);
+        }
+    }
+    out
 }
 
 pub(crate) fn hash_slot(slot: U256, memo: &RefCell<SlotMemo>) -> AlignedB256 {
-    let limbs = *slot.as_limbs();
-    let digest = memo.borrow_mut().get_or_insert_with(limbs, || {
-        #[repr(C, align(8))]
-        struct Buffer([[u8; 8]; 4]);
-        let buffer = Buffer([
-            limbs[3].to_be_bytes(),
-            limbs[2].to_be_bytes(),
-            limbs[1].to_be_bytes(),
-            limbs[0].to_be_bytes(),
-        ]);
-        zeth_mpt::le_words_32(keccak256(buffer.0.as_flattened()).as_slice())
-    });
+    let digest = hash_slot_in_memo(slot, &mut memo.borrow_mut());
     let digest = AlignedB256::from_le_words(digest);
     #[cfg(test)]
     debug_assert_eq!(digest.0, keccak256(B256::from(slot)));
@@ -290,7 +422,15 @@ mod tests {
             assert_eq!(slot_memo.borrow().len(), slots.len());
         }
         assert!(address_memo.borrow().entries.len() >= 16_384);
+        assert_eq!(core::mem::size_of::<MemoEntry<3>>(), 64);
+        assert_eq!(core::mem::size_of::<SlotMemoEntry>(), 64);
         assert_eq!(core::mem::align_of::<AlignedB256>(), 8);
+        let mut zero_sentinel = SlotMemo::with_capacity(0);
+        assert_eq!(
+            zero_sentinel.get_or_insert_with([1, 2, 3, 4], || [0, 9, 8, 7]),
+            [0, 9, 8, 7]
+        );
+        assert_eq!(zero_sentinel.len(), 0);
         let mut buffer = [0u8; 28];
         for offset in 0..8 {
             buffer[offset..offset + 20].copy_from_slice(addresses[0].as_slice());

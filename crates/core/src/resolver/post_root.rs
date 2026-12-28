@@ -10,7 +10,7 @@
 use super::{
     b256_from_le_words, keccak256_words, plain_branch_child_off, plain_branch_payload_off,
     plain_branch_present_mask, ResolverState, KIND_LEAF, KIND_PLAIN_BRANCH, KIND_SHIFT, KIND_SLOW,
-    SLOW_INLINE_BRANCH_BIT,
+    PLAIN_CACHED_INDEX_MASK, PLAIN_SINGLE_CHILD_BIT, SLOW_INLINE_BRANCH_BIT,
 };
 use crate::container::popcnt16;
 use crate::walk::{
@@ -22,7 +22,6 @@ use alloy_primitives::{Bytes, B256};
 use alloy_rlp::EMPTY_STRING_CODE;
 use alloy_trie::{Nibbles, EMPTY_ROOT_HASH};
 use core::cmp::Ordering;
-use zeth_mpt::le_words_32;
 
 const MAX_NODE_ENCODING: usize = 1024;
 /// Matches stock `zeth-mpt`'s arena encoder (`arena.rs:76`), which refuses
@@ -41,12 +40,14 @@ pub(crate) struct Update {
 #[repr(C, align(8))]
 pub(crate) struct AlignedBuf {
     bytes: [u8; MAX_NODE_ENCODING],
+    patch_stack: Vec<BranchPatch>,
 }
 
 impl AlignedBuf {
     pub(crate) fn new() -> Self {
         Self {
             bytes: [0u8; MAX_NODE_ENCODING],
+            patch_stack: Vec::new(),
         }
     }
 }
@@ -198,8 +199,14 @@ fn write_hp_path(dst: &mut [u8], path: &Nibbles, is_leaf: bool) -> usize {
 
 #[inline(always)]
 fn write_digest_words_raw(dst: &mut [u8], words: [u64; 4]) {
-    let raw = b256_from_le_words(words);
-    dst[..32].copy_from_slice(raw.as_slice());
+    let Some(out) = dst.first_chunk_mut::<32>() else {
+        unreachable!("32-byte digest slot in bounds");
+    };
+    let (chunks, _) = out.as_chunks_mut::<8>();
+    chunks[0] = words[0].to_le_bytes();
+    chunks[1] = words[1].to_le_bytes();
+    chunks[2] = words[2].to_le_bytes();
+    chunks[3] = words[3].to_le_bytes();
 }
 
 #[inline(always)]
@@ -240,6 +247,23 @@ fn finish_buf_ref<'a>(bytes: &[u8]) -> EncodedRef<'a> {
     }
 }
 
+#[inline(always)]
+fn encode_raw_leaf_into(
+    compact_path: &[u8],
+    value: &[u8],
+    scratch_bytes: &mut [u8; MAX_NODE_ENCODING],
+) -> alloy_rlp::Result<usize> {
+    if value.len() >= MAX_STR_ITEM_LEN {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    debug_assert!(compact_path.len() < MAX_STR_ITEM_LEN);
+    let payload_len = rlp_str_item_len(compact_path) + rlp_str_item_len(value);
+    let mut pos = write_list_header(scratch_bytes, payload_len);
+    pos += write_rlp_string(&mut scratch_bytes[pos..], compact_path);
+    pos += write_rlp_string(&mut scratch_bytes[pos..], value);
+    Ok(pos)
+}
+
 #[inline]
 fn encode_built<'a>(
     node: BuiltNode<'a>,
@@ -252,14 +276,7 @@ fn encode_built<'a>(
             compact_path,
             value,
         } => {
-            if value.len() >= MAX_STR_ITEM_LEN {
-                return Err(alloy_rlp::Error::UnexpectedLength);
-            }
-            debug_assert!(compact_path.len() < MAX_STR_ITEM_LEN);
-            let payload_len = rlp_str_item_len(compact_path) + rlp_str_item_len(value);
-            let mut pos = write_list_header(&mut scratch.bytes, payload_len);
-            pos += write_rlp_string(&mut scratch.bytes[pos..], compact_path);
-            pos += write_rlp_string(&mut scratch.bytes[pos..], value);
+            let pos = encode_raw_leaf_into(compact_path, value, &mut scratch.bytes)?;
             Ok(finish_buf_ref(&scratch.bytes[..pos]))
         }
         BuiltNode::Leaf { path, value } => {
@@ -489,14 +506,40 @@ pub(crate) fn compute_post_root(
             Some(slot) => b256_from_le_words(state.verified_digest(slot)),
         });
     }
-    let built = match root_slot {
-        None => build_from_updates(updates, 0, value_buf, scratch)?,
-        Some(slot) => apply_to_witness_slot(witness, state, slot, updates, 0, value_buf, scratch)?,
+    scratch.patch_stack.clear();
+    let Some(slot) = root_slot else {
+        let built = build_from_updates(updates, 0, value_buf, scratch)?;
+        return Ok(match built {
+            BuiltNode::Empty => EMPTY_ROOT_HASH,
+            node => encode_built(node, scratch)?.into_root_hash(scratch),
+        });
     };
-    Ok(match built {
-        BuiltNode::Empty => EMPTY_ROOT_HASH,
-        node => encode_built(node, scratch)?.into_root_hash(scratch),
-    })
+    let mut ctx = PostRootCtx {
+        witness,
+        state,
+        value_buf,
+        scratch,
+        out_digest: [0; 4],
+        out_raw_leaf: (&[], &[]),
+        out_slow: None,
+        last_err: None,
+    };
+    match ctx.apply_to_witness_slot(slot, updates, 0) {
+        BuiltTag::Err => Err(ctx.take_err()),
+        BuiltTag::Empty => Ok(EMPTY_ROOT_HASH),
+        BuiltTag::BranchDigest => Ok(b256_from_le_words(ctx.out_digest)),
+        BuiltTag::RawLeaf => {
+            let (compact_path, value) = ctx.out_raw_leaf;
+            let pos = encode_raw_leaf_into(compact_path, value, &mut ctx.scratch.bytes)?;
+            Ok(b256_from_le_words(keccak256_words(
+                &ctx.scratch.bytes[..pos],
+            )))
+        }
+        BuiltTag::Slow => {
+            let node = ctx.take_slow();
+            Ok(encode_built(node, ctx.scratch)?.into_root_hash(ctx.scratch))
+        }
+    }
 }
 
 /// Build a fresh subtree from `updates` (ignoring `None` deletes) with no
@@ -629,7 +672,7 @@ fn apply_to_leaf<'a>(
     }
     if updates.len() == 1 {
         let u = updates[0];
-        if walk::match_path(compact_path, &u.key, depth, true).is_some() {
+        if walk::match_leaf_path(compact_path, &u.key, depth) {
             return Ok(match u.value {
                 Some((s, e)) => BuiltNode::RawLeaf {
                     compact_path,
@@ -765,182 +808,1323 @@ fn patch_branch_single<'a>(
 }
 
 #[derive(Clone, Copy)]
-struct BranchPatch<'a> {
+struct BranchPatch {
     old_off: u16,
     old_len: u8,
-    new_ref: EncodedRef<'a>,
+    /// Encoded item length: `1` = empty (`0x80`), `33` = 32-byte digest in
+    /// `words`, `2..32` = inline RLP node in the low `new_len` bytes of `words`.
+    new_len: u8,
+    words: [u64; 4],
 }
 
-impl BranchPatch<'_> {
-    const EMPTY: Self = Self {
-        old_off: 0,
-        old_len: 0,
-        new_ref: EncodedRef::Empty,
-    };
+impl BranchPatch {
+    #[inline(always)]
+    fn empty(old_off: usize, old_len: u8) -> Self {
+        Self {
+            old_off: old_off as u16,
+            old_len,
+            new_len: 1,
+            words: [0; 4],
+        }
+    }
+
+    #[inline(always)]
+    fn digest(old_off: usize, old_len: u8, words: [u64; 4]) -> Self {
+        Self {
+            old_off: old_off as u16,
+            old_len,
+            new_len: DIGEST_ITEM_LENGTH as u8,
+            words,
+        }
+    }
+
+    #[inline]
+    fn from_encoded_ref(old_off: usize, old_len: u8, r: EncodedRef<'_>) -> Self {
+        match r {
+            EncodedRef::Empty => Self::empty(old_off, old_len),
+            EncodedRef::Digest(words) => Self::digest(old_off, old_len, words),
+            EncodedRef::Inline { buf, len } => {
+                debug_assert!((2..32).contains(&len));
+                Self {
+                    old_off: old_off as u16,
+                    old_len,
+                    new_len: len,
+                    words: walk::read_le_words_32_array(&buf),
+                }
+            }
+            EncodedRef::Raw(bytes) => {
+                debug_assert!((2..32).contains(&bytes.len()));
+                let mut buf = [0u8; 32];
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Self {
+                    old_off: old_off as u16,
+                    old_len,
+                    new_len: bytes.len() as u8,
+                    words: walk::read_le_words_32_array(&buf),
+                }
+            }
+        }
+    }
 }
 
-fn emit_patched_branch<'a>(
+#[inline(always)]
+fn write_patch_ref(dst: &mut [u8], p: &BranchPatch) -> usize {
+    let n = p.new_len as usize;
+    if n == DIGEST_ITEM_LENGTH {
+        dst[0] = DIGEST_ITEM_PREFIX;
+        write_digest_words_raw(&mut dst[1..33], p.words);
+        DIGEST_ITEM_LENGTH
+    } else if n == 1 {
+        dst[0] = EMPTY_STRING_CODE;
+        1
+    } else {
+        let raw = b256_from_le_words(p.words);
+        dst[..n].copy_from_slice(&raw.as_slice()[..n]);
+        n
+    }
+}
+
+fn emit_patched_branch_into(
     entry: &[u8],
     payload_off: usize,
-    patches: &[BranchPatch<'a>],
-    scratch: &mut AlignedBuf,
-) -> BuiltNode<'a> {
-    let mut same_len = true;
-    let mut delta: isize = 0;
-    for p in patches {
-        let new_len = p.new_ref.encoded_len();
-        let old_len = p.old_len as usize;
-        if new_len != old_len {
-            same_len = false;
-            delta += new_len as isize - old_len as isize;
-        }
-    }
-    if same_len {
+    patches: &[BranchPatch],
+    all_same_len: bool,
+    scratch_bytes: &mut [u8; MAX_NODE_ENCODING],
+) -> usize {
+    if all_same_len {
         let n = entry.len();
-        scratch.bytes[..n].copy_from_slice(entry);
+        scratch_bytes[..n].copy_from_slice(entry);
         for p in patches {
             let off = p.old_off as usize;
-            write_encoded_ref(&mut scratch.bytes[off..], p.new_ref);
+            if p.new_len as usize == DIGEST_ITEM_LENGTH {
+                write_digest_words_raw(&mut scratch_bytes[off + 1..off + 33], p.words);
+            } else {
+                write_patch_ref(&mut scratch_bytes[off..], p);
+            }
         }
-        return BuiltNode::Branch(finish_buf_ref(&scratch.bytes[..n]));
+        return n;
+    }
+    let mut delta: isize = 0;
+    for p in patches {
+        delta += p.new_len as isize - p.old_len as isize;
     }
     let new_payload_len = ((entry.len() - payload_off) as isize + delta) as usize;
-    let mut pos = write_list_header(&mut scratch.bytes, new_payload_len);
+    let mut pos = write_list_header(scratch_bytes, new_payload_len);
     let mut prev_end = payload_off;
     for p in patches {
         let off = p.old_off as usize;
         let unchanged = &entry[prev_end..off];
-        scratch.bytes[pos..pos + unchanged.len()].copy_from_slice(unchanged);
+        scratch_bytes[pos..pos + unchanged.len()].copy_from_slice(unchanged);
         pos += unchanged.len();
-        pos += write_encoded_ref(&mut scratch.bytes[pos..], p.new_ref);
+        pos += write_patch_ref(&mut scratch_bytes[pos..], p);
         prev_end = off + p.old_len as usize;
     }
     let tail = &entry[prev_end..];
-    scratch.bytes[pos..pos + tail.len()].copy_from_slice(tail);
+    scratch_bytes[pos..pos + tail.len()].copy_from_slice(tail);
     pos += tail.len();
-    BuiltNode::Branch(finish_buf_ref(&scratch.bytes[..pos]))
+    pos
 }
 
-#[inline(never)]
-fn apply_to_witness_slot<'a>(
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltTag {
+    Err = 0,
+    Empty = 1,
+    BranchDigest = 2,
+    RawLeaf = 3,
+    Slow = 4,
+}
+
+struct PostRootCtx<'a, 'b> {
     witness: &'a [Bytes],
-    state: &mut ResolverState,
-    slot: usize,
-    updates: &[Update],
-    depth: usize,
+    state: &'b mut ResolverState,
     value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    let info = state.node_info[slot];
-    let kind = info >> KIND_SHIFT;
-    if kind == KIND_PLAIN_BRANCH {
+    scratch: &'b mut AlignedBuf,
+    out_digest: [u64; 4],
+    out_raw_leaf: (&'a [u8], &'a [u8]),
+    out_slow: Option<BuiltNode<'a>>,
+    last_err: Option<alloy_rlp::Error>,
+}
+
+impl<'a> PostRootCtx<'a, '_> {
+    #[cold]
+    #[inline(never)]
+    fn fail(&mut self, err: alloy_rlp::Error) -> BuiltTag {
+        self.last_err = Some(err);
+        BuiltTag::Err
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_err(&mut self) -> alloy_rlp::Error {
+        self.last_err
+            .take()
+            .unwrap_or(alloy_rlp::Error::UnexpectedLength)
+    }
+
+    #[inline(always)]
+    fn take_slow(&mut self) -> BuiltNode<'a> {
+        let Some(node) = self.out_slow.take() else {
+            unreachable!("BuiltTag::Slow implies out_slow is Some");
+        };
+        node
+    }
+
+    #[inline]
+    fn store_built(&mut self, res: alloy_rlp::Result<BuiltNode<'a>>) -> BuiltTag {
+        match res {
+            Err(e) => self.fail(e),
+            Ok(BuiltNode::Empty) => BuiltTag::Empty,
+            Ok(BuiltNode::Branch(EncodedRef::Digest(w))) => {
+                self.out_digest = w;
+                BuiltTag::BranchDigest
+            }
+            Ok(BuiltNode::RawLeaf {
+                compact_path,
+                value,
+            }) => {
+                self.out_raw_leaf = (compact_path, value);
+                BuiltTag::RawLeaf
+            }
+            Ok(other) => {
+                self.out_slow = Some(other);
+                BuiltTag::Slow
+            }
+        }
+    }
+
+    #[inline]
+    fn take_built(&mut self, tag: BuiltTag) -> alloy_rlp::Result<BuiltNode<'a>> {
+        match tag {
+            BuiltTag::Err => Err(self.take_err()),
+            BuiltTag::Empty => Ok(BuiltNode::Empty),
+            BuiltTag::BranchDigest => Ok(BuiltNode::Branch(EncodedRef::Digest(self.out_digest))),
+            BuiltTag::RawLeaf => Ok(BuiltNode::RawLeaf {
+                compact_path: self.out_raw_leaf.0,
+                value: self.out_raw_leaf.1,
+            }),
+            BuiltTag::Slow => Ok(self.take_slow()),
+        }
+    }
+
+    #[inline]
+    fn apply_to_witness_slot_as_built(
+        &mut self,
+        slot: usize,
+        updates: &[Update],
+        depth: usize,
+    ) -> alloy_rlp::Result<BuiltNode<'a>> {
+        let tag = self.apply_to_witness_slot(slot, updates, depth);
+        self.take_built(tag)
+    }
+
+    #[inline]
+    fn encode_raw_leaf_as_patch(
+        &mut self,
+        old_off: usize,
+        old_len: u8,
+        compact_path: &[u8],
+        value: &[u8],
+    ) -> Option<BranchPatch> {
+        let pos = match encode_raw_leaf_into(compact_path, value, &mut self.scratch.bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.last_err = Some(e);
+                return None;
+            }
+        };
+        if pos >= 32 {
+            Some(BranchPatch::digest(
+                old_off,
+                old_len,
+                keccak256_words(&self.scratch.bytes[..pos]),
+            ))
+        } else {
+            let mut buf = [0u8; 32];
+            buf[..pos].copy_from_slice(&self.scratch.bytes[..pos]);
+            Some(BranchPatch {
+                old_off: old_off as u16,
+                old_len,
+                new_len: pos as u8,
+                words: walk::read_le_words_32_array(&buf),
+            })
+        }
+    }
+
+    #[inline]
+    fn flush_first_patch(
+        &mut self,
+        first_tag: BuiltTag,
+        first_idx: usize,
+        first_raw: (&'a [u8], &'a [u8]),
+        first_slow: &mut Option<BuiltNode<'a>>,
+        all_same_len: &mut bool,
+    ) -> bool {
+        let placeholder = self.scratch.patch_stack[first_idx];
+        let old_off = placeholder.old_off as usize;
+        let old_len = placeholder.old_len;
+        let patch = if first_tag == BuiltTag::RawLeaf {
+            let Some(p) = self.encode_raw_leaf_as_patch(old_off, old_len, first_raw.0, first_raw.1)
+            else {
+                return false;
+            };
+            p
+        } else {
+            let Some(fnode) = first_slow.take() else {
+                unreachable!("BuiltTag::Slow implies first_slow is Some");
+            };
+            let r = match encode_built(fnode, self.scratch) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.last_err = Some(e);
+                    return false;
+                }
+            };
+            BranchPatch::from_encoded_ref(old_off, old_len, r)
+        };
+        *all_same_len &= patch.new_len == old_len;
+        self.scratch.patch_stack[first_idx] = patch;
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn patch_plain_branch_single_slow(
+        &mut self,
+        slot: usize,
+        info: u64,
+        nib: usize,
+        old_len: usize,
+        new_ref: EncodedRef<'a>,
+    ) -> BuiltTag {
+        let entry = &self.witness[slot];
+        let payload_off = plain_branch_payload_off(info);
+        let off = plain_branch_child_off(info, nib);
+        let built = patch_branch_single(entry, payload_off, off, old_len, new_ref, self.scratch);
+        self.store_built(Ok(built))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_plain_branch_child_empty(
+        &mut self,
+        slot: usize,
+        info: u64,
+        nib: usize,
+        depth: usize,
+    ) -> BuiltTag {
+        let remaining = plain_branch_present_mask(info) & !(1u16 << nib);
+        if remaining == 0 {
+            return BuiltTag::Empty;
+        }
+        if (remaining & remaining.wrapping_sub(1)) == 0 {
+            let only_nib = remaining.trailing_zeros() as usize;
+            let res = collapse_plain_branch_to_sibling(
+                self.witness,
+                self.state,
+                slot,
+                info,
+                depth,
+                only_nib,
+            );
+            return self.store_built(res);
+        }
+        self.patch_plain_branch_single_slow(slot, info, nib, DIGEST_ITEM_LENGTH, EncodedRef::Empty)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_plain_branch_child_slow(&mut self, slot: usize, info: u64, nib: usize) -> BuiltTag {
+        let child = self.take_slow();
+        let new_ref = match encode_built(child, self.scratch) {
+            Ok(r) => r,
+            Err(e) => return self.fail(e),
+        };
+        if let EncodedRef::Digest(new_words) = new_ref {
+            let entry = &self.witness[slot];
+            let n = entry.len();
+            let off = plain_branch_child_off(info, nib);
+            self.scratch.bytes[..n].copy_from_slice(entry);
+            write_digest_words_raw(&mut self.scratch.bytes[off + 1..off + 33], new_words);
+            self.out_digest = keccak256_words(&self.scratch.bytes[..n]);
+            return BuiltTag::BranchDigest;
+        }
+        self.patch_plain_branch_single_slow(slot, info, nib, DIGEST_ITEM_LENGTH, new_ref)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_plain_branch_insert_empty(
+        &mut self,
+        slot: usize,
+        info: u64,
+        nib: usize,
+        updates: &[Update],
+        depth: usize,
+    ) -> BuiltTag {
+        let child = match build_from_updates(updates, depth + 1, self.value_buf, self.scratch) {
+            Ok(c) => c,
+            Err(e) => return self.fail(e),
+        };
+        if matches!(child, BuiltNode::Empty) {
+            self.out_digest = self.state.verified_digest(slot);
+            return BuiltTag::BranchDigest;
+        }
+        let new_ref = match encode_built(child, self.scratch) {
+            Ok(r) => r,
+            Err(e) => return self.fail(e),
+        };
+        self.patch_plain_branch_single_slow(slot, info, nib, 1, new_ref)
+    }
+
+    #[inline(never)]
+    fn handle_plain_branch_child_raw_leaf(
+        &mut self,
+        slot: usize,
+        info: u64,
+        nib: usize,
+    ) -> BuiltTag {
+        let (compact_path, value) = self.out_raw_leaf;
+        let pos = match encode_raw_leaf_into(compact_path, value, &mut self.scratch.bytes) {
+            Ok(p) => p,
+            Err(e) => return self.fail(e),
+        };
+        if pos >= 32 {
+            let leaf_digest = keccak256_words(&self.scratch.bytes[..pos]);
+            let entry = &self.witness[slot];
+            let n = entry.len();
+            let off = plain_branch_child_off(info, nib);
+            self.scratch.bytes[..n].copy_from_slice(entry);
+            write_digest_words_raw(&mut self.scratch.bytes[off + 1..off + 33], leaf_digest);
+            self.out_digest = keccak256_words(&self.scratch.bytes[..n]);
+            BuiltTag::BranchDigest
+        } else {
+            let r = finish_buf_ref(&self.scratch.bytes[..pos]);
+            self.patch_plain_branch_single_slow(slot, info, nib, DIGEST_ITEM_LENGTH, r)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_plain_branch_child_other(
+        &mut self,
+        slot: usize,
+        info: u64,
+        nib: usize,
+        depth: usize,
+        tag: BuiltTag,
+    ) -> BuiltTag {
+        match tag {
+            BuiltTag::Err => BuiltTag::Err,
+            BuiltTag::Empty => self.handle_plain_branch_child_empty(slot, info, nib, depth),
+            BuiltTag::Slow => self.handle_plain_branch_child_slow(slot, info, nib),
+            BuiltTag::BranchDigest | BuiltTag::RawLeaf => {
+                unreachable!("handled in apply_to_witness_slot")
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_leaf_miss_or_multi(
+        &mut self,
+        compact_path: &'a [u8],
+        existing_val: &'a [u8],
+        updates: &[Update],
+        depth: usize,
+    ) -> BuiltTag {
+        if depth + walk::compact_path_nibble_len(compact_path) != 64 {
+            return self.fail(alloy_rlp::Error::UnexpectedLength);
+        }
+        if updates.len() == 1 {
+            let u = &updates[0];
+            let Some((s, e)) = u.value else {
+                self.out_raw_leaf = (compact_path, existing_val);
+                return BuiltTag::RawLeaf;
+            };
+            let res = apply_leaf_split_single(
+                compact_path,
+                existing_val,
+                &u.key,
+                &self.value_buf[s as usize..e as usize],
+                depth,
+                self.scratch,
+            );
+            return self.store_built(res);
+        }
+        let res = apply_leaf_multi(
+            compact_path,
+            existing_val,
+            updates,
+            depth,
+            self.value_buf,
+            self.scratch,
+        );
+        self.store_built(res)
+    }
+
+    #[inline(never)]
+    fn apply_to_witness_slot(&mut self, slot: usize, updates: &[Update], depth: usize) -> BuiltTag {
+        let info = self.state.node_info[slot];
+        let kind = info >> KIND_SHIFT;
+        if kind == KIND_PLAIN_BRANCH {
+            if depth >= 64 {
+                return self.fail(alloy_rlp::Error::UnexpectedLength);
+            }
+            let first_nib = walk::key_nibble(&updates[0].key, depth) as usize;
+            if updates.len() > 1
+                && walk::key_nibble(&updates[updates.len() - 1].key, depth) as usize != first_nib
+            {
+                return self.apply_to_plain_branch_multi(slot, updates, depth);
+            }
+            let nib = first_nib;
+            let bit = 1u64 << nib;
+            let present_mask = plain_branch_present_mask(info);
+            if (u64::from(present_mask) & bit) != 0 {
+                let child_slot = if (info & bit) != 0 {
+                    if (info & PLAIN_SINGLE_CHILD_BIT) != 0 {
+                        ((info >> 32) & PLAIN_CACHED_INDEX_MASK) as usize
+                    } else {
+                        self.state
+                            .preindexed_branch_child_verified_non_single(slot, info, nib)
+                    }
+                } else {
+                    match self
+                        .state
+                        .resolve_plain_branch_child(self.witness, slot, info, nib)
+                    {
+                        Ok(s) => s,
+                        Err(e) => return self.fail(e),
+                    }
+                };
+                let tag = self.apply_to_witness_slot(child_slot, updates, depth + 1);
+                if tag == BuiltTag::BranchDigest {
+                    let entry = &self.witness[slot];
+                    let n = entry.len();
+                    let off = plain_branch_child_off(info, nib);
+                    self.scratch.bytes[..n].copy_from_slice(entry);
+                    write_digest_words_raw(
+                        &mut self.scratch.bytes[off + 1..off + 33],
+                        self.out_digest,
+                    );
+                    self.out_digest = keccak256_words(&self.scratch.bytes[..n]);
+                    BuiltTag::BranchDigest
+                } else if tag == BuiltTag::RawLeaf {
+                    self.handle_plain_branch_child_raw_leaf(slot, info, nib)
+                } else {
+                    self.handle_plain_branch_child_other(slot, info, nib, depth, tag)
+                }
+            } else {
+                self.handle_plain_branch_insert_empty(slot, info, nib, updates, depth)
+            }
+        } else if kind == KIND_LEAF {
+            let path_off = ((info >> 24) & 0x3f) as usize;
+            let path_len = ((info >> 16) & 0xff) as usize;
+            let val_off = (info & 0xffff) as usize;
+            let entry = &self.witness[slot];
+            let compact_path = &entry[path_off..path_off + path_len];
+            if updates.len() == 1 {
+                let u = &updates[0];
+                if walk::match_leaf_path(compact_path, &u.key, depth) {
+                    return match u.value {
+                        Some((s, e)) => {
+                            self.out_raw_leaf =
+                                (compact_path, &self.value_buf[s as usize..e as usize]);
+                            BuiltTag::RawLeaf
+                        }
+                        None => BuiltTag::Empty,
+                    };
+                }
+            }
+            self.handle_leaf_miss_or_multi(compact_path, &entry[val_off..], updates, depth)
+        } else if kind == KIND_SLOW {
+            let res = self.apply_to_slow_slot(slot, updates, depth);
+            self.store_built(res)
+        } else {
+            unreachable!("apply_to_witness_slot requires validated slot")
+        }
+    }
+
+    #[inline(never)]
+    fn apply_to_plain_branch_multi(
+        &mut self,
+        slot: usize,
+        updates: &[Update],
+        depth: usize,
+    ) -> BuiltTag {
+        let mut info = self.state.node_info[slot];
+        let present_mask = plain_branch_present_mask(info);
+        let patch_base = self.scratch.patch_stack.len();
+
+        let mut remaining_untouched = present_mask;
+        let mut updated_non_empty = 0usize;
+        let mut first_tag = BuiltTag::Empty;
+        let mut first_nib = 0u8;
+        let mut first_idx = 0usize;
+        let mut first_raw: (&'a [u8], &'a [u8]) = (&[], &[]);
+        let mut first_slow: Option<BuiltNode<'a>> = None;
+        let mut all_same_len = true;
+
+        let mut i = 0usize;
+        while i < updates.len() {
+            let nib = walk::key_nibble(&updates[i].key, depth) as usize;
+            let start = i;
+            i += 1;
+            while i < updates.len() && walk::key_nibble(&updates[i].key, depth) as usize == nib {
+                i += 1;
+            }
+            let sub = &updates[start..i];
+            let nib_bit = 1u16 << nib;
+            remaining_untouched &= !nib_bit;
+            let off = plain_branch_child_off(info, nib);
+            let was_present = (present_mask & nib_bit) != 0;
+            let old_len = if was_present {
+                DIGEST_ITEM_LENGTH as u8
+            } else {
+                1u8
+            };
+
+            let child_tag = if was_present {
+                let bit = 1u64 << nib;
+                let child_slot = if (info & bit) != 0 {
+                    self.state
+                        .preindexed_branch_child_verified_info(slot, info, nib)
+                } else {
+                    match self
+                        .state
+                        .resolve_plain_branch_child(self.witness, slot, info, nib)
+                    {
+                        Ok(s) => {
+                            info = self.state.node_info[slot];
+                            s
+                        }
+                        Err(e) => {
+                            self.scratch.patch_stack.truncate(patch_base);
+                            return self.fail(e);
+                        }
+                    }
+                };
+                self.apply_to_witness_slot(child_slot, sub, depth + 1)
+            } else {
+                let res = build_from_updates(sub, depth + 1, self.value_buf, self.scratch);
+                self.store_built(res)
+            };
+
+            match child_tag {
+                BuiltTag::Err => {
+                    self.scratch.patch_stack.truncate(patch_base);
+                    return BuiltTag::Err;
+                }
+                BuiltTag::Empty => {
+                    if was_present {
+                        all_same_len = false;
+                        self.scratch
+                            .patch_stack
+                            .push(BranchPatch::empty(off, old_len));
+                    }
+                }
+                BuiltTag::BranchDigest => {
+                    let patch = BranchPatch::digest(off, old_len, self.out_digest);
+                    all_same_len &= old_len == DIGEST_ITEM_LENGTH as u8;
+                    updated_non_empty += 1;
+                    if updated_non_empty == 1 {
+                        first_nib = nib as u8;
+                        first_idx = self.scratch.patch_stack.len();
+                        first_tag = BuiltTag::BranchDigest;
+                        self.scratch.patch_stack.push(patch);
+                    } else {
+                        if first_tag == BuiltTag::RawLeaf || first_tag == BuiltTag::Slow {
+                            if !self.flush_first_patch(
+                                first_tag,
+                                first_idx,
+                                first_raw,
+                                &mut first_slow,
+                                &mut all_same_len,
+                            ) {
+                                self.scratch.patch_stack.truncate(patch_base);
+                                return BuiltTag::Err;
+                            }
+                            first_tag = BuiltTag::BranchDigest;
+                        }
+                        self.scratch.patch_stack.push(patch);
+                    }
+                }
+                BuiltTag::RawLeaf => {
+                    let raw = self.out_raw_leaf;
+                    updated_non_empty += 1;
+                    if updated_non_empty == 1 {
+                        first_nib = nib as u8;
+                        first_idx = self.scratch.patch_stack.len();
+                        first_tag = BuiltTag::RawLeaf;
+                        first_raw = raw;
+                        self.scratch
+                            .patch_stack
+                            .push(BranchPatch::empty(off, old_len));
+                    } else {
+                        if first_tag == BuiltTag::RawLeaf || first_tag == BuiltTag::Slow {
+                            if !self.flush_first_patch(
+                                first_tag,
+                                first_idx,
+                                first_raw,
+                                &mut first_slow,
+                                &mut all_same_len,
+                            ) {
+                                self.scratch.patch_stack.truncate(patch_base);
+                                return BuiltTag::Err;
+                            }
+                            first_tag = BuiltTag::BranchDigest;
+                        }
+                        let Some(patch) = self.encode_raw_leaf_as_patch(off, old_len, raw.0, raw.1)
+                        else {
+                            self.scratch.patch_stack.truncate(patch_base);
+                            return BuiltTag::Err;
+                        };
+                        all_same_len &= patch.new_len == old_len;
+                        self.scratch.patch_stack.push(patch);
+                    }
+                }
+                BuiltTag::Slow => {
+                    let node = self.take_slow();
+                    updated_non_empty += 1;
+                    if updated_non_empty == 1 {
+                        first_nib = nib as u8;
+                        first_idx = self.scratch.patch_stack.len();
+                        first_tag = BuiltTag::Slow;
+                        first_slow = Some(node);
+                        self.scratch
+                            .patch_stack
+                            .push(BranchPatch::empty(off, old_len));
+                    } else {
+                        if first_tag == BuiltTag::RawLeaf || first_tag == BuiltTag::Slow {
+                            if !self.flush_first_patch(
+                                first_tag,
+                                first_idx,
+                                first_raw,
+                                &mut first_slow,
+                                &mut all_same_len,
+                            ) {
+                                self.scratch.patch_stack.truncate(patch_base);
+                                return BuiltTag::Err;
+                            }
+                            first_tag = BuiltTag::BranchDigest;
+                        }
+                        let r = match encode_built(node, self.scratch) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.scratch.patch_stack.truncate(patch_base);
+                                return self.fail(e);
+                            }
+                        };
+                        let patch = BranchPatch::from_encoded_ref(off, old_len, r);
+                        all_same_len &= patch.new_len == old_len;
+                        self.scratch.patch_stack.push(patch);
+                    }
+                }
+            }
+        }
+
+        let untouched_count = popcnt16(remaining_untouched);
+        match untouched_count + updated_non_empty {
+            0 => {
+                self.scratch.patch_stack.truncate(patch_base);
+                BuiltTag::Empty
+            }
+            1 => {
+                if updated_non_empty == 1 {
+                    let only_node = match first_tag {
+                        BuiltTag::BranchDigest => BuiltNode::Branch(EncodedRef::Digest(
+                            self.scratch.patch_stack[first_idx].words,
+                        )),
+                        BuiltTag::RawLeaf => BuiltNode::RawLeaf {
+                            compact_path: first_raw.0,
+                            value: first_raw.1,
+                        },
+                        BuiltTag::Slow => match first_slow.take() {
+                            Some(n) => n,
+                            None => unreachable!("first_slow populated"),
+                        },
+                        _ => unreachable!("updated_non_empty == 1"),
+                    };
+                    self.scratch.patch_stack.truncate(patch_base);
+                    return self.store_built(collapse_single_child(depth, first_nib, only_node));
+                }
+                self.scratch.patch_stack.truncate(patch_base);
+                let only_nib = remaining_untouched.trailing_zeros() as usize;
+                let res = collapse_plain_branch_to_sibling(
+                    self.witness,
+                    self.state,
+                    slot,
+                    info,
+                    depth,
+                    only_nib,
+                );
+                self.store_built(res)
+            }
+            _ => {
+                if (first_tag == BuiltTag::RawLeaf || first_tag == BuiltTag::Slow)
+                    && !self.flush_first_patch(
+                        first_tag,
+                        first_idx,
+                        first_raw,
+                        &mut first_slow,
+                        &mut all_same_len,
+                    )
+                {
+                    self.scratch.patch_stack.truncate(patch_base);
+                    return BuiltTag::Err;
+                }
+                if self.scratch.patch_stack.len() == patch_base {
+                    self.out_digest = self.state.verified_digest(slot);
+                    return BuiltTag::BranchDigest;
+                }
+                let entry = &self.witness[slot];
+                let payload_off = plain_branch_payload_off(info);
+                let pos = emit_patched_branch_into(
+                    entry,
+                    payload_off,
+                    &self.scratch.patch_stack[patch_base..],
+                    all_same_len,
+                    &mut self.scratch.bytes,
+                );
+                self.scratch.patch_stack.truncate(patch_base);
+                if pos >= 32 {
+                    self.out_digest = keccak256_words(&self.scratch.bytes[..pos]);
+                    BuiltTag::BranchDigest
+                } else {
+                    self.out_slow = Some(BuiltNode::Branch(finish_buf_ref(
+                        &self.scratch.bytes[..pos],
+                    )));
+                    BuiltTag::Slow
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_to_slow_slot(
+        &mut self,
+        slot: usize,
+        updates: &[Update],
+        depth: usize,
+    ) -> alloy_rlp::Result<BuiltNode<'a>> {
+        let info = self.state.node_info[slot];
+        if (info & SLOW_INLINE_BRANCH_BIT) != 0 {
+            return self.apply_to_inline_witness_branch(slot, updates, depth);
+        }
+        let idx = (info & 0xffff_ffff) as usize;
+        let ext = self.state.exts[idx];
+        let entry = &self.witness[slot];
+        let ext_path = walk::decode_compact_path(
+            &entry[ext.path_off as usize..(ext.path_off + ext.path_len) as usize],
+        );
+        let child_ref = if ext.child_tag & TAG_INLINE_FLAG != 0 {
+            let off = ext.child_off as usize;
+            let len = (ext.child_tag & !TAG_INLINE_FLAG) as usize;
+            EncodedRef::Raw(&entry[off..off + len])
+        } else {
+            let off = ext.child_off as usize;
+            EncodedRef::Digest(walk::read_le_words_32(&entry[off + 1..]))
+        };
+        self.apply_to_extension(
+            ExtNode {
+                path: ext_path,
+                child: ExtChildSource::WitnessExt {
+                    slot,
+                    e_idx: idx,
+                    child_ref,
+                },
+            },
+            updates,
+            depth,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_to_extension(
+        &mut self,
+        ext: ExtNode<'a>,
+        updates: &[Update],
+        depth: usize,
+    ) -> alloy_rlp::Result<BuiltNode<'a>> {
+        let ExtNode {
+            path: ext_path,
+            child: child_src,
+        } = ext;
+        let ext_len = ext_path.len();
+        if ext_len == 0 || depth + ext_len >= 64 {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        let mut lo = 0usize;
+        while lo < updates.len() && cmp_key_with_nibbles(&updates[lo].key, depth, &ext_path).is_lt()
+        {
+            lo += 1;
+        }
+        let mut hi = lo;
+        while hi < updates.len() && cmp_key_with_nibbles(&updates[hi].key, depth, &ext_path).is_eq()
+        {
+            hi += 1;
+        }
+
+        let first_left = updates[..lo].iter().position(|u| u.value.is_some());
+        let last_right = updates[hi..]
+            .iter()
+            .rposition(|u| u.value.is_some())
+            .map(|p| hi + p);
+
+        if first_left.is_none() && last_right.is_none() {
+            if lo == hi {
+                return Ok(BuiltNode::Extension {
+                    path: ext_path,
+                    child: child_src.child_ref(),
+                });
+            }
+            let child_res = child_src.apply(self, &updates[lo..hi], depth + ext_len)?;
+            return wrap_prefix(depth, ext_path, child_res);
+        }
+
+        let mut split_pos = ext_len;
+        if let Some(fl) = first_left {
+            split_pos = split_pos.min(key_nibbles_lcp(&updates[fl].key, depth, &ext_path));
+        }
+        if let Some(lr) = last_right {
+            split_pos = split_pos.min(key_nibbles_lcp(&updates[lr].key, depth, &ext_path));
+        }
+        debug_assert!(split_pos < ext_len);
+
+        let common = ext_path.slice_unchecked(0, split_pos);
+        let branch_depth = depth + split_pos;
+        let ext_nib = ext_path.get_unchecked(split_pos) as usize;
+
+        let mut s_lo = 0usize;
+        while s_lo < updates.len()
+            && cmp_key_with_nibbles(&updates[s_lo].key, depth, &common).is_lt()
+        {
+            s_lo += 1;
+        }
+        let mut s_hi = s_lo;
+        while s_hi < updates.len()
+            && cmp_key_with_nibbles(&updates[s_hi].key, depth, &common).is_eq()
+        {
+            s_hi += 1;
+        }
+        let active = &updates[s_lo..s_hi];
+
+        let mut ranges = [(0usize, 0usize); 16];
+        let mut i = 0usize;
+        while i < active.len() {
+            let nib = walk::key_nibble(&active[i].key, branch_depth) as usize;
+            let start = i;
+            i += 1;
+            while i < active.len() && walk::key_nibble(&active[i].key, branch_depth) as usize == nib
+            {
+                i += 1;
+            }
+            ranges[nib] = (start, i);
+        }
+
+        let mut slots = [EncodedRef::Empty; 16];
+        let mut non_empty = 0usize;
+        let mut first_node: Option<(u8, BuiltNode<'a>)> = None;
+
+        for (nib, &(start, end)) in ranges.iter().enumerate() {
+            let built = if nib == ext_nib {
+                let tail = ext_path.slice_unchecked(split_pos + 1, ext_len);
+                if start == end {
+                    if tail.is_empty() {
+                        BuiltNode::Branch(child_src.child_ref())
+                    } else {
+                        BuiltNode::Extension {
+                            path: tail,
+                            child: child_src.child_ref(),
+                        }
+                    }
+                } else if tail.is_empty() {
+                    child_src.apply(self, &active[start..end], branch_depth + 1)?
+                } else {
+                    self.apply_to_extension(
+                        ExtNode {
+                            path: tail,
+                            child: child_src,
+                        },
+                        &active[start..end],
+                        branch_depth + 1,
+                    )?
+                }
+            } else if start < end {
+                build_from_updates(
+                    &active[start..end],
+                    branch_depth + 1,
+                    self.value_buf,
+                    self.scratch,
+                )?
+            } else {
+                BuiltNode::Empty
+            };
+
+            if !matches!(built, BuiltNode::Empty) {
+                non_empty += 1;
+                if non_empty == 1 {
+                    first_node = Some((nib as u8, built));
+                } else {
+                    if let Some((fnib, fnode)) = first_node.take() {
+                        slots[fnib as usize] = encode_built(fnode, self.scratch)?;
+                    }
+                    slots[nib] = encode_built(built, self.scratch)?;
+                }
+            }
+        }
+
+        let branch_or_collapsed = match (non_empty, first_node) {
+            (0, _) => BuiltNode::Empty,
+            (1, Some((only_nib, only_node))) => {
+                collapse_single_child(branch_depth, only_nib, only_node)?
+            }
+            _ => {
+                let mut payload_len = 17usize;
+                for &r in &slots {
+                    payload_len += r.encoded_len() - 1;
+                }
+                let mut pos = write_list_header(&mut self.scratch.bytes, payload_len);
+                for &r in &slots {
+                    pos += write_encoded_ref(&mut self.scratch.bytes[pos..], r);
+                }
+                self.scratch.bytes[pos] = EMPTY_STRING_CODE;
+                pos += 1;
+                BuiltNode::Branch(finish_buf_ref(&self.scratch.bytes[..pos]))
+            }
+        };
+        wrap_prefix(depth, common, branch_or_collapsed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_to_inline_witness_branch(
+        &mut self,
+        slot: usize,
+        updates: &[Update],
+        depth: usize,
+    ) -> alloy_rlp::Result<BuiltNode<'a>> {
         if depth >= 64 {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
-        let first_nib = walk::key_nibble(&updates[0].key, depth) as usize;
-        let last_nib = walk::key_nibble(&updates[updates.len() - 1].key, depth) as usize;
-        if first_nib != last_nib {
-            return apply_to_plain_branch_multi(
-                witness, state, slot, updates, depth, value_buf, scratch,
-            );
+        let b_idx = (self.state.node_info[slot] & 0xffff_ffff) as usize;
+        let entry = &self.witness[slot];
+        let payload_off = self.state.inline_branches[b_idx].offsets[0] as usize;
+        let mut untouched_mask = 0u16;
+        for nib in 0..16 {
+            if self.state.inline_branches[b_idx].tags[nib] != TAG_EMPTY {
+                untouched_mask |= 1u16 << nib;
+            }
         }
-        let nib = first_nib;
-        let bit = 1u64 << nib;
-        let present_mask = plain_branch_present_mask(info);
-        let payload_off = plain_branch_payload_off(info);
-        let off = plain_branch_child_off(info, nib);
-        let entry = &witness[slot];
-        if (u64::from(present_mask) & bit) != 0 {
-            let child_slot = if (info & bit) != 0 {
-                state.preindexed_branch_child_verified(slot, nib)
+
+        let patch_base = self.scratch.patch_stack.len();
+        let mut updated_non_empty = 0usize;
+        let mut first_updated: Option<(u8, usize, BuiltNode<'a>)> = None;
+        let mut all_same_len = true;
+
+        let mut i = 0usize;
+        while i < updates.len() {
+            let nib = walk::key_nibble(&updates[i].key, depth) as usize;
+            let start = i;
+            i += 1;
+            while i < updates.len() && walk::key_nibble(&updates[i].key, depth) as usize == nib {
+                i += 1;
+            }
+            let sub = &updates[start..i];
+            untouched_mask &= !(1u16 << nib);
+
+            let tag = self.state.inline_branches[b_idx].tags[nib];
+            let off = self.state.inline_branches[b_idx].offsets[nib] as usize;
+            let old_len = if tag == TAG_EMPTY {
+                1u8
+            } else if (tag & TAG_INLINE_FLAG) != 0 {
+                (tag & !TAG_INLINE_FLAG) as u8
             } else {
-                let digest = le_words_32(&entry[off + 1..]);
-                let (s, is_pre) = state.resolve_branch_child(witness, slot, nib, digest)?;
-                if is_pre {
-                    state.node_info[slot] = info | bit;
-                }
-                s
+                DIGEST_ITEM_LENGTH as u8
             };
-            let child = apply_to_witness_slot(
-                witness,
-                state,
-                child_slot,
-                updates,
-                depth + 1,
-                value_buf,
-                scratch,
-            )?;
+
+            let child_res = if tag == TAG_EMPTY {
+                build_from_updates(sub, depth + 1, self.value_buf, self.scratch)
+            } else if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
+                let child_slot = (tag - TAG_SLOT_BASE) as usize;
+                self.apply_to_witness_slot_as_built(child_slot, sub, depth + 1)
+            } else if tag == TAG_UNVERIFIED_DIGEST {
+                let digest = walk::read_le_words_32(&entry[off + 1..]);
+                match self
+                    .state
+                    .resolve_branch_child(self.witness, slot, nib, digest)
+                {
+                    Ok((child_slot, _)) => {
+                        self.state.inline_branches[b_idx].tags[nib] =
+                            TAG_SLOT_BASE + child_slot as u32;
+                        self.apply_to_witness_slot_as_built(child_slot, sub, depth + 1)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let len = (tag & !TAG_INLINE_FLAG) as usize;
+                self.apply_to_inline(&entry[off..off + len], sub, depth + 1)
+            };
+            let child = match child_res {
+                Ok(c) => c,
+                Err(e) => {
+                    self.scratch.patch_stack.truncate(patch_base);
+                    return Err(e);
+                }
+            };
+
             if matches!(child, BuiltNode::Empty) {
-                let remaining = present_mask & !(1u16 << nib);
-                if remaining == 0 {
-                    return Ok(BuiltNode::Empty);
+                if tag != TAG_EMPTY {
+                    all_same_len &= old_len == 1;
+                    self.scratch
+                        .patch_stack
+                        .push(BranchPatch::empty(off, old_len));
                 }
-                if (remaining & remaining.wrapping_sub(1)) == 0 {
-                    let only_nib = remaining.trailing_zeros() as usize;
-                    return collapse_plain_branch_to_sibling(
-                        witness, state, slot, info, depth, only_nib,
-                    );
+            } else {
+                updated_non_empty += 1;
+                if updated_non_empty == 1 {
+                    let idx = self.scratch.patch_stack.len();
+                    self.scratch
+                        .patch_stack
+                        .push(BranchPatch::empty(off, old_len));
+                    first_updated = Some((nib as u8, idx, child));
+                } else {
+                    if let Some((_, fidx, fnode)) = first_updated.take() {
+                        let ph = self.scratch.patch_stack[fidx];
+                        let fr = match encode_built(fnode, self.scratch) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.scratch.patch_stack.truncate(patch_base);
+                                return Err(e);
+                            }
+                        };
+                        let fp = BranchPatch::from_encoded_ref(ph.old_off as usize, ph.old_len, fr);
+                        all_same_len &= fp.new_len == ph.old_len;
+                        self.scratch.patch_stack[fidx] = fp;
+                    }
+                    let r = match encode_built(child, self.scratch) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.scratch.patch_stack.truncate(patch_base);
+                            return Err(e);
+                        }
+                    };
+                    let patch = BranchPatch::from_encoded_ref(off, old_len, r);
+                    all_same_len &= patch.new_len == old_len;
+                    self.scratch.patch_stack.push(patch);
                 }
-                return Ok(patch_branch_single(
+            }
+        }
+
+        let untouched_count = popcnt16(untouched_mask);
+        match untouched_count + updated_non_empty {
+            0 => {
+                self.scratch.patch_stack.truncate(patch_base);
+                Ok(BuiltNode::Empty)
+            }
+            1 => {
+                self.scratch.patch_stack.truncate(patch_base);
+                if let Some((only_nib, _, only_node)) = first_updated {
+                    return collapse_single_child(depth, only_nib, only_node);
+                }
+                let only_nib = untouched_mask.trailing_zeros() as usize;
+                let tag = self.state.inline_branches[b_idx].tags[only_nib];
+                let off = self.state.inline_branches[b_idx].offsets[only_nib] as usize;
+                let sibling_built = if (tag & TAG_INLINE_FLAG) != 0 {
+                    let len = (tag & !TAG_INLINE_FLAG) as usize;
+                    load_inline_as_built(&entry[off..off + len])?
+                } else {
+                    let digest = walk::read_le_words_32(&entry[off + 1..]);
+                    let child_slot = if tag >= TAG_SLOT_BASE {
+                        (tag - TAG_SLOT_BASE) as usize
+                    } else {
+                        let (s, _) = self.state.resolve_branch_child(
+                            self.witness,
+                            slot,
+                            only_nib,
+                            digest,
+                        )?;
+                        self.state.inline_branches[b_idx].tags[only_nib] = TAG_SLOT_BASE + s as u32;
+                        s
+                    };
+                    load_witness_slot_as_built(self.witness, self.state, child_slot, digest)
+                };
+                collapse_single_child(depth, only_nib as u8, sibling_built)
+            }
+            _ => {
+                if let Some((_, fidx, fnode)) = first_updated.take() {
+                    let ph = self.scratch.patch_stack[fidx];
+                    let fr = match encode_built(fnode, self.scratch) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.scratch.patch_stack.truncate(patch_base);
+                            return Err(e);
+                        }
+                    };
+                    let fp = BranchPatch::from_encoded_ref(ph.old_off as usize, ph.old_len, fr);
+                    all_same_len &= fp.new_len == ph.old_len;
+                    self.scratch.patch_stack[fidx] = fp;
+                }
+                if self.scratch.patch_stack.len() == patch_base {
+                    return Ok(BuiltNode::Branch(EncodedRef::Digest(
+                        self.state.verified_digest(slot),
+                    )));
+                }
+                let pos = emit_patched_branch_into(
                     entry,
                     payload_off,
-                    off,
-                    DIGEST_ITEM_LENGTH,
-                    EncodedRef::Empty,
-                    scratch,
-                ));
+                    &self.scratch.patch_stack[patch_base..],
+                    all_same_len,
+                    &mut self.scratch.bytes,
+                );
+                self.scratch.patch_stack.truncate(patch_base);
+                Ok(BuiltNode::Branch(finish_buf_ref(
+                    &self.scratch.bytes[..pos],
+                )))
             }
-            let new_ref = encode_built(child, scratch)?;
-            if let EncodedRef::Digest(new_words) = new_ref {
-                let n = entry.len();
-                scratch.bytes[..n].copy_from_slice(entry);
-                write_digest_words_raw(&mut scratch.bytes[off + 1..off + 33], new_words);
-                return Ok(BuiltNode::Branch(EncodedRef::Digest(keccak256_words(
-                    &scratch.bytes[..n],
-                ))));
-            }
-            Ok(patch_branch_single(
-                entry,
-                payload_off,
-                off,
-                DIGEST_ITEM_LENGTH,
-                new_ref,
-                scratch,
-            ))
-        } else {
-            let child = build_from_updates(updates, depth + 1, value_buf, scratch)?;
-            if matches!(child, BuiltNode::Empty) {
-                return Ok(BuiltNode::Branch(EncodedRef::Digest(
-                    state.verified_digest(slot),
-                )));
-            }
-            let new_ref = encode_built(child, scratch)?;
-            Ok(patch_branch_single(
-                entry,
-                payload_off,
-                off,
-                1,
-                new_ref,
-                scratch,
-            ))
         }
-    } else if kind == KIND_LEAF {
-        let path_off = ((info >> 24) & 0x3f) as usize;
-        let path_len = ((info >> 16) & 0xff) as usize;
-        let val_off = (info & 0xffff) as usize;
-        let entry = &witness[slot];
-        apply_to_leaf(
-            &entry[path_off..path_off + path_len],
-            &entry[val_off..],
-            updates,
-            depth,
-            value_buf,
-            scratch,
-        )
-    } else if kind == KIND_SLOW {
-        apply_to_slow_slot(witness, state, slot, updates, depth, value_buf, scratch)
-    } else {
-        unreachable!("apply_to_witness_slot requires validated slot")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_to_inline(
+        &mut self,
+        span: &'a [u8],
+        updates: &[Update],
+        depth: usize,
+    ) -> alloy_rlp::Result<BuiltNode<'a>> {
+        match walk::parse_inline_node(span)? {
+            InlineNode::Leaf {
+                compact_path,
+                value,
+            } => apply_to_leaf(
+                compact_path,
+                value,
+                updates,
+                depth,
+                self.value_buf,
+                self.scratch,
+            ),
+            InlineNode::Extension {
+                compact_path,
+                child,
+            } => self.apply_to_extension(
+                ExtNode {
+                    path: walk::decode_compact_path(compact_path),
+                    child: ExtChildSource::InlineSpan(child),
+                },
+                updates,
+                depth,
+            ),
+            InlineNode::Branch { children } => {
+                if depth >= 64 {
+                    return Err(alloy_rlp::Error::UnexpectedLength);
+                }
+                let mut untouched_mask = 0u16;
+                for (nib, child) in children.iter().enumerate() {
+                    if !matches!(child, InlineChild::Empty) {
+                        untouched_mask |= 1u16 << nib;
+                    }
+                }
+                let mut slots = [EncodedRef::Empty; 16];
+                let mut encoded_mask = 0u16;
+                let mut updated_non_empty = 0usize;
+                let mut first_updated: Option<(u8, BuiltNode<'a>)> = None;
+
+                let mut i = 0usize;
+                while i < updates.len() {
+                    let nib = walk::key_nibble(&updates[i].key, depth) as usize;
+                    let start = i;
+                    i += 1;
+                    while i < updates.len()
+                        && walk::key_nibble(&updates[i].key, depth) as usize == nib
+                    {
+                        i += 1;
+                    }
+                    let sub = &updates[start..i];
+                    untouched_mask &= !(1u16 << nib);
+                    let child = match children[nib] {
+                        InlineChild::Empty => {
+                            build_from_updates(sub, depth + 1, self.value_buf, self.scratch)?
+                        }
+                        InlineChild::Inline(s) => self.apply_to_inline(s, sub, depth + 1)?,
+                    };
+                    if !matches!(child, BuiltNode::Empty) {
+                        updated_non_empty += 1;
+                        if updated_non_empty == 1 {
+                            first_updated = Some((nib as u8, child));
+                        } else {
+                            if let Some((fnib, fnode)) = first_updated.take() {
+                                slots[fnib as usize] = encode_built(fnode, self.scratch)?;
+                                encoded_mask |= 1u16 << fnib;
+                            }
+                            slots[nib] = encode_built(child, self.scratch)?;
+                            encoded_mask |= 1u16 << nib;
+                        }
+                    }
+                }
+
+                let untouched_count = popcnt16(untouched_mask);
+                match untouched_count + updated_non_empty {
+                    0 => Ok(BuiltNode::Empty),
+                    1 => {
+                        if let Some((only_nib, only_node)) = first_updated {
+                            return collapse_single_child(depth, only_nib, only_node);
+                        }
+                        let only_nib = untouched_mask.trailing_zeros() as usize;
+                        let sibling_built = match children[only_nib] {
+                            InlineChild::Empty => unreachable!(),
+                            InlineChild::Inline(s) => load_inline_as_built(s)?,
+                        };
+                        collapse_single_child(depth, only_nib as u8, sibling_built)
+                    }
+                    _ => {
+                        if let Some((fnib, fnode)) = first_updated.take() {
+                            slots[fnib as usize] = encode_built(fnode, self.scratch)?;
+                            encoded_mask |= 1u16 << fnib;
+                        }
+                        let mut payload_len = 17usize;
+                        for nib in 0..16 {
+                            if (encoded_mask & (1u16 << nib)) != 0 {
+                                payload_len += slots[nib].encoded_len() - 1;
+                            } else if (untouched_mask & (1u16 << nib)) != 0 {
+                                if let InlineChild::Inline(s) = children[nib] {
+                                    payload_len += s.len() - 1;
+                                }
+                            }
+                        }
+                        let mut pos = write_list_header(&mut self.scratch.bytes, payload_len);
+                        for nib in 0..16 {
+                            if (encoded_mask & (1u16 << nib)) != 0 {
+                                pos +=
+                                    write_encoded_ref(&mut self.scratch.bytes[pos..], slots[nib]);
+                            } else if (untouched_mask & (1u16 << nib)) != 0 {
+                                match children[nib] {
+                                    InlineChild::Empty => {
+                                        self.scratch.bytes[pos] = EMPTY_STRING_CODE;
+                                        pos += 1;
+                                    }
+                                    InlineChild::Inline(s) => {
+                                        self.scratch.bytes[pos..pos + s.len()].copy_from_slice(s);
+                                        pos += s.len();
+                                    }
+                                }
+                            } else {
+                                self.scratch.bytes[pos] = EMPTY_STRING_CODE;
+                                pos += 1;
+                            }
+                        }
+                        self.scratch.bytes[pos] = EMPTY_STRING_CODE;
+                        pos += 1;
+                        Ok(BuiltNode::Branch(finish_buf_ref(
+                            &self.scratch.bytes[..pos],
+                        )))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -955,199 +2139,15 @@ fn collapse_plain_branch_to_sibling<'a>(
     only_nib: usize,
 ) -> alloy_rlp::Result<BuiltNode<'a>> {
     let off = plain_branch_child_off(info, only_nib);
-    let digest = le_words_32(&witness[slot][off + 1..]);
+    let digest = walk::read_le_words_32(&witness[slot][off + 1..]);
     let bit = 1u64 << only_nib;
     let child_slot = if (info & bit) != 0 {
-        state.preindexed_branch_child_verified(slot, only_nib)
+        state.preindexed_branch_child_verified_info(slot, info, only_nib)
     } else {
-        let (s, is_pre) = state.resolve_branch_child(witness, slot, only_nib, digest)?;
-        if is_pre {
-            state.node_info[slot] = info | bit;
-        }
-        s
+        state.resolve_plain_branch_child(witness, slot, info, only_nib)?
     };
     let sibling = load_witness_slot_as_built(witness, state, child_slot, digest);
     collapse_single_child(depth, only_nib as u8, sibling)
-}
-
-#[inline(never)]
-fn apply_to_plain_branch_multi<'a>(
-    witness: &'a [Bytes],
-    state: &mut ResolverState,
-    slot: usize,
-    updates: &[Update],
-    depth: usize,
-    value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    let mut info = state.node_info[slot];
-    let present_mask = plain_branch_present_mask(info);
-    let payload_off = plain_branch_payload_off(info);
-    let entry = &witness[slot];
-
-    let mut remaining_untouched = present_mask;
-    let mut updated_non_empty = 0usize;
-    let mut first_updated: Option<(u8, usize, BuiltNode<'a>)> = None;
-    let mut patches = [BranchPatch::EMPTY; 16];
-    let mut patch_count = 0usize;
-
-    let mut i = 0usize;
-    while i < updates.len() {
-        let nib = walk::key_nibble(&updates[i].key, depth) as usize;
-        let start = i;
-        i += 1;
-        while i < updates.len() && walk::key_nibble(&updates[i].key, depth) as usize == nib {
-            i += 1;
-        }
-        let sub = &updates[start..i];
-        let nib_bit = 1u16 << nib;
-        remaining_untouched &= !nib_bit;
-        let off = plain_branch_child_off(info, nib);
-        let was_present = (present_mask & nib_bit) != 0;
-        let old_len = if was_present {
-            DIGEST_ITEM_LENGTH as u8
-        } else {
-            1u8
-        };
-
-        let child = if was_present {
-            let bit = 1u64 << nib;
-            let child_slot = if (info & bit) != 0 {
-                state.preindexed_branch_child_verified(slot, nib)
-            } else {
-                let digest = le_words_32(&entry[off + 1..]);
-                let (s, is_pre) = state.resolve_branch_child(witness, slot, nib, digest)?;
-                if is_pre {
-                    info |= bit;
-                    state.node_info[slot] = info;
-                }
-                s
-            };
-            apply_to_witness_slot(
-                witness,
-                state,
-                child_slot,
-                sub,
-                depth + 1,
-                value_buf,
-                scratch,
-            )?
-        } else {
-            build_from_updates(sub, depth + 1, value_buf, scratch)?
-        };
-
-        if matches!(child, BuiltNode::Empty) {
-            if was_present {
-                patches[patch_count] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: EncodedRef::Empty,
-                };
-                patch_count += 1;
-            }
-        } else {
-            updated_non_empty += 1;
-            if updated_non_empty == 1 {
-                let idx = patch_count;
-                patches[idx] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: EncodedRef::Empty,
-                };
-                patch_count += 1;
-                first_updated = Some((nib as u8, idx, child));
-            } else {
-                if let Some((_, fidx, fnode)) = first_updated.take() {
-                    patches[fidx].new_ref = encode_built(fnode, scratch)?;
-                }
-                let r = encode_built(child, scratch)?;
-                patches[patch_count] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: r,
-                };
-                patch_count += 1;
-            }
-        }
-    }
-
-    let untouched_count = popcnt16(remaining_untouched);
-    let total_non_empty = untouched_count + updated_non_empty;
-    match total_non_empty {
-        0 => Ok(BuiltNode::Empty),
-        1 => {
-            if let Some((only_nib, _, only_node)) = first_updated {
-                return collapse_single_child(depth, only_nib, only_node);
-            }
-            let only_nib = remaining_untouched.trailing_zeros() as usize;
-            collapse_plain_branch_to_sibling(witness, state, slot, info, depth, only_nib)
-        }
-        _ => {
-            if let Some((_, fidx, fnode)) = first_updated.take() {
-                patches[fidx].new_ref = encode_built(fnode, scratch)?;
-            }
-            if patch_count == 0 {
-                return Ok(BuiltNode::Branch(EncodedRef::Digest(
-                    state.verified_digest(slot),
-                )));
-            }
-            Ok(emit_patched_branch(
-                entry,
-                payload_off,
-                &patches[..patch_count],
-                scratch,
-            ))
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn apply_to_slow_slot<'a>(
-    witness: &'a [Bytes],
-    state: &mut ResolverState,
-    slot: usize,
-    updates: &[Update],
-    depth: usize,
-    value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    let info = state.node_info[slot];
-    if (info & SLOW_INLINE_BRANCH_BIT) != 0 {
-        return apply_to_inline_witness_branch(
-            witness, state, slot, updates, depth, value_buf, scratch,
-        );
-    }
-    let idx = (info & 0xffff_ffff) as usize;
-    let ext = state.exts[idx];
-    let entry = &witness[slot];
-    let ext_path = walk::decode_compact_path(
-        &entry[ext.path_off as usize..(ext.path_off + ext.path_len) as usize],
-    );
-    let child_ref = if ext.child_tag & TAG_INLINE_FLAG != 0 {
-        let off = ext.child_off as usize;
-        let len = (ext.child_tag & !TAG_INLINE_FLAG) as usize;
-        EncodedRef::Raw(&entry[off..off + len])
-    } else {
-        let off = ext.child_off as usize;
-        EncodedRef::Digest(le_words_32(&entry[off + 1..]))
-    };
-    apply_to_extension(
-        witness,
-        state,
-        ExtNode {
-            path: ext_path,
-            child: ExtChildSource::WitnessExt {
-                slot,
-                e_idx: idx,
-                child_ref,
-            },
-        },
-        updates,
-        depth,
-        value_buf,
-        scratch,
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -1177,209 +2177,33 @@ impl<'a> ExtChildSource<'a> {
 
     fn apply(
         self,
-        witness: &'a [Bytes],
-        state: &mut ResolverState,
+        ctx: &mut PostRootCtx<'a, '_>,
         updates: &[Update],
         depth: usize,
-        value_buf: &'a [u8],
-        scratch: &mut AlignedBuf,
     ) -> alloy_rlp::Result<BuiltNode<'a>> {
         match self {
             Self::WitnessExt { slot, e_idx, .. } => {
-                let ext = state.exts[e_idx];
+                let ext = ctx.state.exts[e_idx];
                 let tag = ext.child_tag;
                 if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
                     let child_slot = (tag - TAG_SLOT_BASE) as usize;
-                    apply_to_witness_slot(
-                        witness, state, child_slot, updates, depth, value_buf, scratch,
-                    )
+                    ctx.apply_to_witness_slot_as_built(child_slot, updates, depth)
                 } else if tag == TAG_UNVERIFIED_DIGEST {
                     let off = ext.child_off as usize;
-                    let digest = le_words_32(&witness[slot][off + 1..]);
-                    let child_slot = state.resolve_ext_child(witness, slot, digest)?;
-                    state.exts[e_idx].child_tag = TAG_SLOT_BASE + child_slot as u32;
-                    apply_to_witness_slot(
-                        witness, state, child_slot, updates, depth, value_buf, scratch,
-                    )
+                    let digest = walk::read_le_words_32(&ctx.witness[slot][off + 1..]);
+                    let child_slot = ctx.state.resolve_ext_child(ctx.witness, slot, digest)?;
+                    ctx.state.exts[e_idx].child_tag = TAG_SLOT_BASE + child_slot as u32;
+                    ctx.apply_to_witness_slot_as_built(child_slot, updates, depth)
                 } else {
                     let off = ext.child_off as usize;
                     let len = (tag & !TAG_INLINE_FLAG) as usize;
-                    let span = &witness[slot][off..off + len];
-                    apply_to_inline(witness, state, span, updates, depth, value_buf, scratch)
+                    let span = &ctx.witness[slot][off..off + len];
+                    ctx.apply_to_inline(span, updates, depth)
                 }
             }
-            Self::InlineSpan(span) => {
-                apply_to_inline(witness, state, span, updates, depth, value_buf, scratch)
-            }
+            Self::InlineSpan(span) => ctx.apply_to_inline(span, updates, depth),
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn apply_to_extension<'a>(
-    witness: &'a [Bytes],
-    state: &mut ResolverState,
-    ext: ExtNode<'a>,
-    updates: &[Update],
-    depth: usize,
-    value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    let ExtNode {
-        path: ext_path,
-        child: child_src,
-    } = ext;
-    let ext_len = ext_path.len();
-    if ext_len == 0 || depth + ext_len >= 64 {
-        return Err(alloy_rlp::Error::UnexpectedLength);
-    }
-    let mut lo = 0usize;
-    while lo < updates.len() && cmp_key_with_nibbles(&updates[lo].key, depth, &ext_path).is_lt() {
-        lo += 1;
-    }
-    let mut hi = lo;
-    while hi < updates.len() && cmp_key_with_nibbles(&updates[hi].key, depth, &ext_path).is_eq() {
-        hi += 1;
-    }
-
-    let first_left = updates[..lo].iter().position(|u| u.value.is_some());
-    let last_right = updates[hi..]
-        .iter()
-        .rposition(|u| u.value.is_some())
-        .map(|p| hi + p);
-
-    if first_left.is_none() && last_right.is_none() {
-        if lo == hi {
-            return Ok(BuiltNode::Extension {
-                path: ext_path,
-                child: child_src.child_ref(),
-            });
-        }
-        let child_res = child_src.apply(
-            witness,
-            state,
-            &updates[lo..hi],
-            depth + ext_len,
-            value_buf,
-            scratch,
-        )?;
-        return wrap_prefix(depth, ext_path, child_res);
-    }
-
-    let mut split_pos = ext_len;
-    if let Some(fl) = first_left {
-        split_pos = split_pos.min(key_nibbles_lcp(&updates[fl].key, depth, &ext_path));
-    }
-    if let Some(lr) = last_right {
-        split_pos = split_pos.min(key_nibbles_lcp(&updates[lr].key, depth, &ext_path));
-    }
-    debug_assert!(split_pos < ext_len);
-
-    let common = ext_path.slice_unchecked(0, split_pos);
-    let branch_depth = depth + split_pos;
-    let ext_nib = ext_path.get_unchecked(split_pos) as usize;
-
-    let mut s_lo = 0usize;
-    while s_lo < updates.len() && cmp_key_with_nibbles(&updates[s_lo].key, depth, &common).is_lt() {
-        s_lo += 1;
-    }
-    let mut s_hi = s_lo;
-    while s_hi < updates.len() && cmp_key_with_nibbles(&updates[s_hi].key, depth, &common).is_eq() {
-        s_hi += 1;
-    }
-    let active = &updates[s_lo..s_hi];
-
-    let mut ranges = [(0usize, 0usize); 16];
-    let mut i = 0usize;
-    while i < active.len() {
-        let nib = walk::key_nibble(&active[i].key, branch_depth) as usize;
-        let start = i;
-        i += 1;
-        while i < active.len() && walk::key_nibble(&active[i].key, branch_depth) as usize == nib {
-            i += 1;
-        }
-        ranges[nib] = (start, i);
-    }
-
-    let mut slots = [EncodedRef::Empty; 16];
-    let mut non_empty = 0usize;
-    let mut first_node: Option<(u8, BuiltNode<'a>)> = None;
-
-    for (nib, &(start, end)) in ranges.iter().enumerate() {
-        let built = if nib == ext_nib {
-            let tail = ext_path.slice_unchecked(split_pos + 1, ext_len);
-            if start == end {
-                if tail.is_empty() {
-                    BuiltNode::Branch(child_src.child_ref())
-                } else {
-                    BuiltNode::Extension {
-                        path: tail,
-                        child: child_src.child_ref(),
-                    }
-                }
-            } else if tail.is_empty() {
-                child_src.apply(
-                    witness,
-                    state,
-                    &active[start..end],
-                    branch_depth + 1,
-                    value_buf,
-                    scratch,
-                )?
-            } else {
-                apply_to_extension(
-                    witness,
-                    state,
-                    ExtNode {
-                        path: tail,
-                        child: child_src,
-                    },
-                    &active[start..end],
-                    branch_depth + 1,
-                    value_buf,
-                    scratch,
-                )?
-            }
-        } else if start < end {
-            build_from_updates(&active[start..end], branch_depth + 1, value_buf, scratch)?
-        } else {
-            BuiltNode::Empty
-        };
-
-        if !matches!(built, BuiltNode::Empty) {
-            non_empty += 1;
-            if non_empty == 1 {
-                first_node = Some((nib as u8, built));
-            } else {
-                if let Some((fnib, fnode)) = first_node.take() {
-                    slots[fnib as usize] = encode_built(fnode, scratch)?;
-                }
-                slots[nib] = encode_built(built, scratch)?;
-            }
-        }
-    }
-
-    let branch_or_collapsed = match (non_empty, first_node) {
-        (0, _) => BuiltNode::Empty,
-        (1, Some((only_nib, only_node))) => {
-            collapse_single_child(branch_depth, only_nib, only_node)?
-        }
-        _ => {
-            let mut payload_len = 17usize;
-            for &r in &slots {
-                payload_len += r.encoded_len() - 1;
-            }
-            let mut pos = write_list_header(&mut scratch.bytes, payload_len);
-            for &r in &slots {
-                pos += write_encoded_ref(&mut scratch.bytes[pos..], r);
-            }
-            scratch.bytes[pos] = EMPTY_STRING_CODE;
-            pos += 1;
-            BuiltNode::Branch(finish_buf_ref(&scratch.bytes[..pos]))
-        }
-    };
-    wrap_prefix(depth, common, branch_or_collapsed)
 }
 
 fn load_witness_slot_as_built<'a>(
@@ -1417,7 +2241,7 @@ fn load_witness_slot_as_built<'a>(
                     EncodedRef::Raw(&entry[off..off + len])
                 } else {
                     let off = ext.child_off as usize;
-                    EncodedRef::Digest(le_words_32(&entry[off + 1..]))
+                    EncodedRef::Digest(walk::read_le_words_32(&entry[off + 1..]))
                 };
                 BuiltNode::Extension { path, child }
             }
@@ -1443,311 +2267,6 @@ fn load_inline_as_built(span: &[u8]) -> alloy_rlp::Result<BuiltNode<'_>> {
             child: EncodedRef::Raw(child),
         }),
         InlineNode::Branch { .. } => Ok(BuiltNode::Branch(EncodedRef::Raw(span))),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn apply_to_inline_witness_branch<'a>(
-    witness: &'a [Bytes],
-    state: &mut ResolverState,
-    slot: usize,
-    updates: &[Update],
-    depth: usize,
-    value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    if depth >= 64 {
-        return Err(alloy_rlp::Error::UnexpectedLength);
-    }
-    let b_idx = (state.node_info[slot] & 0xffff_ffff) as usize;
-    let entry = &witness[slot];
-    let payload_off = state.inline_branches[b_idx].offsets[0] as usize;
-    let mut untouched_mask = 0u16;
-    for nib in 0..16 {
-        if state.inline_branches[b_idx].tags[nib] != TAG_EMPTY {
-            untouched_mask |= 1u16 << nib;
-        }
-    }
-
-    let mut updated_non_empty = 0usize;
-    let mut first_updated: Option<(u8, usize, BuiltNode<'a>)> = None;
-    let mut patches = [BranchPatch::EMPTY; 16];
-    let mut patch_count = 0usize;
-
-    let mut i = 0usize;
-    while i < updates.len() {
-        let nib = walk::key_nibble(&updates[i].key, depth) as usize;
-        let start = i;
-        i += 1;
-        while i < updates.len() && walk::key_nibble(&updates[i].key, depth) as usize == nib {
-            i += 1;
-        }
-        let sub = &updates[start..i];
-        untouched_mask &= !(1u16 << nib);
-
-        let tag = state.inline_branches[b_idx].tags[nib];
-        let off = state.inline_branches[b_idx].offsets[nib] as usize;
-        let old_len = if tag == TAG_EMPTY {
-            1u8
-        } else if (tag & TAG_INLINE_FLAG) != 0 {
-            (tag & !TAG_INLINE_FLAG) as u8
-        } else {
-            DIGEST_ITEM_LENGTH as u8
-        };
-
-        let child = if tag == TAG_EMPTY {
-            build_from_updates(sub, depth + 1, value_buf, scratch)?
-        } else if (TAG_SLOT_BASE..TAG_INLINE_FLAG).contains(&tag) {
-            let child_slot = (tag - TAG_SLOT_BASE) as usize;
-            apply_to_witness_slot(
-                witness,
-                state,
-                child_slot,
-                sub,
-                depth + 1,
-                value_buf,
-                scratch,
-            )?
-        } else if tag == TAG_UNVERIFIED_DIGEST {
-            let digest = le_words_32(&entry[off + 1..]);
-            let (child_slot, _) = state.resolve_branch_child(witness, slot, nib, digest)?;
-            state.inline_branches[b_idx].tags[nib] = TAG_SLOT_BASE + child_slot as u32;
-            apply_to_witness_slot(
-                witness,
-                state,
-                child_slot,
-                sub,
-                depth + 1,
-                value_buf,
-                scratch,
-            )?
-        } else {
-            let len = (tag & !TAG_INLINE_FLAG) as usize;
-            apply_to_inline(
-                witness,
-                state,
-                &entry[off..off + len],
-                sub,
-                depth + 1,
-                value_buf,
-                scratch,
-            )?
-        };
-
-        if matches!(child, BuiltNode::Empty) {
-            if tag != TAG_EMPTY {
-                patches[patch_count] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: EncodedRef::Empty,
-                };
-                patch_count += 1;
-            }
-        } else {
-            updated_non_empty += 1;
-            if updated_non_empty == 1 {
-                let idx = patch_count;
-                patches[idx] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: EncodedRef::Empty,
-                };
-                patch_count += 1;
-                first_updated = Some((nib as u8, idx, child));
-            } else {
-                if let Some((_, fidx, fnode)) = first_updated.take() {
-                    patches[fidx].new_ref = encode_built(fnode, scratch)?;
-                }
-                let r = encode_built(child, scratch)?;
-                patches[patch_count] = BranchPatch {
-                    old_off: off as u16,
-                    old_len,
-                    new_ref: r,
-                };
-                patch_count += 1;
-            }
-        }
-    }
-
-    let untouched_count = popcnt16(untouched_mask);
-    match untouched_count + updated_non_empty {
-        0 => Ok(BuiltNode::Empty),
-        1 => {
-            if let Some((only_nib, _, only_node)) = first_updated {
-                return collapse_single_child(depth, only_nib, only_node);
-            }
-            let only_nib = untouched_mask.trailing_zeros() as usize;
-            let tag = state.inline_branches[b_idx].tags[only_nib];
-            let off = state.inline_branches[b_idx].offsets[only_nib] as usize;
-            let sibling_built = if (tag & TAG_INLINE_FLAG) != 0 {
-                let len = (tag & !TAG_INLINE_FLAG) as usize;
-                load_inline_as_built(&entry[off..off + len])?
-            } else {
-                let digest = le_words_32(&entry[off + 1..]);
-                let child_slot = if tag >= TAG_SLOT_BASE {
-                    (tag - TAG_SLOT_BASE) as usize
-                } else {
-                    let (s, _) = state.resolve_branch_child(witness, slot, only_nib, digest)?;
-                    state.inline_branches[b_idx].tags[only_nib] = TAG_SLOT_BASE + s as u32;
-                    s
-                };
-                load_witness_slot_as_built(witness, state, child_slot, digest)
-            };
-            collapse_single_child(depth, only_nib as u8, sibling_built)
-        }
-        _ => {
-            if let Some((_, fidx, fnode)) = first_updated.take() {
-                patches[fidx].new_ref = encode_built(fnode, scratch)?;
-            }
-            if patch_count == 0 {
-                return Ok(BuiltNode::Branch(EncodedRef::Digest(
-                    state.verified_digest(slot),
-                )));
-            }
-            Ok(emit_patched_branch(
-                entry,
-                payload_off,
-                &patches[..patch_count],
-                scratch,
-            ))
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn apply_to_inline<'a>(
-    witness: &'a [Bytes],
-    state: &mut ResolverState,
-    span: &'a [u8],
-    updates: &[Update],
-    depth: usize,
-    value_buf: &'a [u8],
-    scratch: &mut AlignedBuf,
-) -> alloy_rlp::Result<BuiltNode<'a>> {
-    match walk::parse_inline_node(span)? {
-        InlineNode::Leaf {
-            compact_path,
-            value,
-        } => apply_to_leaf(compact_path, value, updates, depth, value_buf, scratch),
-        InlineNode::Extension {
-            compact_path,
-            child,
-        } => apply_to_extension(
-            witness,
-            state,
-            ExtNode {
-                path: walk::decode_compact_path(compact_path),
-                child: ExtChildSource::InlineSpan(child),
-            },
-            updates,
-            depth,
-            value_buf,
-            scratch,
-        ),
-        InlineNode::Branch { children } => {
-            if depth >= 64 {
-                return Err(alloy_rlp::Error::UnexpectedLength);
-            }
-            let mut untouched_mask = 0u16;
-            for (nib, child) in children.iter().enumerate() {
-                if !matches!(child, InlineChild::Empty) {
-                    untouched_mask |= 1u16 << nib;
-                }
-            }
-            let mut slots = [EncodedRef::Empty; 16];
-            let mut encoded_mask = 0u16;
-            let mut updated_non_empty = 0usize;
-            let mut first_updated: Option<(u8, BuiltNode<'a>)> = None;
-
-            let mut i = 0usize;
-            while i < updates.len() {
-                let nib = walk::key_nibble(&updates[i].key, depth) as usize;
-                let start = i;
-                i += 1;
-                while i < updates.len() && walk::key_nibble(&updates[i].key, depth) as usize == nib
-                {
-                    i += 1;
-                }
-                let sub = &updates[start..i];
-                untouched_mask &= !(1u16 << nib);
-                let child = match children[nib] {
-                    InlineChild::Empty => build_from_updates(sub, depth + 1, value_buf, scratch)?,
-                    InlineChild::Inline(s) => {
-                        apply_to_inline(witness, state, s, sub, depth + 1, value_buf, scratch)?
-                    }
-                };
-                if !matches!(child, BuiltNode::Empty) {
-                    updated_non_empty += 1;
-                    if updated_non_empty == 1 {
-                        first_updated = Some((nib as u8, child));
-                    } else {
-                        if let Some((fnib, fnode)) = first_updated.take() {
-                            slots[fnib as usize] = encode_built(fnode, scratch)?;
-                            encoded_mask |= 1u16 << fnib;
-                        }
-                        slots[nib] = encode_built(child, scratch)?;
-                        encoded_mask |= 1u16 << nib;
-                    }
-                }
-            }
-
-            let untouched_count = popcnt16(untouched_mask);
-            match untouched_count + updated_non_empty {
-                0 => Ok(BuiltNode::Empty),
-                1 => {
-                    if let Some((only_nib, only_node)) = first_updated {
-                        return collapse_single_child(depth, only_nib, only_node);
-                    }
-                    let only_nib = untouched_mask.trailing_zeros() as usize;
-                    let sibling_built = match children[only_nib] {
-                        InlineChild::Empty => unreachable!(),
-                        InlineChild::Inline(s) => load_inline_as_built(s)?,
-                    };
-                    collapse_single_child(depth, only_nib as u8, sibling_built)
-                }
-                _ => {
-                    if let Some((fnib, fnode)) = first_updated.take() {
-                        slots[fnib as usize] = encode_built(fnode, scratch)?;
-                        encoded_mask |= 1u16 << fnib;
-                    }
-                    let mut payload_len = 17usize;
-                    for nib in 0..16 {
-                        if (encoded_mask & (1u16 << nib)) != 0 {
-                            payload_len += slots[nib].encoded_len() - 1;
-                        } else if (untouched_mask & (1u16 << nib)) != 0 {
-                            if let InlineChild::Inline(s) = children[nib] {
-                                payload_len += s.len() - 1;
-                            }
-                        }
-                    }
-                    let mut pos = write_list_header(&mut scratch.bytes, payload_len);
-                    for nib in 0..16 {
-                        if (encoded_mask & (1u16 << nib)) != 0 {
-                            pos += write_encoded_ref(&mut scratch.bytes[pos..], slots[nib]);
-                        } else if (untouched_mask & (1u16 << nib)) != 0 {
-                            match children[nib] {
-                                InlineChild::Empty => {
-                                    scratch.bytes[pos] = EMPTY_STRING_CODE;
-                                    pos += 1;
-                                }
-                                InlineChild::Inline(s) => {
-                                    scratch.bytes[pos..pos + s.len()].copy_from_slice(s);
-                                    pos += s.len();
-                                }
-                            }
-                        } else {
-                            scratch.bytes[pos] = EMPTY_STRING_CODE;
-                            pos += 1;
-                        }
-                    }
-                    scratch.bytes[pos] = EMPTY_STRING_CODE;
-                    pos += 1;
-                    Ok(BuiltNode::Branch(finish_buf_ref(&scratch.bytes[..pos])))
-                }
-            }
-        }
     }
 }
 
