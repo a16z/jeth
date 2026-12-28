@@ -20,7 +20,10 @@ mod xbigint;
 
 use arithmetic::{add4, lt_n, lt_p, mul_wide, reduce, sub_mod, N_COMPLEMENT, P_COMPLEMENT};
 pub use arithmetic::{N, ONE, P, U256, ZERO};
-pub use batch::{verify_batch, BatchItem};
+pub use batch::{
+    check_non_residue, check_recovery_range, verify_batch, verify_checked_batch, BatchItem,
+    VerifiedBatchItem,
+};
 use core::mem::MaybeUninit;
 use curve::{Affine, Ctx};
 pub use sec1::{recover_sec1, verify_sec1};

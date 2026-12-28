@@ -348,6 +348,55 @@ pub trait Field:
     }
 
     fn mul_by_base_prime_field(&self, elem: &Self::BasePrimeField) -> Self;
+
+    #[doc(hidden)]
+    const IS_BLS12_381_FQ_SW: bool = false;
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn is_bls12_381_neg_one(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn add_by_ref(&self, other: &Self) -> Self {
+        *self + other
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn sub_by_ref(&self, other: &Self) -> Self {
+        *self - other
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[doc(hidden)]
+    #[inline(always)]
+    fn bls12_381_fq2_mul(_a: (&Self, &Self), _b: (&Self, &Self)) -> Option<(Self, Self)> {
+        None
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[doc(hidden)]
+    #[inline(always)]
+    fn bls12_381_fq2_mul_assign(_a: (&mut Self, &mut Self), _b: (&Self, &Self)) -> bool {
+        false
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[doc(hidden)]
+    #[inline(always)]
+    fn bls12_381_fq2_square(_a: (&Self, &Self)) -> Option<(Self, Self)> {
+        None
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(feature = "jolt-bls12-381-inline")))]
+    #[doc(hidden)]
+    #[inline(always)]
+    fn bls12_381_fq2_square_in_place(_a: (&mut Self, &mut Self)) -> bool {
+        false
+    }
 }
 
 // Given a vector of field elements {v_i}, compute the vector {v_i^(-1)}

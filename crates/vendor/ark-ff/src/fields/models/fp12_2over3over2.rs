@@ -100,15 +100,16 @@ impl<P: Fp12Config> Fp12<P> {
         aa.mul_by_01(c0, c1);
         let mut bb = self.c1;
         bb.mul_by_1(c4);
-        let mut o = *c1;
-        o.add_assign(c4);
+        let o = c1 + c4;
         self.c1.add_assign(&self.c0);
         self.c1.mul_by_01(c0, &o);
         self.c1.sub_assign(&aa);
         self.c1.sub_assign(&bb);
-        self.c0 = bb;
-        P::mul_fp6_by_nonresidue_in_place(&mut self.c0);
-        self.c0.add_assign(&aa);
+        self.c0.c0 = bb.c2;
+        P::Fp6Config::mul_fp2_by_nonresidue_in_place(&mut self.c0.c0);
+        self.c0.c0.add_assign(&aa.c0);
+        self.c0.c1 = &bb.c0 + &aa.c1;
+        self.c0.c2 = &bb.c1 + &aa.c2;
     }
 }
 
@@ -139,7 +140,7 @@ impl<P: Fp12Config> CyclotomicMultSubgroup for Fp12<P> {
         // - Robert Granger and Michael Scott
         //
         if characteristic_square_mod_6_is_one(Self::characteristic()) {
-            let fp2_nr = <P::Fp6Config as Fp6Config>::mul_fp2_by_nonresidue;
+            let mul_nr = <P::Fp6Config as Fp6Config>::mul_fp2_by_nonresidue_in_place;
 
             let r0 = &self.c0.c0;
             let r4 = &self.c0.c1;
@@ -149,19 +150,40 @@ impl<P: Fp12Config> CyclotomicMultSubgroup for Fp12<P> {
             let r5 = &self.c1.c2;
 
             // t0 + t1*y = (z0 + z1*y)^2 = a^2
-            let mut tmp = *r0 * r1;
-            let t0 = (*r0 + r1) * &(fp2_nr(*r1) + r0) - &tmp - &fp2_nr(tmp);
+            let mut tmp = r0 * r1;
             let t1 = tmp.double();
+            let mut nr = *r1;
+            mul_nr(&mut nr);
+            nr += r0;
+            let mut t0 = r0 + r1;
+            t0 *= &nr;
+            t0 -= &tmp;
+            mul_nr(&mut tmp);
+            t0 -= &tmp;
 
             // t2 + t3*y = (z2 + z3*y)^2 = b^2
-            tmp = *r2 * r3;
-            let t2 = (*r2 + r3) * &(fp2_nr(*r3) + r2) - &tmp - &fp2_nr(tmp);
+            tmp = r2 * r3;
             let t3 = tmp.double();
+            nr = *r3;
+            mul_nr(&mut nr);
+            nr += r2;
+            let mut t2 = r2 + r3;
+            t2 *= &nr;
+            t2 -= &tmp;
+            mul_nr(&mut tmp);
+            t2 -= &tmp;
 
             // t4 + t5*y = (z4 + z5*y)^2 = c^2
-            tmp = *r4 * r5;
-            let t4 = (*r4 + r5) * &(fp2_nr(*r5) + r4) - &tmp - &fp2_nr(tmp);
-            let t5 = tmp.double();
+            tmp = r4 * r5;
+            let mut t5 = tmp.double();
+            nr = *r5;
+            mul_nr(&mut nr);
+            nr += r4;
+            let mut t4 = r4 + r5;
+            t4 *= &nr;
+            t4 -= &tmp;
+            mul_nr(&mut tmp);
+            t4 -= &tmp;
 
             let z0 = &mut self.c0.c0;
             let z4 = &mut self.c0.c1;
@@ -170,40 +192,37 @@ impl<P: Fp12Config> CyclotomicMultSubgroup for Fp12<P> {
             let z1 = &mut self.c1.c1;
             let z5 = &mut self.c1.c2;
 
-            // for A
-
             // z0 = 3 * t0 - 2 * z0
-            *z0 = t0 - &*z0;
+            z0.neg_in_place();
+            *z0 += &t0;
             z0.double_in_place();
             *z0 += &t0;
 
             // z1 = 3 * t1 + 2 * z1
-            *z1 = t1 + &*z1;
+            *z1 += &t1;
             z1.double_in_place();
             *z1 += &t1;
 
-            // for B
-
             // z2 = 3 * (xi * t5) + 2 * z2
-            tmp = fp2_nr(t5);
-            *z2 += tmp;
+            mul_nr(&mut t5);
+            *z2 += &t5;
             z2.double_in_place();
-            *z2 += &tmp;
+            *z2 += &t5;
 
             // z3 = 3 * t4 - 2 * z3
-            *z3 = t4 - &*z3;
+            z3.neg_in_place();
+            *z3 += &t4;
             z3.double_in_place();
             *z3 += &t4;
 
-            // for C
-
             // z4 = 3 * t2 - 2 * z4
-            *z4 = t2 - &*z4;
+            z4.neg_in_place();
+            *z4 += &t2;
             z4.double_in_place();
             *z4 += &t2;
 
             // z5 = 3 * t3 + 2 * z5
-            *z5 += t3;
+            *z5 += &t3;
             z5.double_in_place();
             *z5 += &t3;
             self

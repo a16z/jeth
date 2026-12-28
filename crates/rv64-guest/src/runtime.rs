@@ -54,6 +54,7 @@ extern "C" fn guest_main() -> ! {
     let recovered = recover_block(input.block, input.signers).expect("signatures");
     phase(3);
     let result = validate_recovered(recovered, input.witness).expect("state root and consensus");
+    crate::crypto::finish_secp_batch();
     #[cfg(feature = "xbigint")]
     crate::div_mulmod::assert_hints_exhausted();
     // SAFETY: the host reserves space for the output.

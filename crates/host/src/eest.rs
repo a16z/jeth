@@ -942,6 +942,13 @@ fn write_block_dir(
     library_manifest: Option<&str>,
 ) -> Result<PathBuf> {
     let raw_witness = &converted.witness;
+    let secp_hints = jeth_core::container::secp_hints::compute_for_block(
+        &converted.block,
+        &converted.signers,
+        raw_witness,
+        &ChainSpec::osaka_from_genesis(),
+    )
+    .context("computing secp256k1 hints")?;
     let div_hints = jeth_core::advice::div_hints::compute_for_block(
         &converted.block,
         &converted.signers,
@@ -965,6 +972,7 @@ fn write_block_dir(
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
         jeth_core::container::BlockHints {
             kzg_witnesses: &[],
+            secp_hints: Some(&secp_hints),
             div_hints: &div_hints,
         },
     )

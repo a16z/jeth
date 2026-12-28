@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 use alloy_primitives::Bytes;
 use core::fmt;
 
+pub use crate::recover::hints as secp_hints;
+
 pub const MAGIC: u32 = u32::from_le_bytes(*b"JEF1");
 pub const VERSION: u16 = 1;
 pub const FLAGS: u16 = 0;
@@ -20,10 +22,16 @@ pub const FLAG_TRIE_INDEX: u16 = 1 << 0;
 /// Bit 8 signals a trailing 8-aligned KZG pairing residue witness section
 /// (`u64 count`, then per-call `u64 available` and optional `72 × u64` LE root).
 pub const FLAG_KZG_WITNESSES: u16 = 1 << 8;
+/// Bit 9 signals a trailing 8-aligned secp256k1 hint section immediately after
+/// `FLAG_KZG_WITNESSES`: `u64 tx_count`, `tx_count × [u64; 4]` LE `R.y`,
+/// `u64 ecrecover_count`, then `ecrecover_count` tagged records (`u64 tag`:
+/// `0 = NonResidue([u64; 4])`, `1 = Infinity([u64; 4])`, `2 = Valid([u64; 4] × 3)`).
+pub const FLAG_SECP_HINTS: u16 = 1 << 9;
 /// Bit 10 signals a trailing 8-aligned EVM division-family hint section
-/// (flat `u64 word_count` + LE `u64` words, or bit-63 repeat-segment form).
+/// immediately after `FLAG_SECP_HINTS` (flat `u64 word_count` + LE `u64` words,
+/// or bit-63 repeat-segment form).
 pub const FLAG_DIV_HINTS: u16 = 1 << 10;
-const KNOWN_FLAGS: u16 = FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_DIV_HINTS;
+const KNOWN_FLAGS: u16 = FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_SECP_HINTS | FLAG_DIV_HINTS;
 pub const SIGNER_SIZE: usize = 72;
 
 // The fields named by the format occupy 36 bytes. Four trailing reserved bytes
@@ -349,6 +357,11 @@ impl<'a> ContainerReader<'a> {
         } else {
             crate::advice::kzg_witnesses::WitnessSection::default()
         };
+        let secp_hints = if flags & FLAG_SECP_HINTS != 0 {
+            reader.read_secp_hints(signer_count)?
+        } else {
+            crate::recover::hints::SecpHints::default()
+        };
         let div_hints = if flags & FLAG_DIV_HINTS != 0 {
             reader.read_div_hints()?
         } else {
@@ -364,6 +377,7 @@ impl<'a> ContainerReader<'a> {
             crate::zeth_trie::clear_trie_index(fp);
         }
         crate::advice::kzg_witnesses::load_section(kzg_witnesses);
+        crate::recover::hints::load_section(secp_hints);
         crate::advice::div_hints::load_section(div_hints);
 
         Ok(ContainerView {
@@ -599,9 +613,74 @@ impl<'a> ContainerReader<'a> {
         Ok(crate::advice::kzg_witnesses::WitnessSection { available, roots })
     }
 
+    fn read_u256_limbs(&mut self) -> Result<[u64; 4], ContainerError> {
+        Ok([
+            self.read_u64()?,
+            self.read_u64()?,
+            self.read_u64()?,
+            self.read_u64()?,
+        ])
+    }
+
+    fn read_secp_hints(
+        &mut self,
+        signer_count: usize,
+    ) -> Result<crate::recover::hints::SecpHints, ContainerError> {
+        use crate::recover::hints::{
+            EcrecoverHint, SecpHints, TAG_INFINITY, TAG_NON_RESIDUE, TAG_VALID,
+        };
+
+        if !(self.bytes.as_ptr() as usize + self.cursor).is_multiple_of(8) {
+            return Err(ContainerError::Misaligned);
+        }
+        let tx_count =
+            usize::try_from(self.read_u64()?).map_err(|_| ContainerError::InvalidCount)?;
+        if tx_count != signer_count {
+            return Err(ContainerError::InvalidCount);
+        }
+        let tx_bytes = tx_count
+            .checked_mul(32)
+            .ok_or(ContainerError::InvalidLength)?;
+        if tx_bytes > self.bytes.len() - self.cursor {
+            return Err(ContainerError::Truncated);
+        }
+        let mut tx_r_y = Vec::with_capacity(tx_count);
+        for _ in 0..tx_count {
+            tx_r_y.push(self.read_u256_limbs()?);
+        }
+
+        let ec_count =
+            usize::try_from(self.read_u64()?).map_err(|_| ContainerError::InvalidCount)?;
+        let min_ec_bytes = ec_count
+            .checked_mul(40)
+            .ok_or(ContainerError::InvalidCount)?;
+        if min_ec_bytes > self.bytes.len() - self.cursor {
+            return Err(ContainerError::Truncated);
+        }
+        let mut ecrecover = Vec::with_capacity(ec_count);
+        for _ in 0..ec_count {
+            let hint = match self.read_u64()? {
+                TAG_NON_RESIDUE => EcrecoverHint::NonResidue(self.read_u256_limbs()?),
+                TAG_INFINITY => EcrecoverHint::Infinity(self.read_u256_limbs()?),
+                TAG_VALID => EcrecoverHint::Valid {
+                    r_y: self.read_u256_limbs()?,
+                    q_x: self.read_u256_limbs()?,
+                    q_y: self.read_u256_limbs()?,
+                },
+                _ => return Err(ContainerError::InvalidFlags),
+            };
+            ecrecover.push(hint);
+        }
+
+        Ok(SecpHints { tx_r_y, ecrecover })
+    }
+
     fn read_div_hints(&mut self) -> Result<crate::advice::div_hints::HintSection, ContainerError> {
         use crate::advice::div_hints::{HintSection, HintSegment, SEGMENT_MODE_BIT};
 
+        if !(self.bytes.as_ptr() as usize + self.cursor).is_multiple_of(8) {
+            return Err(ContainerError::Misaligned);
+        }
         let header = self.read_u64()?;
         if header & SEGMENT_MODE_BIT == 0 {
             let word_count = usize::try_from(header).map_err(|_| ContainerError::InvalidCount)?;
@@ -774,10 +853,12 @@ pub(crate) fn validate_trie_index(
     Ok(())
 }
 
+/// Optional hint sections appended after the JEF trie index.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlockHints<'a> {
     pub kzg_witnesses: &'a [crate::advice::KzgWitness],
+    pub secp_hints: Option<&'a crate::recover::hints::SecpHints>,
     pub div_hints: &'a [u64],
 }
 
@@ -790,6 +871,7 @@ pub(crate) struct ContainerSections<'a> {
     pub(crate) headers: &'a [Bytes],
     pub(crate) trie_index: Option<&'a TrieIndex>,
     pub(crate) kzg_witnesses: &'a [crate::advice::KzgWitness],
+    pub(crate) secp_hints: Option<&'a crate::recover::hints::SecpHints>,
     pub(crate) div_hints: &'a [u64],
 }
 
@@ -831,6 +913,7 @@ impl ContainerWriter {
             library_id_lo,
             BlockHints {
                 kzg_witnesses,
+                secp_hints: None,
                 div_hints: &[],
             },
         )
@@ -854,6 +937,7 @@ impl ContainerWriter {
                 headers: &witness.headers,
                 trie_index: Some(&index),
                 kzg_witnesses: hints.kzg_witnesses,
+                secp_hints: hints.secp_hints,
                 div_hints: hints.div_hints,
             },
             stream_start,
@@ -923,8 +1007,19 @@ pub(crate) fn write_container_body(
             }
         }
     }
+    if let Some(hints) = sections.secp_hints {
+        if hints.tx_r_y.len() != sections.signers.len() {
+            return Err(ContainerError::InvalidCount);
+        }
+        if !hints.is_empty() {
+            flags |= FLAG_SECP_HINTS;
+            align_body(&mut body);
+            write_secp_hints(&mut body, hints)?;
+        }
+    }
     if !sections.div_hints.is_empty() {
         flags |= FLAG_DIV_HINTS;
+        align_body(&mut body);
         write_div_hints(&mut body, sections.div_hints)?;
     }
 
@@ -945,6 +1040,54 @@ pub(crate) fn write_container_body(
     );
 
     self_align(body, stream_start, 0)
+}
+
+#[cfg(feature = "std")]
+fn write_u256_limbs(body: &mut Vec<u8>, limbs: &[u64; 4]) {
+    for &word in limbs {
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+#[cfg(feature = "std")]
+fn write_secp_hints(
+    body: &mut Vec<u8>,
+    hints: &crate::recover::hints::SecpHints,
+) -> Result<(), ContainerError> {
+    use crate::recover::hints::{EcrecoverHint, TAG_INFINITY, TAG_NON_RESIDUE, TAG_VALID};
+
+    body.extend_from_slice(
+        &u64::try_from(hints.tx_r_y.len())
+            .map_err(|_| ContainerError::TooLarge)?
+            .to_le_bytes(),
+    );
+    for r_y in &hints.tx_r_y {
+        write_u256_limbs(body, r_y);
+    }
+    body.extend_from_slice(
+        &u64::try_from(hints.ecrecover.len())
+            .map_err(|_| ContainerError::TooLarge)?
+            .to_le_bytes(),
+    );
+    for hint in &hints.ecrecover {
+        match hint {
+            EcrecoverHint::NonResidue(root_y) => {
+                body.extend_from_slice(&TAG_NON_RESIDUE.to_le_bytes());
+                write_u256_limbs(body, root_y);
+            }
+            EcrecoverHint::Infinity(r_y) => {
+                body.extend_from_slice(&TAG_INFINITY.to_le_bytes());
+                write_u256_limbs(body, r_y);
+            }
+            EcrecoverHint::Valid { r_y, q_x, q_y } => {
+                body.extend_from_slice(&TAG_VALID.to_le_bytes());
+                write_u256_limbs(body, r_y);
+                write_u256_limbs(body, q_x);
+                write_u256_limbs(body, q_y);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "std")]
@@ -1325,6 +1468,7 @@ mod tests {
                 headers: &headers,
                 trie_index: None,
                 kzg_witnesses: &[],
+                secp_hints: None,
                 div_hints: &[],
             },
             stream_start,
@@ -1583,6 +1727,7 @@ mod tests {
                 headers: parent_headers,
                 trie_index: index,
                 kzg_witnesses: &[],
+                secp_hints: None,
                 div_hints: &[],
             })
         };
@@ -1860,6 +2005,7 @@ mod tests {
             headers: core::slice::from_ref(&parent_rlp),
             trie_index: Some(&alias_index),
             kzg_witnesses: &[],
+            secp_hints: None,
             div_hints: &[],
         });
 
@@ -1957,17 +2103,193 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_div_hints_and_rejects_malformed() {
-        let flat_hints = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 42, 99];
+    fn round_trip_secp_hints_alignment_truncation_and_malformed() {
+        use crate::recover::hints::{self, EcrecoverHint, SecpHints};
+
+        let signers = [
+            crate::UncompressedPublicKey([4; 65]),
+            crate::UncompressedPublicKey([5; 65]),
+        ];
+        let hints = SecpHints {
+            tx_r_y: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
+            ecrecover: vec![
+                EcrecoverHint::NonResidue([10, 11, 12, 13]),
+                EcrecoverHint::Infinity([20, 21, 22, 23]),
+                EcrecoverHint::Valid {
+                    r_y: [30, 31, 32, 33],
+                    q_x: [40, 41, 42, 43],
+                    q_y: [50, 51, 52, 53],
+                },
+            ],
+        };
         let kzg = [crate::advice::KzgWitness::absent()];
+
+        for offset in 0..8usize {
+            let stream_start = 0x1000 + offset as u64;
+            let encoded = ContainerWriter::write_with_hints(
+                &[0xc0, 0x01, 0x02],
+                &signers,
+                &crate::ExecutionWitness::default(),
+                stream_start,
+                0,
+                BlockHints {
+                    kzg_witnesses: &kzg,
+                    secp_hints: Some(&hints),
+                    div_hints: &[],
+                },
+            )
+            .unwrap();
+            let pad = encoded[0] as usize;
+            let flags = u16::from_le_bytes([
+                encoded[1 + pad + FLAGS_OFFSET],
+                encoded[1 + pad + FLAGS_OFFSET + 1],
+            ]);
+            assert_eq!(
+                flags,
+                FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_SECP_HINTS
+            );
+
+            let wrapped = postcard::to_stdvec(&encoded).unwrap();
+            // Place `wrapped` at a host address congruent to `stream_start (mod 8)`.
+            let mut aligned = vec![0u64; (wrapped.len() + 16).div_ceil(8)];
+            // SAFETY: `aligned` is an owned Vec<u64> reinterpreted as mutable bytes.
+            let raw = unsafe {
+                core::slice::from_raw_parts_mut(
+                    aligned.as_mut_ptr().cast::<u8>(),
+                    aligned.len() * 8,
+                )
+            };
+            raw[offset..offset + wrapped.len()].copy_from_slice(&wrapped);
+            let borrowed: &[u8] =
+                postcard::from_bytes(&raw[offset..offset + wrapped.len()]).unwrap();
+            let view = ContainerReader::read(borrowed).unwrap();
+            assert_eq!(view.signers.len(), 2);
+            assert_eq!(hints::take_tx_r_y(2), Some(hints.tx_r_y.clone()));
+            assert_eq!(hints::next_ecrecover(), Some(hints.ecrecover[0]));
+            assert_eq!(hints::next_ecrecover(), Some(hints.ecrecover[1]));
+            assert_eq!(hints::next_ecrecover(), Some(hints.ecrecover[2]));
+            assert_eq!(hints::next_ecrecover(), None);
+            assert!(hints::is_exhausted());
+        }
+
         let encoded = ContainerWriter::write_with_hints(
             &[0xc0],
-            &[],
+            &signers,
+            &crate::ExecutionWitness::default(),
+            0x1000,
+            0,
+            BlockHints {
+                kzg_witnesses: &[],
+                secp_hints: Some(&hints),
+                div_hints: &[],
+            },
+        )
+        .unwrap();
+        let wrapped = postcard::to_stdvec(&encoded).unwrap();
+        let borrowed: &[u8] = postcard::from_bytes(&wrapped).unwrap();
+        ContainerReader::read(borrowed).unwrap();
+
+        let plain =
+            ContainerWriter::write(&[0xc0], &[], &crate::ExecutionWitness::default(), 0x1000, 0)
+                .unwrap();
+        let plain_wrapped = postcard::to_stdvec(&plain).unwrap();
+        let plain_borrowed: &[u8] = postcard::from_bytes(&plain_wrapped).unwrap();
+        ContainerReader::read(plain_borrowed).unwrap();
+        assert_eq!(hints::take_tx_r_y(0), Some(Vec::new()));
+        assert_eq!(hints::next_ecrecover(), None);
+        assert!(hints::is_exhausted());
+
+        let wrong_count = SecpHints {
+            tx_r_y: vec![[1, 2, 3, 4]],
+            ecrecover: Vec::new(),
+        };
+        assert_eq!(
+            ContainerWriter::write_with_hints(
+                &[0xc0],
+                &signers,
+                &crate::ExecutionWitness::default(),
+                0x1000,
+                0,
+                BlockHints {
+                    kzg_witnesses: &[],
+                    secp_hints: Some(&wrong_count),
+                    div_hints: &[],
+                },
+            )
+            .err(),
+            Some(ContainerError::InvalidCount)
+        );
+
+        let start = wrapped.len() - encoded.len();
+        let header_start = start + 1 + wrapped[start] as usize;
+        // Section length: 8 (tx_count) + 2*32 + 8 (ec_count) + 40 (NR) + 40 (Inf) + 104 (Valid) = 264.
+        let secp_start = wrapped.len() - 264;
+        assert_eq!(&wrapped[secp_start..secp_start + 8], &2u64.to_le_bytes());
+
+        for cut in [4usize, 8, 40, 76, 84, 120, 160, 260] {
+            let mut trunc = wrapped[..secp_start + cut].to_vec();
+            let new_total = (trunc.len() - header_start) as u32;
+            trunc[header_start + TOTAL_LEN_OFFSET..header_start + TOTAL_LEN_OFFSET + 4]
+                .copy_from_slice(&new_total.to_le_bytes());
+            assert_eq!(
+                ContainerReader::read(&trunc[start..]).err(),
+                Some(ContainerError::Truncated),
+                "cut={cut}"
+            );
+        }
+
+        let first_tag = secp_start + 8 + 64 + 8;
+        for bad_tag in [3u64, u64::MAX] {
+            let mut mutated = wrapped.clone();
+            mutated[first_tag..first_tag + 8].copy_from_slice(&bad_tag.to_le_bytes());
+            assert_eq!(
+                ContainerReader::read(&mutated[start..]).err(),
+                Some(ContainerError::InvalidFlags),
+                "bad_tag={bad_tag}"
+            );
+        }
+
+        let mut bad_tx_count = wrapped.clone();
+        bad_tx_count[secp_start..secp_start + 8].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(
+            ContainerReader::read(&bad_tx_count[start..]).err(),
+            Some(ContainerError::InvalidCount)
+        );
+
+        let mut bad_flag = wrapped.clone();
+        let cur_flags = u16::from_le_bytes([
+            bad_flag[header_start + FLAGS_OFFSET],
+            bad_flag[header_start + FLAGS_OFFSET + 1],
+        ]);
+        let next_flags = cur_flags | (1 << 11);
+        bad_flag[header_start + FLAGS_OFFSET..header_start + FLAGS_OFFSET + 2]
+            .copy_from_slice(&next_flags.to_le_bytes());
+        assert_eq!(
+            ContainerReader::read(&bad_flag[start..]).err(),
+            Some(ContainerError::InvalidFlags)
+        );
+    }
+
+    #[test]
+    fn round_trip_div_hints_and_rejects_malformed() {
+        use crate::recover::hints::{self, EcrecoverHint, SecpHints};
+
+        let flat_hints = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 42, 99];
+        let kzg = [crate::advice::KzgWitness::absent()];
+        let signers = [crate::UncompressedPublicKey([7; 65])];
+        let secp = SecpHints {
+            tx_r_y: vec![[1, 2, 3, 4]],
+            ecrecover: vec![EcrecoverHint::Infinity([9, 8, 7, 6])],
+        };
+        let encoded = ContainerWriter::write_with_hints(
+            &[0xc0],
+            &signers,
             &crate::ExecutionWitness::default(),
             0x1000,
             0,
             BlockHints {
                 kzg_witnesses: &kzg,
+                secp_hints: Some(&secp),
                 div_hints: &flat_hints,
             },
         )
@@ -1977,11 +2299,17 @@ mod tests {
             encoded[1 + pad + FLAGS_OFFSET],
             encoded[1 + pad + FLAGS_OFFSET + 1],
         ]);
-        assert_eq!(flags, FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_DIV_HINTS);
+        assert_eq!(
+            flags,
+            FLAG_TRIE_INDEX | FLAG_KZG_WITNESSES | FLAG_SECP_HINTS | FLAG_DIV_HINTS
+        );
         let wrapped = postcard::to_stdvec(&encoded).unwrap();
         let borrowed: &[u8] = postcard::from_bytes(&wrapped).unwrap();
         ContainerReader::read(borrowed).unwrap();
         assert_eq!(crate::advice::kzg_witnesses::next(), Some(kzg[0]));
+        assert_eq!(hints::take_tx_r_y(1), Some(secp.tx_r_y.clone()));
+        assert_eq!(hints::next_ecrecover(), Some(secp.ecrecover[0]));
+        assert!(hints::is_exhausted());
         assert_eq!(crate::advice::div_hints::pop_words::<4>(), flat_hints);
         crate::advice::div_hints::assert_exhausted();
 
@@ -2009,6 +2337,7 @@ mod tests {
             0,
             BlockHints {
                 kzg_witnesses: &[],
+                secp_hints: None,
                 div_hints: &periodic,
             },
         )
@@ -2024,7 +2353,7 @@ mod tests {
         assert_eq!(popped, periodic);
         crate::advice::div_hints::assert_exhausted();
 
-        for bad_flag in [1u16 << 9, 1u16 << 11] {
+        for bad_flag in [1u16 << 11, 1u16 << 15] {
             let mut bad = wrapped.clone();
             let start = bad.len() - encoded.len();
             let header_start = start + 1 + bad[start] as usize;

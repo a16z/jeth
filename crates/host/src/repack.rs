@@ -17,6 +17,13 @@ pub fn run(dir: &str, library_manifest: &str) -> Result<()> {
     let kzg_witnesses =
         jeth_core::advice::kzg_witnesses::compute_for_block(&block, &signers, &witness)
             .context("computing KZG pairing witnesses")?;
+    let secp_hints = jeth_core::container::secp_hints::compute_for_block(
+        &block,
+        &signers,
+        &witness,
+        &jeth_core::ChainSpec::mainnet(),
+    )
+    .context("computing secp256k1 hints")?;
     let div_hints =
         jeth_core::advice::div_hints::compute_for_block(&block, &signers, &witness, &mainnet)
             .context("computing division hints")?;
@@ -29,6 +36,7 @@ pub fn run(dir: &str, library_manifest: &str) -> Result<()> {
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
         jeth_core::container::BlockHints {
             kzg_witnesses: &kzg_witnesses,
+            secp_hints: Some(&secp_hints),
             div_hints: &div_hints,
         },
     )
