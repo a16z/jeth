@@ -11,8 +11,7 @@ use super::{arithmetic, bitwise, i256, Instruction, InstructionTable};
 use crate::{
     interpreter::HostGuard,
     interpreter_types::{
-        InputsTr, InterpreterTypes, Jumps, LegacyBytecode, LoopControl, MemoryTr, ReturnData,
-        StackTr,
+        InputsTr, InterpreterTypes, Jumps, LegacyBytecode, MemoryTr, ReturnData, StackTr,
     },
     CallInput, Host, InstructionContext, InstructionResult, Interpreter, Ip,
 };
@@ -2819,11 +2818,13 @@ unsafe fn read_calldata_shared_generic<M: MemoryTr>(
     offset: usize,
     dst: *mut U256,
 ) {
-    let slice = memory.global_slice(range);
-    let len = slice.len();
+    let len = range.len();
     if offset >= len {
         write_u64_word(dst, 0);
-    } else if len - offset >= 32 {
+        return;
+    }
+    let slice = memory.global_slice(range);
+    if len - offset >= 32 {
         crate::interpreter::words::read_u256_be_into(&slice, offset, dst);
     } else {
         crate::interpreter::words::read_u256_be_partial_into(&slice, offset, dst);
@@ -3749,6 +3750,7 @@ mod tests {
         instructions::instruction_table,
         interpreter::{EthInterpreter, ExtBytecode, InputsImpl, SharedMemory},
         interpreter_action::{FrameInput, InterpreterAction},
+        interpreter_types::LoopControl,
         Gas,
     };
     use bytecode::Bytecode;
@@ -4280,6 +4282,28 @@ mod tests {
                 &table,
             );
         }
+        let empty_sentinel_inputs = InputsImpl {
+            input: CallInput::SharedBuffer(usize::MAX..usize::MAX),
+            ..InputsImpl::default()
+        };
+        let _ = assert_threaded_matches_step_full(
+            &[CALLDATALOAD, STOP],
+            &[U256::ZERO],
+            50_000,
+            SpecId::OSAKA,
+            empty_sentinel_inputs.clone(),
+            SharedMemory::new,
+            &table,
+        );
+        let _ = assert_threaded_matches_step_full(
+            &[PUSH1, 0, CALLDATALOAD, STOP],
+            &[],
+            50_000,
+            SpecId::OSAKA,
+            empty_sentinel_inputs,
+            SharedMemory::new,
+            &table,
+        );
     }
 
     #[test]

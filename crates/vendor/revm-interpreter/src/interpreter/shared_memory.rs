@@ -526,16 +526,18 @@ impl SharedMemory {
         offset: usize,
         dst: *mut U256,
     ) {
+        let len = range.len();
+        if offset >= len {
+            dst.write(U256::ZERO);
+            return;
+        }
         let buffer = self
             .buffer
             .as_ref()
             .expect("missing memory buffer")
             .borrow();
         let slice = &buffer[range];
-        let len = slice.len();
-        if offset >= len {
-            dst.write(U256::ZERO);
-        } else if len - offset >= 32 {
+        if len - offset >= 32 {
             super::words::read_u256_be_into(slice, offset, dst);
         } else {
             super::words::read_u256_be_partial_into(slice, offset, dst);
