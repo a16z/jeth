@@ -606,14 +606,10 @@ unsafe fn flush_stack_top<S: StackTr>(stack: &mut S, sp: *mut U256) {
 }
 
 /// Writes `*value` as a 32-byte big-endian word at `offset`.
-///
-/// # Safety
-///
-/// Caller must ensure `[offset, offset + 32)` is within `memory.size()`.
 #[inline(always)]
-unsafe fn store_u256_in_bounds<M: MemoryTr>(memory: &mut M, offset: usize, value: &U256) {
+fn store_u256_checked<M: MemoryTr>(memory: &mut M, offset: usize, value: &U256) {
     if let Some(mem_w) = M::memory_witness() {
-        mem_w.as_mut(memory).set_u256_ref_unchecked(offset, value);
+        mem_w.as_mut(memory).set_u256_ref_checked(offset, value);
     } else {
         memory.set_u256(offset, *value);
     }
@@ -1214,11 +1210,11 @@ fn op_push1_push1<W: InterpreterTypes, H: Host + ?Sized>(
                 )
             };
             if !unlikely(!fits) {
-                // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated;
-                // `*(ip + 3) == MSTORE` (not STOP), so `ip + 4` is in bounds.
+                // SAFETY: `ctx` is uniquely borrowed by `run_threaded`; `*(ip + 3) == MSTORE`
+                // (not STOP), so `ip + 4` is in bounds.
                 let next_ip = unsafe {
                     let val = U256::from_limbs([*ip as u64, 0, 0, 0]);
-                    store_u256_in_bounds(&mut (*ctx).memory, offset, &val);
+                    store_u256_checked(&mut (*ctx).memory, offset, &val);
                     ip.add(4)
                 };
                 dispatch_next!(next_ip, ctx, tbl, sp, gas - COST, stack_base, stack_end);
@@ -1480,8 +1476,8 @@ fn op_push1_mload<W: InterpreterTypes, H: Host + ?Sized>(
             )
         };
         if !unlikely(!fits) {
-            // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated;
-            // `sp < stack_end` and `*(ip + 1) == MLOAD` (not STOP).
+            // SAFETY: `ctx` is uniquely borrowed by `run_threaded`; `sp < stack_end`
+            // and `*(ip + 1) == MLOAD` (not STOP), so `ip + 2` is in bounds.
             let (next_ip, new_sp) = unsafe {
                 let val = (*ctx).memory.get_u256(offset);
                 sp.write(val);
@@ -1517,11 +1513,11 @@ fn op_push1_mstore<W: InterpreterTypes, H: Host + ?Sized>(
             )
         };
         if !unlikely(!fits) {
-            // SAFETY: `sp > stack_base`, `memory_fits_word` guarantees `[offset, offset + 32)`
-            // is allocated, and `*(ip + 1) == MSTORE` (not STOP).
+            // SAFETY: `sp > stack_base`, `ctx` is uniquely borrowed by `run_threaded`,
+            // and `*(ip + 1) == MSTORE` (not STOP), so `ip + 2` is in bounds.
             let (next_ip, new_sp) = unsafe {
                 let new_sp = sp.sub(1);
-                store_u256_in_bounds(&mut (*ctx).memory, offset, &*new_sp);
+                store_u256_checked(&mut (*ctx).memory, offset, &*new_sp);
                 (ip.add(2), new_sp)
             };
             dispatch_next!(next_ip, ctx, tbl, new_sp, gas - COST, stack_base, stack_end);
@@ -2824,10 +2820,17 @@ unsafe fn read_calldata_shared_generic<M: MemoryTr>(
         return;
     }
     let slice = memory.global_slice(range);
+    let bytes: &[u8] = &slice;
+    assert_eq!(
+        bytes.len(),
+        len,
+        "MemoryTr::global_slice returned {} bytes for a {len}-byte range",
+        bytes.len()
+    );
     if len - offset >= 32 {
-        crate::interpreter::words::read_u256_be_into(&slice, offset, dst);
+        crate::interpreter::words::read_u256_be_into(bytes, offset, dst);
     } else {
-        crate::interpreter::words::read_u256_be_partial_into(&slice, offset, dst);
+        crate::interpreter::words::read_u256_be_partial_into(bytes, offset, dst);
     }
 }
 
@@ -3050,7 +3053,7 @@ fn op_mload<W: InterpreterTypes, H: Host + ?Sized>(
             ip, ctx, tbl, sp, gas, stack_base, stack_end
         ));
     }
-    // SAFETY: `memory_fits_word` guarantees `[offset, offset + 32)` is allocated; `top_ptr` is valid.
+    // SAFETY: `ctx` is uniquely borrowed by `run_threaded`; `top_ptr` is valid.
     unsafe {
         let val = (*ctx).memory.get_u256(offset);
         top_ptr.write(val);
@@ -3120,9 +3123,9 @@ fn op_mstore<W: InterpreterTypes, H: Host + ?Sized>(
             ip, ctx, tbl, sp, gas, stack_base, stack_end
         ));
     }
-    // SAFETY: `new_sp` points at the value word and `[offset, offset + 32)` is allocated.
+    // SAFETY: `new_sp` points at the value word; `ctx` is uniquely borrowed by `run_threaded`.
     unsafe {
-        store_u256_in_bounds(&mut (*ctx).memory, offset, &*new_sp);
+        store_u256_checked(&mut (*ctx).memory, offset, &*new_sp);
     }
     dispatch_next!(ip, ctx, tbl, new_sp, gas, stack_base, stack_end)
 }
@@ -3151,7 +3154,7 @@ fn op_mstore_resize_cold<W: InterpreterTypes, H: Host + ?Sized>(
         if !interp.resize_memory(host.gas_params(), offset, 32) {
             return halt_return!();
         }
-        store_u256_in_bounds(&mut interp.memory, offset, &val);
+        store_u256_checked(&mut interp.memory, offset, &val);
         (new_sp, interp.gas.remaining())
     };
     dispatch_next!(ip, ctx, tbl, new_sp, new_gas, stack_base, stack_end)
@@ -4987,6 +4990,253 @@ mod tests {
         );
         assert_eq!(interp.stack.data(), &[U256::from(42)]);
         assert_eq!(interp.gas.remaining(), 91);
+    }
+
+    #[test]
+    fn threaded_mstore_rejects_inconsistent_memory_gas_counter() {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let val = U256::from(42);
+        let sentinel = U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+            (i as u8).wrapping_mul(7).wrapping_add(0xa5)
+        }));
+        let sentinel_bytes = sentinel.to_be_bytes::<32>();
+
+        for (code, init_stack) in [
+            (&[MSTORE, STOP][..], &[val, U256::ZERO][..]),
+            (&[PUSH1, 0, MSTORE, STOP][..], &[val][..]),
+            (&[PUSH1, 42, PUSH1, 0, MSTORE, STOP][..], &[][..]),
+        ] {
+            let mut interp = Interpreter::<EthInterpreter>::new(
+                SharedMemory::with_capacity(0),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                InputsImpl::default(),
+                false,
+                SpecId::OSAKA,
+                100_000,
+            );
+            for &v in init_stack {
+                assert!(interp.stack.push(v));
+            }
+            let _ = interp.gas.memory_mut().set_words_num(1, 3);
+            let mut host = DummyHost::new(SpecId::OSAKA);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_threaded(&mut interp, &table, &mut host);
+            }));
+            assert!(res.is_err(), "code={code:x?}");
+            assert_eq!(interp.memory.len(), 0, "code={code:x?}");
+        }
+
+        let mut interp = Interpreter::<EthInterpreter>::new(
+            SharedMemory::with_capacity(32),
+            ExtBytecode::new(Bytecode::new_raw(Bytes::from_static(&[MSTORE, STOP]))),
+            InputsImpl::default(),
+            false,
+            SpecId::OSAKA,
+            100_000,
+        );
+        interp.memory.resize(32);
+        interp.memory.set_u256(0, sentinel);
+        let _ = interp.gas.memory_mut().set_words_num(2, 6);
+        assert!(interp.stack.push(val));
+        assert!(interp.stack.push(U256::from(1)));
+        let mut host = DummyHost::new(SpecId::OSAKA);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_threaded(&mut interp, &table, &mut host);
+        }));
+        assert!(res.is_err());
+        assert_eq!(interp.memory.len(), 32);
+        assert_eq!(&*interp.memory.context_memory(), &sentinel_bytes);
+
+        let mut mem = SharedMemory::with_capacity(32);
+        mem.resize(32);
+        mem.set_u256(0, sentinel);
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mem.set_u256_ref_checked(usize::MAX, &val);
+        }));
+        assert!(overflow.is_err());
+        assert_eq!(&*mem.context_memory(), &sentinel_bytes);
+    }
+
+    #[test]
+    fn threaded_custom_memory_short_global_slice_panics_before_calldataload() {
+        use crate::interpreter::{HostPtr, ReturnDataImpl, RuntimeFlags};
+        use core::cell::{Ref, RefCell};
+        use core::ops::Range;
+
+        struct ShortSliceMemory {
+            inner: SharedMemory,
+            global_bytes: RefCell<Vec<u8>>,
+        }
+
+        impl ShortSliceMemory {
+            fn new(global_bytes: Vec<u8>) -> Self {
+                Self {
+                    inner: SharedMemory::new(),
+                    global_bytes: RefCell::new(global_bytes),
+                }
+            }
+        }
+
+        impl MemoryTr for ShortSliceMemory {
+            fn set_data(
+                &mut self,
+                memory_offset: usize,
+                data_offset: usize,
+                len: usize,
+                data: &[u8],
+            ) {
+                <SharedMemory as MemoryTr>::set_data(
+                    &mut self.inner,
+                    memory_offset,
+                    data_offset,
+                    len,
+                    data,
+                );
+            }
+            fn set_data_from_global(
+                &mut self,
+                memory_offset: usize,
+                data_offset: usize,
+                len: usize,
+                data_range: Range<usize>,
+            ) {
+                <SharedMemory as MemoryTr>::set_data_from_global(
+                    &mut self.inner,
+                    memory_offset,
+                    data_offset,
+                    len,
+                    data_range,
+                );
+            }
+            fn global_slice(&self, _range: Range<usize>) -> Ref<'_, [u8]> {
+                Ref::map(self.global_bytes.borrow(), Vec::as_slice)
+            }
+            fn local_memory_offset(&self) -> usize {
+                <SharedMemory as MemoryTr>::local_memory_offset(&self.inner)
+            }
+            fn set(&mut self, memory_offset: usize, data: &[u8]) {
+                <SharedMemory as MemoryTr>::set(&mut self.inner, memory_offset, data);
+            }
+            fn size(&self) -> usize {
+                <SharedMemory as MemoryTr>::size(&self.inner)
+            }
+            fn copy(&mut self, destination: usize, source: usize, len: usize) {
+                <SharedMemory as MemoryTr>::copy(&mut self.inner, destination, source, len);
+            }
+            fn slice(&self, range: Range<usize>) -> Ref<'_, [u8]> {
+                <SharedMemory as MemoryTr>::slice(&self.inner, range)
+            }
+            fn resize(&mut self, new_size: usize) -> bool {
+                <SharedMemory as MemoryTr>::resize(&mut self.inner, new_size)
+            }
+            #[cfg(feature = "memory_limit")]
+            fn limit_reached(&self, offset: usize, len: usize) -> bool {
+                <SharedMemory as MemoryTr>::limit_reached(&self.inner, offset, len)
+            }
+        }
+
+        struct CustomMemoryWire;
+
+        impl InterpreterTypes for CustomMemoryWire {
+            type Stack = crate::Stack;
+            type Memory = ShortSliceMemory;
+            type Bytecode = ExtBytecode;
+            type ReturnData = ReturnDataImpl;
+            type Input = InputsImpl;
+            type RuntimeFlag = RuntimeFlags;
+            type Extend = ();
+            type Output = InterpreterAction;
+        }
+
+        assert!(ShortSliceMemory::memory_witness().is_none());
+        let table = instruction_table::<CustomMemoryWire, DummyHost>();
+        let build = |code: &[u8], init_stack: &[U256], range: Range<usize>, backing: Vec<u8>| {
+            let mut interp = Interpreter::<CustomMemoryWire> {
+                bytecode: ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                gas: Gas::new(100),
+                stack: crate::Stack::new(),
+                return_data: ReturnDataImpl::default(),
+                memory: ShortSliceMemory::new(backing),
+                input: InputsImpl {
+                    input: CallInput::SharedBuffer(range),
+                    ..InputsImpl::default()
+                },
+                runtime_flag: RuntimeFlags {
+                    is_static: false,
+                    spec_id: SpecId::OSAKA,
+                },
+                extend: (),
+                #[cfg(feature = "push-jump-fusion")]
+                fuse_push_jumps: 0,
+                host: HostPtr::null(),
+            };
+            for &v in init_stack {
+                assert!(interp.stack.push(v));
+            }
+            interp
+        };
+
+        for (range, backing, offset) in [
+            (0..32, Vec::new(), 0u8),
+            (0..32, vec![0xaa; 31], 0u8),
+            (0..16, Vec::new(), 0u8),
+            (0..16, vec![0xbb; 8], 1u8),
+        ] {
+            for (code, init_stack) in [
+                (&[CALLDATALOAD, STOP][..], &[U256::from(offset)][..]),
+                (&[PUSH1, offset, CALLDATALOAD, STOP][..], &[][..]),
+            ] {
+                let mut interp = build(code, init_stack, range.clone(), backing.clone());
+                let mut host = DummyHost::new(SpecId::OSAKA);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_threaded(&mut interp, &table, &mut host);
+                }));
+                assert!(
+                    res.is_err(),
+                    "code={code:x?} range={range:?} backing_len={}",
+                    backing.len()
+                );
+                assert_eq!(interp.stack.data(), init_stack);
+            }
+        }
+
+        for (range, offset) in [(usize::MAX..usize::MAX, 0u8), (0..32, 32u8)] {
+            for (code, init_stack) in [
+                (&[CALLDATALOAD, STOP][..], &[U256::from(offset)][..]),
+                (&[PUSH1, offset, CALLDATALOAD, STOP][..], &[][..]),
+            ] {
+                let mut interp = build(code, init_stack, range.clone(), Vec::new());
+                run_threaded(&mut interp, &table, &mut DummyHost::new(SpecId::OSAKA));
+                assert_eq!(
+                    interp.take_next_action().instruction_result(),
+                    Some(InstructionResult::Stop)
+                );
+                assert_eq!(interp.stack.data(), &[U256::ZERO]);
+            }
+        }
+
+        let full_bytes: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_add(1));
+        let full_word = U256::from_be_bytes(full_bytes);
+        let mut partial_expected = [0u8; 32];
+        partial_expected[..3].copy_from_slice(&[0x22, 0x33, 0x44]);
+        let partial_word = U256::from_be_bytes(partial_expected);
+        for (range, backing, offset, expected) in [
+            (0..32, full_bytes.to_vec(), 0u8, full_word),
+            (0..4, vec![0x11, 0x22, 0x33, 0x44], 1u8, partial_word),
+        ] {
+            for (code, init_stack) in [
+                (&[CALLDATALOAD, STOP][..], &[U256::from(offset)][..]),
+                (&[PUSH1, offset, CALLDATALOAD, STOP][..], &[][..]),
+            ] {
+                let mut interp = build(code, init_stack, range.clone(), backing.clone());
+                run_threaded(&mut interp, &table, &mut DummyHost::new(SpecId::OSAKA));
+                assert_eq!(
+                    interp.take_next_action().instruction_result(),
+                    Some(InstructionResult::Stop)
+                );
+                assert_eq!(interp.stack.data(), &[expected]);
+            }
+        }
     }
 
     #[cfg(feature = "memory_limit")]

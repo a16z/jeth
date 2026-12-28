@@ -374,11 +374,8 @@ impl SharedMemory {
     }
 
     /// Writes `*value` as a 32-byte big-endian word at `offset` while holding
-    /// a live mutable borrow on the backing `RefCell`.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `offset.checked_add(32)` is within `self.len()`.
+    /// a live mutable borrow and checking `[my_checkpoint + offset, +32)`
+    /// against the backing vector's length.
     #[cfg(any(
         test,
         all(
@@ -389,21 +386,20 @@ impl SharedMemory {
         )
     ))]
     #[inline(always)]
-    pub(crate) unsafe fn set_u256_ref_unchecked(&mut self, offset: usize, value: &U256) {
+    pub(crate) fn set_u256_ref_checked(&mut self, offset: usize, value: &U256) {
         let mut buffer = self
             .buffer
             .as_ref()
             .expect("missing memory buffer")
             .borrow_mut();
-        debug_assert!(self
+        let start = self
             .my_checkpoint
             .checked_add(offset)
-            .and_then(|start| start.checked_add(32))
-            .is_some_and(|end| end <= buffer.len()));
-        super::words::write_u256_be_ptr(
-            buffer.as_mut_ptr().add(self.my_checkpoint + offset),
-            value,
-        );
+            .expect("memory offset overflow");
+        let end = start.checked_add(32).expect("memory word end overflow");
+        let dst = &mut buffer[start..end];
+        // SAFETY: `dst` is a checked 32-byte mutable slice inside `buffer`.
+        unsafe { super::words::write_u256_be_ptr(dst.as_mut_ptr(), value) };
     }
 
     /// Writes a single byte at `offset` while enforcing a live mutable borrow and
