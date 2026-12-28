@@ -1,7 +1,8 @@
 //! The guest's REVM and Alloy crypto provider. Every build checks KZG point
-//! evaluation in [`kzg`]. With the `xbigint` feature, secp256k1, P-256 and
-//! BN254 run on the Xbigint instructions; otherwise secp256k1 runs on
-//! libsecp256k1 and the rest on REVM's defaults.
+//! evaluation in [`kzg`] and runs the EIP-2537 BLS12-381 precompiles in
+//! [`bls12_381`]. With the `xbigint` feature, secp256k1, P-256 and BN254 run
+//! on the Xbigint instructions; otherwise secp256k1 runs on libsecp256k1 and
+//! the rest on REVM's defaults.
 
 #[cfg(target_arch = "riscv64")]
 use alloc::sync::Arc;
@@ -13,8 +14,12 @@ use alloy_consensus::crypto::{CryptoProvider, RecoveryError};
 use alloy_primitives::{keccak256, Address, B256};
 #[cfg(target_arch = "riscv64")]
 use revm_precompile::install_crypto;
-use revm_precompile::{Crypto, PrecompileHalt};
+use revm_precompile::{
+    bls12_381::{G1Point, G1PointScalar, G2Point, G2PointScalar},
+    Crypto, PrecompileHalt,
+};
 
+mod bls12_381;
 #[cfg(feature = "xbigint")]
 mod bn254;
 mod kzg;
@@ -98,6 +103,43 @@ impl Crypto for GuestCrypto {
         proof: &[u8; 48],
     ) -> Result<(), PrecompileHalt> {
         kzg::verify(z, y, commitment, proof)
+    }
+
+    fn bls12_381_g1_add(&self, a: G1Point, b: G1Point) -> Result<[u8; 96], PrecompileHalt> {
+        bls12_381::g1_add(a, b)
+    }
+
+    fn bls12_381_g1_msm(
+        &self,
+        pairs: &mut dyn Iterator<Item = Result<G1PointScalar, PrecompileHalt>>,
+    ) -> Result<[u8; 96], PrecompileHalt> {
+        bls12_381::g1_msm(pairs)
+    }
+
+    fn bls12_381_g2_add(&self, a: G2Point, b: G2Point) -> Result<[u8; 192], PrecompileHalt> {
+        bls12_381::g2_add(a, b)
+    }
+
+    fn bls12_381_g2_msm(
+        &self,
+        pairs: &mut dyn Iterator<Item = Result<G2PointScalar, PrecompileHalt>>,
+    ) -> Result<[u8; 192], PrecompileHalt> {
+        bls12_381::g2_msm(pairs)
+    }
+
+    fn bls12_381_pairing_check(
+        &self,
+        pairs: &[(G1Point, G2Point)],
+    ) -> Result<bool, PrecompileHalt> {
+        bls12_381::pairing_check(pairs)
+    }
+
+    fn bls12_381_fp_to_g1(&self, fp: &[u8; 48]) -> Result<[u8; 96], PrecompileHalt> {
+        bls12_381::map_fp_to_g1(fp)
+    }
+
+    fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], PrecompileHalt> {
+        bls12_381::map_fp2_to_g2(fp2)
     }
 }
 

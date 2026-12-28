@@ -38,6 +38,10 @@ pub(crate) mod jolt_bn254;
 #[cfg(all(target_arch = "riscv64", feature = "jolt-bls12-381-inline"))]
 pub(crate) mod jolt_bls12_381;
 
+#[cfg(not(feature = "jolt-bls12-381-inline"))]
+#[doc(hidden)]
+pub mod bls12_381_sw;
+
 pub use ark_std::UniformRand;
 
 mod to_field_vec;

@@ -14,16 +14,8 @@
 //! guest verifies it completely instead of running the full final
 //! exponentiation. Any invalid witness aborts the guest.
 
-#[cfg(target_arch = "riscv64")]
-use alloc::vec::Vec;
-
-use ark_bls12_381::{g1, Bls12_381, Fq, Fq12, Fq2, Fr, G1Affine, G1Projective};
-use ark_ec::{
-    bls12::G2Prepared,
-    pairing::{MillerLoopOutput, Pairing},
-    scalar_mul::glv::GLVConfig,
-    AffineRepr, CurveGroup, PrimeGroup,
-};
+use ark_bls12_381::{g1, Fq, Fq12, Fq2, Fr, G1Affine, G1Projective};
+use ark_ec::{scalar_mul::glv::GLVConfig, AffineRepr, CurveGroup, PrimeGroup};
 use ark_ff::{AdditiveGroup, BigInt, Field, One, PrimeField, Zero};
 use ark_serialize::CanonicalDeserialize;
 use jeth_core::advice::{
@@ -32,10 +24,17 @@ use jeth_core::advice::{
 };
 use revm_precompile::{primitives::OnceLock, PrecompileHalt};
 
-type Prepared = G2Prepared<ark_bls12_381::Config>;
+use super::bls12_381::{
+    msm::batch_normalize_g1,
+    pairing::{final_exponentiation, flush_line, fq12_square_in_place, push_line, Line014},
+    subgroup::{g1_double_in_place, is_in_g1_subgroup},
+};
 
+const ABS_X: u64 = 0xd201_0000_0001_0000;
 const COEFFICIENTS: usize = 68;
 const POINT_BYTES: usize = COEFFICIENTS * 3 * 2 * 6 * 8;
+const COEFF_WORDS: usize = 3 * 2 * 6;
+const POINT_WORDS: usize = POINT_BYTES / 8;
 
 // Decode the checked-in little-endian G2 line table at compile time so guest
 // loads are 8-byte aligned words without runtime G2 preparation.
@@ -67,9 +66,10 @@ const TABLE: usize = 1 << (W - 2);
 /// Digits for an unsigned 128-bit GLV half plus the top wNAF carry bit.
 const DIGITS: usize = 129;
 
-fn fixed_points() -> [Prepared; 2] {
+#[cfg(test)]
+fn fixed_points() -> [ark_ec::bls12::G2Prepared<ark_bls12_381::Config>; 2] {
     core::array::from_fn(|point| {
-        let mut offset = point * POINT_BYTES / 8;
+        let mut offset = point * POINT_WORDS;
         let mut field = || {
             let limbs = core::array::from_fn(|_| {
                 let limb = G2_DATA[offset];
@@ -86,11 +86,75 @@ fn fixed_points() -> [Prepared; 2] {
                 (a, b, c)
             })
             .collect();
-        Prepared {
+        ark_ec::bls12::G2Prepared {
             ell_coeffs,
             infinity: false,
         }
     })
+}
+
+#[inline(always)]
+fn read_g2_fq(off: usize) -> Fq {
+    Fq::new_unchecked(BigInt([
+        G2_DATA[off],
+        G2_DATA[off + 1],
+        G2_DATA[off + 2],
+        G2_DATA[off + 3],
+        G2_DATA[off + 4],
+        G2_DATA[off + 5],
+    ]))
+}
+
+#[inline]
+#[expect(
+    clippy::op_ref,
+    reason = "avoid 48-byte by-value Fq copies across RV64 field asm calls"
+)]
+fn read_g2_line(point: usize, idx: usize, p: &G1Affine) -> Line014 {
+    let base = point * POINT_WORDS + idx * COEFF_WORDS;
+    let c0 = Fq2::new(read_g2_fq(base), read_g2_fq(base + 6));
+    let c1 = Fq2::new(&read_g2_fq(base + 12) * &p.x, &read_g2_fq(base + 18) * &p.x);
+    let c2 = Fq2::new(&read_g2_fq(base + 24) * &p.y, &read_g2_fq(base + 30) * &p.y);
+    (c0, c1, c2)
+}
+
+/// Evaluates `e(lhs, -G2) * e(proof, [tau]G2)` directly from `G2_DATA` with
+/// fused 2-line sparse products (`mul_014_by_014` + `mul_by_01245`), matching
+/// `Bls12_381::multi_miller_loop` bit-for-bit without allocating line tables.
+fn kzg_multi_miller_loop(lhs: G1Affine, proof: G1Affine) -> Fq12 {
+    if lhs.infinity && proof.infinity {
+        return Fq12::ONE;
+    }
+    let mut f: Option<Fq12> = None;
+    let mut pending: Option<Line014> = None;
+    let mut idx = 0usize;
+
+    for bit in (0..63).rev() {
+        if let Some(acc) = f.as_mut() {
+            fq12_square_in_place(acc);
+        }
+        if !lhs.infinity {
+            push_line(&mut f, &mut pending, read_g2_line(0, idx, &lhs));
+        }
+        if !proof.infinity {
+            push_line(&mut f, &mut pending, read_g2_line(1, idx, &proof));
+        }
+        idx += 1;
+        if ((ABS_X >> bit) & 1) != 0 {
+            if !lhs.infinity {
+                push_line(&mut f, &mut pending, read_g2_line(0, idx, &lhs));
+            }
+            if !proof.infinity {
+                push_line(&mut f, &mut pending, read_g2_line(1, idx, &proof));
+            }
+            idx += 1;
+        }
+        flush_line(&mut f, &mut pending);
+    }
+
+    let mut out = f.unwrap_or(Fq12::ONE);
+    out.conjugate_in_place();
+    out
 }
 
 /// Precomputed affine odd multiples `[1, 3, …, 15]·G₁` and their endomorphism
@@ -136,7 +200,7 @@ fn verify_bool(z: &[u8; 32], y: &[u8; 32], commitment: &[u8; 48], proof: &[u8; 4
         return false;
     };
     let lhs = linear_combination(commitment, proof, z, y);
-    let f = Bls12_381::multi_miller_loop([lhs, proof], fixed_points()).0;
+    let f = kzg_multi_miller_loop(lhs, proof);
     check_pairing(&f, kzg_witnesses::next())
 }
 
@@ -146,13 +210,11 @@ fn verify_bool(z: &[u8; 32], y: &[u8; 32], commitment: &[u8; 48], proof: &[u8; 4
 /// forge a failed precompile on a valid KZG opening.
 fn check_pairing(f: &Fq12, supplied: Option<KzgWitness>) -> bool {
     let Some(witness) = supplied else {
-        return Bls12_381::final_exponentiation(MillerLoopOutput(*f))
-            .is_some_and(|out| out.0.is_one());
+        return final_exponentiation(*f).is_some_and(|out| out.is_one());
     };
     assert!(witness.available <= 1, "pairing witness flag");
     if witness.available == 0 {
-        return Bls12_381::final_exponentiation(MillerLoopOutput(*f))
-            .is_some_and(|out| out.0.is_one());
+        return final_exponentiation(*f).is_some_and(|out| out.is_one());
     }
     let mut canonical_limbs = true;
     let coefficients = witness.limbs.map(|words| {
@@ -169,75 +231,11 @@ fn check_pairing(f: &Fq12, supplied: Option<KzgWitness>) -> bool {
     true
 }
 
-/// `[|x|]·p` for `|x| = 0xd201_0000_0001_0000` (63 doublings, 5 mixed adds).
-fn mul_by_abs_x_affine(p: &G1Affine) -> G1Projective {
-    let mut acc = p.into_group();
-    acc.double_in_place();
-    acc += p;
-    for _ in 0..2 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..3 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..9 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..32 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..16 {
-        acc.double_in_place();
-    }
-    acc
-}
-
-/// `[|x|]·p` for `|x| = 0xd201_0000_0001_0000` (63 doublings, 5 adds).
-fn mul_by_abs_x_proj(p: G1Projective) -> G1Projective {
-    let mut acc = p;
-    acc.double_in_place();
-    acc += p;
-    for _ in 0..2 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..3 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..9 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..32 {
-        acc.double_in_place();
-    }
-    acc += p;
-    for _ in 0..16 {
-        acc.double_in_place();
-    }
-    acc
-}
-
 /// Compressed G1 deserialization with Scott's fast subgroup check
-/// (ePrint 2021/1130 §6): `[-|x|²]P == endomorphism(P)` and `[|x|]P != P`.
+/// (ePrint 2021/1130 §6): `[-|x|²]P == phi(P)`.
 fn read_g1(bytes: &[u8; 48]) -> Option<G1Affine> {
     let point = G1Affine::deserialize_compressed_unchecked(&bytes[..]).ok()?;
-    if point.infinity {
-        return Some(point);
-    }
-    let xp = mul_by_abs_x_affine(&point);
-    if xp.eq(&point) {
-        return None;
-    }
-    let neg_x2_p = -mul_by_abs_x_proj(xp);
-    neg_x2_p
-        .eq(&g1::Config::endomorphism_affine(&point))
-        .then_some(point)
+    is_in_g1_subgroup(&point).then_some(point)
 }
 
 /// Writes the signed width-`W` NAF of a GLV half `< 2^128` into `digits` (LSB first).
@@ -304,16 +302,22 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
     let (proof_odd, endo_proof_odd) = if has_proof {
         let p = proof.into_group();
         let twice = p.double();
-        let mut odd = [p; TABLE];
-        for i in 1..TABLE {
-            odd[i] = odd[i - 1] + twice;
+        let mut proj_odd = [G1Projective::zero(); TABLE - 1];
+        let mut cur = twice + proof;
+        proj_odd[0] = cur;
+        for slot in &mut proj_odd[1..] {
+            cur += twice;
+            *slot = cur;
         }
-        let endo = odd.map(|q| g1::Config::endomorphism(&q));
-        (Some(odd), Some(endo))
+        let norm = batch_normalize_g1(&proj_odd);
+        let base: [G1Affine; TABLE] =
+            core::array::from_fn(|i| if i == 0 { proof } else { norm[i - 1] });
+        let endo: [G1Affine; TABLE] =
+            core::array::from_fn(|i| g1::Config::endomorphism_affine(&base[i]));
+        (Some(base), Some(endo))
     } else {
         (None, None)
     };
-    let proof_endo_affine = has_proof.then(|| g1::Config::endomorphism_affine(&proof));
     let (gen_odd, endo_gen_odd) = if has_gen {
         let (base, endo) = g1_gen_tables();
         (Some(base), Some(endo))
@@ -324,19 +328,13 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
     let mut acc = G1Projective::zero();
     for i in (0..DIGITS).rev() {
         if !acc.is_zero() {
-            acc.double_in_place();
+            g1_double_in_place(&mut acc);
         }
         if let (Some(odd), Some(endo)) = (&proof_odd, &endo_proof_odd) {
             let digit = d_p0[i];
             if digit != 0 {
                 let idx = (digit.unsigned_abs() >> 1) as usize;
-                if idx == 0 {
-                    if digit > 0 {
-                        acc += proof;
-                    } else {
-                        acc -= proof;
-                    }
-                } else if digit > 0 {
+                if digit > 0 {
                     acc += odd[idx];
                 } else {
                     acc -= odd[idx];
@@ -345,15 +343,7 @@ fn linear_combination(commitment: G1Affine, proof: G1Affine, z: Fr, y: Fr) -> G1
             let digit = d_p1[i];
             if digit != 0 {
                 let idx = (digit.unsigned_abs() >> 1) as usize;
-                if idx == 0 {
-                    if let Some(ep) = proof_endo_affine {
-                        if digit > 0 {
-                            acc += ep;
-                        } else {
-                            acc -= ep;
-                        }
-                    }
-                } else if digit > 0 {
+                if digit > 0 {
                     acc += endo[idx];
                 } else {
                     acc -= endo[idx];
