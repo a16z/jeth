@@ -76,8 +76,26 @@ fn coordinate_and_scalar_boundaries() {
             assert_same(&invalid, false);
         }
     }
-    // A public key that would verify after reducing x must still be rejected.
+    // Non-canonical key coordinates must reject even when curve check and R.x mod n would match.
     assert_same(&encode(U256::ZERO, five, five, P + five, y), false);
+    let x_plus_p = P + five;
+    let r_unreduced = x_plus_p - N;
+    assert_same(
+        &encode(U256::ZERO, r_unreduced, r_unreduced, x_plus_p, y),
+        false,
+    );
+    let small_y_x =
+        encoded_integer("bcbb2914c79f045eaa6ecbbc612816b3be5d2d6796707d8125e9f851c18af015");
+    let small_y =
+        encoded_integer("000000001352bb4a0fa2ea4cceb9ab63dd684ade5a1127bcf300a698a7193bc2");
+    assert_same(
+        &encode(U256::ZERO, small_y_x, small_y_x, small_y_x, small_y),
+        true,
+    );
+    assert_same(
+        &encode(U256::ZERO, small_y_x, small_y_x, small_y_x, P + small_y),
+        false,
+    );
     assert_same(&encode(U256::ZERO, five, five, five, P), false);
     assert_same(
         &encode(U256::ZERO, five, five, U256::ZERO, U256::ZERO),
@@ -98,6 +116,8 @@ fn coordinate_and_scalar_boundaries() {
     let two = U256::from(2);
     assert_same(&encode(N - two, two, U256::ONE, gx, gy), false);
     assert_same(&encode(two, two, U256::ONE, gx, P - gy), false);
+    // Both scalars are 1, so G + (-G) cancels while leaving stale acc.x == gx == r.
+    assert_same(&encode(gx, gx, gx, gx, P - gy), false);
 
     // These valid signatures exercise Q = G and Q = -G, including G + Q = infinity.
     let r = gx;

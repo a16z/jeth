@@ -13,11 +13,9 @@ use core::mem::MaybeUninit;
 const BASE: u32 = 2;
 const ORDER: u32 = 3;
 
-/// Width of the precomputed generator wNAF table (`G_ODD` holds 64 odd multiples).
 const W_G: usize = 8;
 const G_TABLE: usize = 1 << (W_G - 2);
 const G_MAX_TERMS: usize = DIGITS.div_ceil(W_G);
-/// Width of the dynamic public-key wNAF table (8 odd multiples on the stack).
 const W_Q: usize = 5;
 const Q_TABLE: usize = 1 << (W_Q - 2);
 const Q_MAX_TERMS: usize = DIGITS.div_ceil(W_Q);

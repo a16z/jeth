@@ -17,7 +17,7 @@ fn le_words<const N: usize>(input: &str) -> [u64; N] {
 
 // keep: (a) EIP-152 spec vectors 4-7 covering rounds 0, 1, and 12 with both f flags.
 #[test]
-fn eip152_vectors_match_spec_and_revm() {
+fn eip152_vectors_match_spec() {
     let h = "48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b";
     let m = "6162630000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
     let h_init: [u64; 8] = le_words(h);
@@ -31,14 +31,8 @@ fn eip152_vectors_match_spec_and_revm() {
     for (rounds, f, expected_hex) in vectors {
         let want: [u64; 8] = le_words(expected_hex);
         let mut got = h_init;
-        compress(rounds, &mut got, &m_words, &[3, 0], f);
+        GuestCrypto.blake2_compress(rounds, &mut got, &m_words, &[3, 0], f);
         assert_eq!(got, want, "rounds={rounds} f={f}");
-        let mut via_provider = h_init;
-        GuestCrypto.blake2_compress(rounds, &mut via_provider, &m_words, &[3, 0], f);
-        assert_eq!(via_provider, want, "provider rounds={rounds} f={f}");
-        let mut revm = h_init;
-        revm_compress(rounds as usize, &mut revm, &m_words, &[3, 0], f);
-        assert_eq!(revm, want, "revm rounds={rounds} f={f}");
     }
 }
 
