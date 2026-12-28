@@ -376,15 +376,6 @@ impl SharedMemory {
     /// Writes `*value` as a 32-byte big-endian word at `offset` while holding
     /// a live mutable borrow and checking `[my_checkpoint + offset, +32)`
     /// against the backing vector's length.
-    #[cfg(any(
-        test,
-        all(
-            target_arch = "riscv64",
-            target_os = "none",
-            feature = "push-jump-fusion",
-            not(feature = "jolt-byte-swap")
-        )
-    ))]
     #[inline(always)]
     pub(crate) fn set_u256_ref_checked(&mut self, offset: usize, value: &U256) {
         let mut buffer = self
@@ -397,9 +388,7 @@ impl SharedMemory {
             .checked_add(offset)
             .expect("memory offset overflow");
         let end = start.checked_add(32).expect("memory word end overflow");
-        let dst = &mut buffer[start..end];
-        // SAFETY: `dst` is a checked 32-byte mutable slice inside `buffer`.
-        unsafe { super::words::write_u256_be_ptr(dst.as_mut_ptr(), value) };
+        super::words::write_u256_be(&mut buffer[start..end], 0, value);
     }
 
     /// Writes a single byte at `offset` while enforcing a live mutable borrow and
@@ -634,10 +623,21 @@ impl SharedMemory {
     ///
     /// # Panics
     ///
-    /// Panics on out of bounds in debug builds only.
+    /// Panics if the buffer is missing, mutably borrowed, or `offset + 32` is
+    /// out of bounds.
     #[inline(always)]
     pub fn get_u256(&self, offset: usize) -> U256 {
-        super::words::read_u256_be(self.context_bytes(), offset)
+        let buffer = self
+            .buffer
+            .as_ref()
+            .expect("missing memory buffer")
+            .borrow();
+        let start = self
+            .my_checkpoint
+            .checked_add(offset)
+            .expect("memory offset overflow");
+        let end = start.checked_add(32).expect("memory word end overflow");
+        super::words::read_u256_be(&buffer[start..end], 0)
     }
 
     /// Sets the `byte` at the given `index`.
@@ -668,40 +668,11 @@ impl SharedMemory {
     ///
     /// # Panics
     ///
-    /// Panics on out of bounds in debug builds only.
+    /// Panics if the buffer is missing, already borrowed, or `offset + 32` is
+    /// out of bounds.
     #[inline(always)]
     pub fn set_u256(&mut self, offset: usize, value: U256) {
-        super::words::write_u256_be(self.context_bytes_mut(), offset, &value);
-    }
-
-    /// The current context's memory without a `RefCell` guard: the MLOAD /
-    /// MSTORE path skips the guard's borrow-flag update and restore.
-    ///
-    /// Relies on the invariant [`Self::buffer_ref`] / [`Self::buffer_ref_mut`]
-    /// already assume — in release builds they treat a conflicting live borrow
-    /// as unreachable: the interpreter never holds a `Ref`/`RefMut` on the
-    /// shared buffer across a `MemoryTr` call.
-    #[inline(always)]
-    fn context_bytes(&self) -> &[u8] {
-        // SAFETY: no live `RefMut` on the buffer (invariant above), so the
-        // shared view is valid for `'_`; `my_checkpoint <= len` is the struct
-        // invariant (checked in `context_memory` the same way).
-        unsafe {
-            let buf = &*self.buffer().as_ptr();
-            debug_assert!(self.my_checkpoint <= buf.len());
-            buf.get_unchecked(self.my_checkpoint..)
-        }
-    }
-
-    #[inline(always)]
-    fn context_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `context_bytes`; `&mut self` plus no live `Ref`/`RefMut`
-        // on the buffer make the exclusive view unique for `'_`.
-        unsafe {
-            let buf = &mut *self.buffer().as_ptr();
-            debug_assert!(self.my_checkpoint <= buf.len());
-            buf.get_unchecked_mut(self.my_checkpoint..)
-        }
+        self.set_u256_ref_checked(offset, &value);
     }
 
     /// Set memory region at given `offset`.
@@ -1163,5 +1134,65 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn get_and_set_u256_check_bounds_and_borrow() {
+        let mut invalid = SharedMemory::invalid();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invalid.get_u256(0))).is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            invalid.set_u256(0, U256::from(1));
+        }));
+        assert!(res.is_err());
+
+        let mut empty = SharedMemory::with_capacity(0);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| empty.get_u256(0))).is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            empty.set_u256(0, U256::from(1));
+        }));
+        assert!(res.is_err());
+
+        let mut short = SharedMemory::with_capacity(32);
+        short.resize(32);
+        let sentinel = U256::from(0x1234_5678_u64);
+        short.set_u256(0, sentinel);
+        assert_eq!(short.get_u256(0), sentinel);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(1))).is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(usize::MAX)))
+                .is_err()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(1, U256::from(9));
+        }));
+        assert!(res.is_err());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(usize::MAX, U256::from(9));
+        }));
+        assert!(res.is_err());
+        assert_eq!(short.get_u256(0), sentinel);
+
+        {
+            let _mut_guard = short.buffer_ref_mut();
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| short.get_u256(0)))
+                    .is_err()
+            );
+        }
+        let cloned = short.clone();
+        let _shared_guard = cloned.buffer_ref();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            short.set_u256(0, U256::from(9));
+        }));
+        assert!(res.is_err());
+        drop(_shared_guard);
+        assert_eq!(short.get_u256(0), sentinel);
     }
 }

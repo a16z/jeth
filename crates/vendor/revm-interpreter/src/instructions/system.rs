@@ -32,8 +32,8 @@ pub fn keccak256<WIRE: InterpreterTypes, H: Host + ?Sized>(
             None => primitives::keccak256(interpreter.memory.slice_len(from, len).as_ref()),
         }
     };
-    // SAFETY: `hash` is 32 bytes and disjoint from stack slot `top`.
-    unsafe { crate::interpreter::words::read_u256_be_dense_into(hash.as_slice(), 0, top) };
+    // SAFETY: `hash.0` is 32 bytes and disjoint from stack slot `top`.
+    unsafe { crate::interpreter::words::read_u256_be_dense_into(&hash.0, top) };
     ip
 }
 

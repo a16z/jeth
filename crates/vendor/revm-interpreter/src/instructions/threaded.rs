@@ -2714,7 +2714,7 @@ fn op_keccak256<W: InterpreterTypes, H: Host + ?Sized>(
             None => primitives::keccak256(interp.memory.slice_len(from, len).as_ref()),
         };
         let res_gas = interp.gas.remaining();
-        crate::interpreter::words::read_u256_be_dense_into(hash.as_slice(), 0, dst);
+        crate::interpreter::words::read_u256_be_dense_into(&hash.0, dst);
         res_gas
     };
     dispatch_next!(ip, ctx, tbl, new_sp, res_gas, stack_base, stack_end)
@@ -3080,8 +3080,8 @@ fn op_mload_resize<W: InterpreterTypes, H: Host + ?Sized>(
         let interp = &mut *ctx;
         flush_stack_top(&mut interp.stack, sp);
         interp.gas.set_remaining(gas);
-        let host = &mut *interp.host.as_ptr::<H>();
-        if !interp.resize_memory(host.gas_params(), offset, 32) {
+        let gas_params = (*interp.host.as_ptr::<H>()).gas_params();
+        if !interp.resize_memory(gas_params, offset, 32) {
             return halt_return!();
         }
         let val = interp.memory.get_u256(offset);
@@ -3150,8 +3150,8 @@ fn op_mstore_resize_cold<W: InterpreterTypes, H: Host + ?Sized>(
         let interp = &mut *ctx;
         flush_stack_top(&mut interp.stack, new_sp);
         interp.gas.set_remaining(gas);
-        let host = &mut *interp.host.as_ptr::<H>();
-        if !interp.resize_memory(host.gas_params(), offset, 32) {
+        let gas_params = (*interp.host.as_ptr::<H>()).gas_params();
+        if !interp.resize_memory(gas_params, offset, 32) {
             return halt_return!();
         }
         store_u256_checked(&mut interp.memory, offset, &val);
@@ -3175,10 +3175,10 @@ fn op_mstore_resize<W: InterpreterTypes, H: Host + ?Sized>(
     // `memory_fits_word` returned `false`, and `ctx`/`HostGuard` remain live.
     let fast_res: Option<(*mut U256, u64)> = unsafe {
         let offset = (*sp.sub(1)).as_limbs()[0] as usize;
-        // `(offset as u64) >> 36 == 0` guarantees `(offset as isize) >= 0`, `offset + 31`
-        // cannot overflow, `new_words <= (1 << 31) + 1`, `new_words^2 < u64::MAX`, and
-        // (because `memory_fits_word` was false) `new_words > old_words`.
-        if ((offset as u64) >> 36) == 0 {
+        // `(offset as u64) >> 36 == 0 && (offset as isize) >= 0` guarantees `offset + 31`
+        // cannot overflow on any pointer width, `new_words <= (1 << 31) + 1`, `new_words^2 < u64::MAX`,
+        // and (because `memory_fits_word` was false) `new_words > old_words`.
+        if ((offset as u64) >> 36) == 0 && (offset as isize) >= 0 {
             if let Some(mem_w) = W::Memory::memory_witness() {
                 let new_words = ((offset + 31) >> 5) + 1;
                 #[cfg(not(feature = "memory_limit"))]
@@ -3193,16 +3193,19 @@ fn op_mstore_resize<W: InterpreterTypes, H: Host + ?Sized>(
                     let old_cost = (*ctx).gas.memory().expansion_cost;
                     if let Some(delta) = new_cost.checked_sub(old_cost) {
                         if gas >= delta {
-                            let new_sp = sp.sub(2);
-                            if mem_w.as_mut(&mut (*ctx).memory).try_expand_and_set_u256(
-                                offset,
-                                new_words << 5,
-                                &*new_sp,
-                            ) {
-                                let mem_gas = (*ctx).gas.memory_mut();
-                                mem_gas.words_num = new_words;
-                                mem_gas.expansion_cost = new_cost;
-                                Some((new_sp, gas - delta))
+                            if let Some(new_size) = new_words.checked_mul(32) {
+                                let new_sp = sp.sub(2);
+                                if mem_w
+                                    .as_mut(&mut (*ctx).memory)
+                                    .try_expand_and_set_u256(offset, new_size, &*new_sp)
+                                {
+                                    let mem_gas = (*ctx).gas.memory_mut();
+                                    mem_gas.words_num = new_words;
+                                    mem_gas.expansion_cost = new_cost;
+                                    Some((new_sp, gas - delta))
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -3260,7 +3263,7 @@ fn op_mstore8<W: InterpreterTypes, H: Host + ?Sized>(
             ip, ctx, tbl, sp, gas, stack_base, stack_end
         ));
     }
-    // SAFETY: `new_sp` points at the value word and `offset` is allocated.
+    // SAFETY: `new_sp` points at the value word; `ctx` is uniquely borrowed by `run_threaded`.
     unsafe {
         let byte = (*new_sp).as_limbs()[0] as u8;
         store_byte_in_bounds(&mut (*ctx).memory, offset, byte);
@@ -3288,8 +3291,8 @@ fn op_mstore8_resize<W: InterpreterTypes, H: Host + ?Sized>(
         let interp = &mut *ctx;
         flush_stack_top(&mut interp.stack, new_sp);
         interp.gas.set_remaining(gas);
-        let host = &mut *interp.host.as_ptr::<H>();
-        if !interp.resize_memory(host.gas_params(), offset, 1) {
+        let gas_params = (*interp.host.as_ptr::<H>()).gas_params();
+        if !interp.resize_memory(gas_params, offset, 1) {
             return halt_return!();
         }
         store_byte_in_bounds(&mut interp.memory, offset, byte);
@@ -5055,6 +5058,68 @@ mod tests {
         }));
         assert!(overflow.is_err());
         assert_eq!(&*mem.context_memory(), &sentinel_bytes);
+    }
+
+    #[test]
+    fn threaded_mload_rejects_inconsistent_memory_gas_counter() {
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let sentinel = U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+            (i as u8).wrapping_mul(11).wrapping_add(0x5a)
+        }));
+        let sentinel_bytes = sentinel.to_be_bytes::<32>();
+
+        for (code, init_stack) in [
+            (&[MLOAD, STOP][..], &[U256::ZERO][..]),
+            (&[PUSH1, 0, MLOAD, STOP][..], &[][..]),
+        ] {
+            let mut interp = Interpreter::<EthInterpreter>::new(
+                SharedMemory::with_capacity(0),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                InputsImpl::default(),
+                false,
+                SpecId::OSAKA,
+                100_000,
+            );
+            for &v in init_stack {
+                assert!(interp.stack.push(v));
+            }
+            let _ = interp.gas.memory_mut().set_words_num(1, 3);
+            let mut host = DummyHost::new(SpecId::OSAKA);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_threaded(&mut interp, &table, &mut host);
+            }));
+            assert!(res.is_err(), "code={code:x?}");
+            assert_eq!(interp.stack.data(), init_stack, "code={code:x?}");
+            assert_eq!(interp.memory.len(), 0, "code={code:x?}");
+        }
+
+        for (code, init_stack) in [
+            (&[MLOAD, STOP][..], &[U256::from(1)][..]),
+            (&[PUSH1, 1, MLOAD, STOP][..], &[][..]),
+        ] {
+            let mut interp = Interpreter::<EthInterpreter>::new(
+                SharedMemory::with_capacity(32),
+                ExtBytecode::new(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+                InputsImpl::default(),
+                false,
+                SpecId::OSAKA,
+                100_000,
+            );
+            interp.memory.resize(32);
+            interp.memory.set_u256(0, sentinel);
+            let _ = interp.gas.memory_mut().set_words_num(2, 6);
+            for &v in init_stack {
+                assert!(interp.stack.push(v));
+            }
+            let mut host = DummyHost::new(SpecId::OSAKA);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_threaded(&mut interp, &table, &mut host);
+            }));
+            assert!(res.is_err(), "code={code:x?}");
+            assert_eq!(interp.stack.data(), init_stack, "code={code:x?}");
+            assert_eq!(interp.memory.len(), 32, "code={code:x?}");
+            assert_eq!(&*interp.memory.context_memory(), &sentinel_bytes);
+        }
     }
 
     #[test]

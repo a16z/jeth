@@ -11,13 +11,14 @@ use primitives::U256;
 ///
 /// # Panics
 ///
-/// Debug-asserts `offset + 32 <= data.len()`.
+/// Panics if `offset + 32` overflows or exceeds `data.len()`.
 #[inline(always)]
 pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
-    debug_assert!(offset + 32 <= data.len());
-    // SAFETY: `offset + 32 <= data.len()` (callers resize / bounds-check first).
+    let end = offset.checked_add(32).expect("word read offset overflow");
+    let word = &data[offset..end];
+    // SAFETY: `word` is a checked 32-byte slice inside `data`.
     let (l0, l1, l2, l3) = unsafe {
-        let p = data.as_ptr().add(offset).cast::<u64>();
+        let p = word.as_ptr().cast::<u64>();
         (
             p.read_unaligned(),
             p.add(1).read_unaligned(),
@@ -31,10 +32,14 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
 /// Reads the 32-byte big-endian word at `data[offset..offset + 32]` directly
 /// into `dst` one limb at a time so callers avoid keeping all four swapped limbs live.
 ///
+/// # Panics
+///
+/// Panics if `offset + 32` overflows or exceeds `data.len()`.
+///
 /// # Safety
 ///
-/// `offset + 32 <= data.len()`, and `dst` must be valid for writing a `U256`
-/// and must not overlap `data[offset..offset + 32]`.
+/// `dst` must be valid for writing a `U256` and must not overlap
+/// `data[offset..offset + 32]`.
 #[cfg(any(
     test,
     all(
@@ -46,8 +51,9 @@ pub(crate) fn read_u256_be(data: &[u8], offset: usize) -> U256 {
 ))]
 #[inline(always)]
 pub(crate) unsafe fn read_u256_be_into(data: &[u8], offset: usize, dst: *mut U256) {
-    debug_assert!(offset + 32 <= data.len());
-    let p = data.as_ptr().add(offset).cast::<u64>();
+    let end = offset.checked_add(32).expect("word read offset overflow");
+    let word = &data[offset..end];
+    let p = word.as_ptr().cast::<u64>();
     let out = dst.cast::<u64>();
     #[cfg(all(
         target_arch = "riscv64",
@@ -132,17 +138,15 @@ pub(crate) unsafe fn read_u256_be_partial_into(slice: &[u8], offset: usize, dst:
     read_u256_be_into(&word, 0, dst);
 }
 
-/// Reads a 32-byte big-endian word at `data[offset..offset + 32]` directly into
-/// `dst` without zero-limb branches (for uniformly random digests like Keccak-256).
+/// Reads a 32-byte big-endian word directly into `dst` without zero-limb
+/// branches (for uniformly random digests like Keccak-256).
 ///
 /// # Safety
 ///
-/// `offset + 32 <= data.len()`, and `dst` must be valid for writing a `U256`
-/// and must not overlap `data[offset..offset + 32]`.
+/// `dst` must be valid for writing a `U256` and must not overlap `word`.
 #[inline(always)]
-pub(crate) unsafe fn read_u256_be_dense_into(data: &[u8], offset: usize, dst: *mut U256) {
-    debug_assert!(offset + 32 <= data.len());
-    let p = data.as_ptr().add(offset).cast::<u64>();
+pub(crate) unsafe fn read_u256_be_dense_into(word: &[u8; 32], dst: *mut U256) {
+    let p = word.as_ptr().cast::<u64>();
     let out = dst.cast::<u64>();
     #[cfg(all(
         target_arch = "riscv64",
@@ -292,12 +296,13 @@ pub(crate) unsafe fn write_u256_be_ptr(dst: *mut u8, value: &U256) {
 ///
 /// # Panics
 ///
-/// Debug-asserts `offset + 32 <= data.len()`.
+/// Panics if `offset + 32` overflows or exceeds `data.len()`.
 #[inline(always)]
 pub(crate) fn write_u256_be(data: &mut [u8], offset: usize, value: &U256) {
-    debug_assert!(offset + 32 <= data.len());
-    // SAFETY: `offset + 32 <= data.len()` (callers resize first).
-    unsafe { write_u256_be_ptr(data.as_mut_ptr().add(offset), value) };
+    let end = offset.checked_add(32).expect("word write offset overflow");
+    let word = &mut data[offset..end];
+    // SAFETY: `word` is a checked 32-byte mutable slice inside `data`.
+    unsafe { write_u256_be_ptr(word.as_mut_ptr(), value) };
 }
 
 #[cfg(all(
@@ -636,12 +641,35 @@ mod tests {
                     unsafe { read_u256_be_into(&buf, off, &mut out) };
                     assert_eq!(out, value, "into pad {pad} len {len}");
                     out = U256::MAX;
-                    // SAFETY: `off + 32 <= buf.len()` and `out` is a distinct local `U256`.
-                    unsafe { read_u256_be_dense_into(&buf, off, &mut out) };
+                    let word: &[u8; 32] = buf[off..off + 32].try_into().unwrap();
+                    // SAFETY: `out` is a distinct local `U256`.
+                    unsafe { read_u256_be_dense_into(word, &mut out) };
                     assert_eq!(out, value, "dense pad {pad} len {len}");
                 }
             }
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn read_write_u256_be_check_bounds() {
+        let short = [0xaa_u8; 32];
+        assert!(std::panic::catch_unwind(|| read_u256_be(&[], 0)).is_err());
+        assert!(std::panic::catch_unwind(|| read_u256_be(&short, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| read_u256_be(&short, usize::MAX)).is_err());
+
+        let mut dst = [0xaa_u8; 32];
+        let val = U256::from(1);
+        assert!(std::panic::catch_unwind(|| write_u256_be(&mut [], 0, &val)).is_err());
+        let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_u256_be(&mut dst, 1, &val);
+        }));
+        assert!(res1.is_err());
+        let res_ovf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_u256_be(&mut dst, usize::MAX, &val);
+        }));
+        assert!(res_ovf.is_err());
+        assert_eq!(dst, [0xaa_u8; 32]);
     }
 
     #[test]
