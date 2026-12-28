@@ -254,6 +254,43 @@ mod rv64_selftest {
         (c0, c1)
     }
 
+    fn fq2_add_ref(a: ([u64; 6], [u64; 6]), b: ([u64; 6], [u64; 6])) -> ([u64; 6], [u64; 6]) {
+        (add_mod(a.0, b.0), add_mod(a.1, b.1))
+    }
+
+    fn fq2_mul_xi_ref(a: ([u64; 6], [u64; 6])) -> ([u64; 6], [u64; 6]) {
+        // xi = 1 + i with i^2 = -1: (a0 + a1*i)(1 + i) = (a0 - a1) + (a0 + a1)*i.
+        (sub_mod(a.0, a.1), add_mod(a.0, a.1))
+    }
+
+    fn fq6_mul_ref(a: [[u64; 6]; 6], b: [[u64; 6]; 6]) -> [[u64; 6]; 6] {
+        let (a0, a1, a2) = ((a[0], a[1]), (a[2], a[3]), (a[4], a[5]));
+        let (b0, b1, b2) = ((b[0], b[1]), (b[2], b[3]), (b[4], b[5]));
+
+        let c0 = fq2_add_ref(
+            fq2_mul_ref(a0.0, a0.1, b0.0, b0.1),
+            fq2_mul_xi_ref(fq2_add_ref(
+                fq2_mul_ref(a1.0, a1.1, b2.0, b2.1),
+                fq2_mul_ref(a2.0, a2.1, b1.0, b1.1),
+            )),
+        );
+        let c1 = fq2_add_ref(
+            fq2_add_ref(
+                fq2_mul_ref(a0.0, a0.1, b1.0, b1.1),
+                fq2_mul_ref(a1.0, a1.1, b0.0, b0.1),
+            ),
+            fq2_mul_xi_ref(fq2_mul_ref(a2.0, a2.1, b2.0, b2.1)),
+        );
+        let c2 = fq2_add_ref(
+            fq2_add_ref(
+                fq2_mul_ref(a0.0, a0.1, b2.0, b2.1),
+                fq2_mul_ref(a1.0, a1.1, b1.0, b1.1),
+            ),
+            fq2_mul_ref(a2.0, a2.1, b0.0, b0.1),
+        );
+        [c0.0, c0.1, c1.0, c1.1, c2.0, c2.1]
+    }
+
     fn splitmix64(state: &mut u64) -> u64 {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = *state;
@@ -673,6 +710,119 @@ mod rv64_selftest {
                 j += 1;
             }
             i += 1;
+        }
+
+        // 5. Fq6 lazy-reduction kernels (fq6_mul, fq6_mul_by_12, fq6_mul_by_01).
+        let carry_alt: [u64; 6] = [u64::MAX, 0, u64::MAX, 0, u64::MAX, 0x1a01_11ea_397f_e699];
+        let borrow_alt: [u64; 6] = [0, u64::MAX, 0, u64::MAX, 0, 0x1a01_11ea_397f_e699];
+        assert!(limbs_lt_p(&carry_alt) && limbs_lt_p(&borrow_alt));
+
+        let check_fq6 = |a: [[u64; 6]; 6], b: [[u64; 6]; 6]| {
+            let mut out = [[0u64; 6]; 6];
+            let [o0, o1, o2, o3, o4, o5] = &mut out;
+            rv64::fq6_mul(
+                [o0, o1, o2, o3, o4, o5],
+                [&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]],
+                [&b[0], &b[1], &b[2], &b[3], &b[4], &b[5]],
+            );
+            let exp = fq6_mul_ref(a, b);
+            let mut lane = 0;
+            while lane < 6 {
+                assert!(limbs_lt_p(&out[lane]));
+                assert_eq!(out[lane], exp[lane]);
+                lane += 1;
+            }
+
+            let mut out12 = [[0u64; 6]; 6];
+            let [o0, o1, o2, o3, o4, o5] = &mut out12;
+            rv64::fq6_mul_by_12(
+                [o0, o1, o2, o3, o4, o5],
+                [&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]],
+                [&b[2], &b[3], &b[4], &b[5]],
+            );
+            let exp12 = fq6_mul_ref(a, [[0; 6], [0; 6], b[2], b[3], b[4], b[5]]);
+            let mut lane = 0;
+            while lane < 6 {
+                assert!(limbs_lt_p(&out12[lane]));
+                assert_eq!(out12[lane], exp12[lane]);
+                lane += 1;
+            }
+
+            let mut out01 = [[0u64; 6]; 6];
+            let [o0, o1, o2, o3, o4, o5] = &mut out01;
+            rv64::fq6_mul_by_01(
+                [o0, o1, o2, o3, o4, o5],
+                [&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]],
+                [&b[0], &b[1], &b[2], &b[3]],
+            );
+            let exp01 = fq6_mul_ref(a, [b[0], b[1], b[2], b[3], [0; 6], [0; 6]]);
+            let mut lane = 0;
+            while lane < 6 {
+                assert!(limbs_lt_p(&out01[lane]));
+                assert_eq!(out01[lane], exp01[lane]);
+                lane += 1;
+            }
+        };
+
+        let fq6_extremes: [[[u64; 6]; 6]; 10] = [
+            [[0; 6]; 6],
+            [r_mod_p, [0; 6], [0; 6], [0; 6], [0; 6], [0; 6]],
+            [p_minus_1; 6],
+            [[0; 6], p_minus_1, [0; 6], p_minus_1, [0; 6], p_minus_1],
+            [p_minus_1, [0; 6], p_minus_1, [0; 6], p_minus_1, [0; 6]],
+            [[0; 6], p_minus_1, p_minus_1, [0; 6], [0; 6], p_minus_1],
+            [
+                p_minus_1, p_minus_2, p_minus_2, p_minus_1, p_minus_1, p_minus_2,
+            ],
+            [
+                carry_alt, borrow_alt, carry_alt, borrow_alt, carry_alt, borrow_alt,
+            ],
+            [
+                borrow_alt,
+                carry_alt,
+                p_minus_1,
+                [1, 0, 0, 0, 0, 0],
+                carry_alt,
+                p_minus_2,
+            ],
+            [
+                fq_words[9],
+                fq_words[10],
+                fq_words[11],
+                fq_words[12],
+                fq_words[13],
+                fq_words[14],
+            ],
+        ];
+        let mut i = 0;
+        while i < fq6_extremes.len() {
+            let mut j = 0;
+            while j < fq6_extremes.len() {
+                check_fq6(fq6_extremes[i], fq6_extremes[j]);
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut r_idx = 0;
+        while r_idx < 16 {
+            let a = [
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+            ];
+            let b = [
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+                rand_reduced_limbs(&mut rng),
+            ];
+            check_fq6(a, b);
+            r_idx += 1;
         }
 
         // SAFETY: the host reserves the output aperture and trailing phase word.

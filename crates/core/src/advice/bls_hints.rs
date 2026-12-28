@@ -3,7 +3,7 @@
     reason = "Hot guest BLS hint-stream and limb helpers must inline into rv64-guest hooks."
 )]
 
-//! Untrusted BLS12-381 hints (field inverses, square roots, SWU square-root ratios,
+//! Untrusted BLS12-381 hints (field quotients, square roots, SWU square-root ratios,
 //! Jacobian-to-affine normalizations, G1 subgroup preimages, and pairing residues),
 //! carried in JEF containers under `FLAG_BLS_HINTS`.
 //!
@@ -658,7 +658,7 @@ mod host_emit {
         x.c1.c2 = g5;
     }
 
-    /// Record the Karabina decompression `Fq2` inverses consumed by guest
+    /// Record the Karabina decompression `Fq2` quotients consumed by guest
     /// `pairing::exp_by_abs_x(f)` (at most 36 words; 0 when degenerate).
     pub fn record_karabina_exp_by_abs_x(f: &Fq12, out: &mut Vec<u64>) {
         let mut acc = *f;
@@ -1215,6 +1215,14 @@ mod host_emit {
         push_pairing_0x0f_witness(&f, out);
     }
 
+    fn eval_poly<F: Field>(coeffs: &[F], x: F) -> F {
+        let mut acc = F::ZERO;
+        for &c in coeffs.iter().rev() {
+            acc = acc * x + c;
+        }
+        acc
+    }
+
     /// Record all BLS hints for one EIP-2537 `0x10` MAP_FP_TO_G1 call.
     pub fn record_map_fp_to_g1_input(input: &[u8], gas_limit: u64, out: &mut Vec<u64>) {
         if MAP_FP_TO_G1_BASE_GAS_FEE > gas_limit || input.len() != PADDED_FP_LENGTH {
@@ -1240,11 +1248,29 @@ mod host_emit {
         let div2 = div.square();
         let div3 = div2 * div;
         let num_gx1 = (num_x1.square() + a * div2) * num_x1 + b * div3;
-        let _ = push_fq_sqrt_ratio_swu(&num_gx1, &div3, out);
+        let (is_qr, _) = push_fq_sqrt_ratio_swu(&num_gx1, &div3, out);
+
+        // Mirror `map::map_fp_to_g1`: at an isogeny pole the guest yields infinity
+        // and skips affine normalization, whereas arkworks `WBMap` leaves zero
+        // denominators uninverted and returns off-curve `(0, 0)`.
+        let num_x = if is_qr { num_x1 } else { zeta_u2 * num_x1 };
+        let Some(div_inv) = div.inverse() else {
+            return;
+        };
+        let x_swu = num_x * div_inv;
+        let iso = &g1::Config::ISOGENY_MAP;
+        if eval_poly(iso.x_map_denominator, x_swu).is_zero()
+            || eval_poly(iso.y_map_denominator, x_swu).is_zero()
+        {
+            return;
+        }
 
         let Ok(mapped) = WBMap::<g1::Config>::map_to_curve(u) else {
             return;
         };
+        if mapped.is_zero() || !mapped.is_on_curve() {
+            return;
+        }
         let cleared = mapped.mul_bigint([ABS_X]) + mapped;
         push_g1_into_affine(&cleared, out);
     }
@@ -1278,11 +1304,26 @@ mod host_emit {
         let div2 = div.square();
         let div3 = div2 * div;
         let num_gx1 = (num_x1.square() + a * div2) * num_x1 + b * div3;
-        let _ = push_fq2_sqrt_ratio_swu(&num_gx1, &div3, out);
+        let (is_qr, _) = push_fq2_sqrt_ratio_swu(&num_gx1, &div3, out);
+
+        let num_x = if is_qr { num_x1 } else { zeta_u2 * num_x1 };
+        let Some(div_inv) = div.inverse() else {
+            return;
+        };
+        let x_swu = num_x * div_inv;
+        let iso = &g2::Config::ISOGENY_MAP;
+        if eval_poly(iso.x_map_denominator, x_swu).is_zero()
+            || eval_poly(iso.y_map_denominator, x_swu).is_zero()
+        {
+            return;
+        }
 
         let Ok(mapped) = WBMap::<g2::Config>::map_to_curve(u) else {
             return;
         };
+        if mapped.is_zero() || !mapped.is_on_curve() {
+            return;
+        }
         let cleared = mapped.clear_cofactor().into_group();
         push_g2_into_affine(&cleared, out);
     }
@@ -1419,18 +1460,21 @@ mod tests {
     use ark_bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Projective};
     use ark_ec::{
         hashing::curve_maps::{swu::SWUConfig, wb::WBConfig},
-        pairing::Pairing,
-        short_weierstrass::SWCurveConfig,
+        pairing::{MillerLoopOutput, Pairing},
         AffineRepr, CurveGroup, PrimeGroup,
     };
-    use ark_ff::{CyclotomicMultSubgroup, Field, One};
+    use ark_ff::{Field, One, Zero};
 
-    // keep: (x) stream boundary, segment repetition, and EOF abort behavior for FLAG_BLS_HINTS
+    // keep: (x) stream boundary, segment repetition, EOF abort, and exact-consumption enforcement for BLS hints and KZG witnesses
     #[test]
     fn stream_pops_and_aborts_on_eof() {
+        use crate::advice::{kzg_witnesses, KzgWitness};
+
         load(vec![10, 20, 30, 40]);
         assert_eq!(remaining(), 4);
         assert_eq!(pop_word(), 10);
+        assert!(!is_exhausted());
+        assert!(std::panic::catch_unwind(assert_exhausted).is_err());
         assert_eq!(pop_words::<3>(), [20, 30, 40]);
         assert_exhausted();
         assert_eq!(remaining(), 0);
@@ -1453,11 +1497,28 @@ mod tests {
         };
         load_section(sec);
         assert_eq!(remaining(), 5);
-        assert_eq!(pop_words::<5>(), [7, 8, 7, 8, 9]);
+        assert_eq!(pop_words::<2>(), [7, 8]);
+        assert!(!is_exhausted());
+        assert!(std::panic::catch_unwind(assert_exhausted).is_err());
+        assert_eq!(pop_words::<2>(), [7, 8]);
+        assert!(!is_exhausted());
+        assert!(std::panic::catch_unwind(assert_exhausted).is_err());
+        assert_eq!(pop_word(), 9);
         assert_exhausted();
+
+        kzg_witnesses::load(Vec::new());
+        kzg_witnesses::assert_exhausted();
+        kzg_witnesses::load(vec![KzgWitness::absent(), KzgWitness::root([[1; 6]; 12])]);
+        assert!(!kzg_witnesses::is_exhausted());
+        assert!(std::panic::catch_unwind(kzg_witnesses::assert_exhausted).is_err());
+        assert!(kzg_witnesses::next().is_some());
+        assert!(!kzg_witnesses::is_exhausted());
+        assert!(std::panic::catch_unwind(kzg_witnesses::assert_exhausted).is_err());
+        assert!(kzg_witnesses::next().is_some());
+        kzg_witnesses::assert_exhausted();
     }
 
-    // keep: (x) algebraic invariants of canonical Fq range checks, non-residue helpers, and non-one pairing witnesses
+    // keep: (x) canonical Fq range checks and arkworks-oracle verification of non-residue scaling, non-one witness order, and G1 subgroup preimage
     #[test]
     fn canonical_checks_non_residue_mul_and_pairing_witnesses() {
         assert!(is_canonical_fq(&[0; 6]));
@@ -1467,33 +1528,40 @@ mod tests {
         assert!(!is_canonical_fq(&FQ_MODULUS));
         assert!(!is_canonical_fq(&[u64::MAX; 6]));
 
-        assert_eq!(mul_fq_by_11(&Fq::ONE), Fq::from(11u64));
+        let x_fq = Fq::from(123_456_789_u64);
         assert_eq!(
-            mul_fq2_by_swu_z(&Fq2::ONE),
-            <g2::Config as WBConfig>::IsogenousCurve::ZETA
+            mul_fq_by_11(&x_fq),
+            x_fq * <g1::Config as WBConfig>::IsogenousCurve::ZETA
+        );
+        let x_fq2 = Fq2::new(Fq::from(19u64), Fq::from(37u64));
+        assert_eq!(
+            mul_fq2_by_swu_z(&x_fq2),
+            x_fq2 * <g2::Config as WBConfig>::IsogenousCurve::ZETA
         );
 
         let g1_pt = (G1Projective::generator() * Fr::from(7u64)).into_affine();
         let g2_pt = (G2Projective::generator() * Fr::from(11u64)).into_affine();
         let f_non_one = Bls12_381::multi_miller_loop([g1_pt], [g2_pt]).0;
+        assert!(
+            !Bls12_381::final_exponentiation(MillerLoopOutput(f_non_one))
+                .expect("final exp")
+                .0
+                .is_one()
+        );
         let (u, w) = compute_non_one_witness(&f_non_one).expect("non-one witness");
         assert!(!u.is_one());
-        assert_eq!(u.frobenius_map(4) * u, u.frobenius_map(2));
-        let mut u_frob_conj = u.frobenius_map(1);
-        u_frob_conj.conjugate_in_place();
-        assert_eq!(
-            u.cyclotomic_exp([crate::advice::kzg_witnesses::ABS_X]),
-            u_frob_conj
-        );
+        assert_eq!(u.pow(Fr::MODULUS), Fq12::ONE);
         let h = f_non_one.frobenius_map(2) * f_non_one;
-        let mut h_conj = h;
-        h_conj.conjugate_in_place();
         assert_eq!(
-            w.frobenius_map(1) * w.cyclotomic_exp([crate::advice::kzg_witnesses::ABS_X]) * u * h,
-            h_conj
+            w.frobenius_map(1) * w.pow([crate::advice::kzg_witnesses::ABS_X]) * u * h,
+            h.frobenius_map(6)
         );
 
         let f_one = Bls12_381::multi_miller_loop([g1_pt, -g1_pt], [g2_pt, g2_pt]).0;
+        assert!(Bls12_381::final_exponentiation(MillerLoopOutput(f_one))
+            .expect("trivial final exp")
+            .0
+            .is_one());
         assert!(compute_non_one_witness(&f_one).is_none());
 
         let mut words = Vec::new();
@@ -1502,7 +1570,8 @@ mod tests {
         assert_eq!(pop_word(), 1);
         let q = G1Affine::new_unchecked(pop_fq(), pop_fq());
         assert_exhausted();
-        assert_eq!(q.y.square(), q.x.square() * q.x + g1::Config::COEFF_B);
+        assert!(q.is_on_curve());
+        assert!(q.mul_bigint(Fr::MODULUS).is_zero());
         let reconstructed = (q.mul_bigint([crate::advice::kzg_witnesses::ABS_X]) + q).into_affine();
         assert_eq!(reconstructed, g1_pt);
     }

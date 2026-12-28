@@ -8,11 +8,12 @@
 //!
 //! whose G2 arguments are constants shipped in `g2-prepared.bin` (eliminating
 //! runtime `G2Prepared::from` setup). Both compressed G1 inputs are subgroup
-//! checked with a direct 64-bit `|x|` ladder (Scott, ePrint 2021/1130 §6),
-//! `[z]π − [y]G₁` runs in a single 4-way 128-bit GLV width-5 wNAF loop, and
-//! when the JEF container supplies a residue witness (ePrint 2024/640) the
-//! guest verifies it completely instead of running the full final
-//! exponentiation. Any invalid witness aborts the guest.
+//! checked via `hints::is_in_g1_subgroup` (`[|x| + 1]Q == P` on `tag == 1`,
+//! Scott's endomorphism check on `tag == 0`), `[z]π − [y]G₁` runs in a single
+//! 4-way 128-bit GLV width-5 wNAF loop, and on `riscv64` the JEF container
+//! supplies a mandatory pairing witness (`FLAG_KZG_WITNESSES` for `e == 1`,
+//! `FLAG_BLS_HINTS` for `e != 1`) with zero fallback to final exponentiation.
+//! Any missing or invalid witness aborts the guest.
 
 use ark_bls12_381::{g1, Fq, Fq12, Fq2, Fr, G1Affine, G1Projective};
 use ark_ec::{scalar_mul::glv::GLVConfig, short_weierstrass::SWCurveConfig, AffineRepr};

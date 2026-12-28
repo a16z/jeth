@@ -624,6 +624,19 @@ pub mod kzg_witnesses {
         })
     }
 
+    /// Return whether every queued KZG witness entry has been consumed.
+    pub fn is_exhausted() -> bool {
+        with_queue(|queue| {
+            queue.cursor == queue.section.available.len()
+                && queue.root_cursor == queue.section.roots.len()
+        })
+    }
+
+    /// Abort if any queued KZG witness entry remains unconsumed.
+    pub fn assert_exhausted() {
+        assert!(is_exhausted(), "unconsumed kzg witnesses remaining");
+    }
+
     /// Verify that `w` lies in the order-`(p^4 - p^2 + 1)` cyclotomic subgroup and
     /// satisfies `w^(p - x) * h == h^(p^6)` for `h = f^(p^2 + 1)`, which holds
     /// iff `f` has trivial BLS12-381 final exponentiation.

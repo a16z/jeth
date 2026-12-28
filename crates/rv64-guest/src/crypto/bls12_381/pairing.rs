@@ -587,8 +587,9 @@ pub(crate) fn multi_miller_loop(pairs: &[(G1Affine, G2Affine)]) -> Fq12 {
 
 /// Karabina compressed cyclotomic squaring (ePrint 2010/542 §3.2) for `n`
 /// consecutive squarings using 6 `Fq2::square` (12 `Fq` muls) per squaring
-/// plus one `Fq2` inverse on decompression. Falls back to Granger-Scott if
-/// decompression encounters the degenerate `g2 == g3 == 0` subspace.
+/// plus one `Fq2` quotient (`fq2_div`) on decompression. Falls back to
+/// Granger-Scott if decompression encounters the degenerate `g2 == g3 == 0`
+/// subspace.
 #[expect(
     clippy::op_ref,
     reason = "avoid 96-byte by-value Fq2 copies across RV64 field asm calls"

@@ -17,7 +17,7 @@ use ark_ec::{
 };
 use ark_ff::{
     bls12_381_sw::{fq2_inv, fq2_sqrt, fq_inv_mont, fq_pow_p_minus_3_div_4, fq_sqrt},
-    AdditiveGroup, BigInt, BigInteger, Field, PrimeField, Zero,
+    AdditiveGroup, BigInt, BigInteger, Field, One, PrimeField, Zero,
 };
 use revm_precompile::{
     bls12_381::{
@@ -1240,11 +1240,11 @@ fn hinted_primitives_accept_honest_hints_and_handle_zero_edges() {
     let (ok1, y1) = hints::fq_sqrt_ratio_swu(&u1_qr, &v1);
     assert!(ok1 && y1.square() * v1 == u1_qr);
     let (ok1n, y1n) = hints::fq_sqrt_ratio_swu(&u1_nqr, &v1);
-    assert!(!ok1n && y1n.square() * v1 == bls_hints::mul_fq_by_11(&u1_nqr));
+    assert!(!ok1n && y1n.square() * v1 == Fq::from(11u64) * u1_nqr);
     let (ok2, y2) = hints::fq2_sqrt_ratio_swu(&u2_qr, &v2);
     assert!(ok2 && y2.square() * v2 == u2_qr);
     let (ok2n, y2n) = hints::fq2_sqrt_ratio_swu(&u2_nqr, &v2);
-    assert!(!ok2n && y2n.square() * v2 == bls_hints::mul_fq2_by_swu_z(&u2_nqr));
+    assert!(!ok2n && y2n.square() * v2 == <g2::Config as WBConfig>::IsogenousCurve::ZETA * u2_nqr);
     assert_eq!(hints::g1_into_affine(&g1_proj), g1_sub);
     assert_eq!(hints::g2_into_affine(&g2_proj), g2_sub);
     assert!(hints::is_in_g1_subgroup(&g1_sub));
@@ -1253,7 +1253,6 @@ fn hinted_primitives_accept_honest_hints_and_handle_zero_edges() {
     assert!(!hints::check_pairing_0x0f(&f_non_one));
     bls_hints::assert_exhausted();
 
-    // Sign-rule invariance: negating the hinted SWU root produces the identical mapped point.
     let fp_u = encode_fq(&a);
     let mut map1_hints = Vec::new();
     bls_hints::record_map_fp_to_g1_input(&pad_fp(fp_u), u64::MAX, &mut map1_hints);
@@ -1389,15 +1388,48 @@ fn hinted_field_and_affine_primitives_reject_malformed_hints() {
 
     let mut w = Vec::new();
     bls_hints::push_g1_into_affine(&g1_proj, &mut w);
-    check_value_hint(w, 6, &|| {
+    check_value_hint(w.clone(), 6, &|| {
         let _ = hints::g1_into_affine(&g1_proj);
     });
+    let mut g1_bad_x = w.clone();
+    let x1_plus_1 = Fq::new_unchecked(BigInt(g1_bad_x[0..6].try_into().unwrap())) + Fq::ONE;
+    g1_bad_x[0..6].copy_from_slice(&x1_plus_1.0 .0);
+    bls_hints::load(g1_bad_x);
+    assert_panics(|| {
+        let _ = hints::g1_into_affine(&g1_proj);
+    });
+    assert_eq!(bls_hints::remaining(), 0);
+    let mut g1_non_canon_x = w;
+    g1_non_canon_x[0..6].copy_from_slice(&Fq::MODULUS.0);
+    bls_hints::load(g1_non_canon_x);
+    assert_panics(|| {
+        let _ = hints::g1_into_affine(&g1_proj);
+    });
+    assert_eq!(bls_hints::remaining(), 6);
 
     let mut w = Vec::new();
     bls_hints::push_g2_into_affine(&g2_proj, &mut w);
-    check_value_hint(w, 18, &|| {
+    check_value_hint(w.clone(), 18, &|| {
         let _ = hints::g2_into_affine(&g2_proj);
     });
+    for x_off in [0usize, 6usize] {
+        let mut g2_bad_x = w.clone();
+        let x2_plus_1 =
+            Fq::new_unchecked(BigInt(g2_bad_x[x_off..x_off + 6].try_into().unwrap())) + Fq::ONE;
+        g2_bad_x[x_off..x_off + 6].copy_from_slice(&x2_plus_1.0 .0);
+        bls_hints::load(g2_bad_x);
+        assert_panics(|| {
+            let _ = hints::g2_into_affine(&g2_proj);
+        });
+        assert_eq!(bls_hints::remaining(), 0);
+    }
+    let mut g2_non_canon_x = w;
+    g2_non_canon_x[0..6].copy_from_slice(&Fq::MODULUS.0);
+    bls_hints::load(g2_non_canon_x);
+    assert_panics(|| {
+        let _ = hints::g2_into_affine(&g2_proj);
+    });
+    assert_eq!(bls_hints::remaining(), 18);
 }
 
 // keep: (x) verifies malformed G1 subgroup and 0x0f pairing hints abort across every soundness check
@@ -1502,23 +1534,79 @@ fn hinted_subgroup_and_pairing_reject_malformed_hints() {
         let _ = hints::check_pairing_0x0f(&f_one);
     });
 
-    for fake_u in [Fq12::ONE, Fq12::ZERO] {
+    let (honest_u, honest_w) =
+        bls_hints::compute_non_one_witness(&f_non_one).expect("non-one witness");
+
+    let mut w_one_suffix = Vec::new();
+    bls_hints::push_fq12(&Fq12::ONE, &mut w_one_suffix);
+    bls_hints::record_karabina_exp_by_abs_x(&Fq12::ONE, &mut w_one_suffix);
+
+    let mut complete_u_one = vec![0];
+    bls_hints::push_fq12(&Fq12::ONE, &mut complete_u_one);
+    bls_hints::record_karabina_exp_by_abs_x(&Fq12::ONE, &mut complete_u_one);
+    complete_u_one.extend_from_slice(&w_one_suffix);
+    bls_hints::load(complete_u_one);
+    assert_panics(|| {
+        let _ = hints::check_pairing_0x0f(&Fq12::ONE);
+    });
+    assert_eq!(bls_hints::remaining(), w_one_suffix.len() as u64);
+
+    let m_gen = multi_miller_loop(&[(G1Affine::generator(), G2Affine::generator())]);
+    let f_mr = m_gen.pow(Fr::MODULUS);
+    assert!(Bls12_381::final_exponentiation(MillerLoopOutput(f_mr))
+        .unwrap()
+        .0
+        .is_one());
+    let f_mr_a = f_mr.frobenius_map(6) * f_mr.inverse().unwrap();
+    let u_easy_mr = f_mr_a.frobenius_map(2) * f_mr_a;
+    assert!(!u_easy_mr.is_zero() && !u_easy_mr.is_one());
+    assert_eq!(
+        u_easy_mr.frobenius_map(4) * u_easy_mr,
+        u_easy_mr.frobenius_map(2)
+    );
+    assert_ne!(u_easy_mr.pow(Fr::MODULUS), Fq12::ONE);
+    let mut complete_non_gt = vec![0];
+    bls_hints::push_fq12(&u_easy_mr, &mut complete_non_gt);
+    bls_hints::record_karabina_exp_by_abs_x(&u_easy_mr, &mut complete_non_gt);
+    complete_non_gt.extend_from_slice(&w_one_suffix);
+    bls_hints::load(complete_non_gt);
+    assert_panics(|| {
+        let _ = hints::check_pairing_0x0f(&f_mr);
+    });
+    assert_eq!(bls_hints::remaining(), w_one_suffix.len() as u64);
+
+    let mut full_honest_w_suffix = Vec::new();
+    bls_hints::push_fq12(&honest_w, &mut full_honest_w_suffix);
+    bls_hints::record_karabina_exp_by_abs_x(&honest_w, &mut full_honest_w_suffix);
+
+    for bad_u_val in [Fq12::ZERO, Fq12::from(2u64)] {
         let mut bad_u = vec![0];
-        bls_hints::push_fq12(&fake_u, &mut bad_u);
+        bls_hints::push_fq12(&bad_u_val, &mut bad_u);
+        bad_u.extend_from_slice(&full_honest_w_suffix);
         bls_hints::load(bad_u);
         assert_panics(|| {
             let _ = hints::check_pairing_0x0f(&f_non_one);
         });
+        assert_eq!(bls_hints::remaining(), full_honest_w_suffix.len() as u64);
     }
-    let a = f_non_one.frobenius_map(6) * f_non_one.inverse().unwrap();
-    let easy_g = a.frobenius_map(2) * a;
-    let mut not_in_gt = vec![0];
-    bls_hints::push_fq12(&easy_g, &mut not_in_gt);
-    bls_hints::record_karabina_exp_by_abs_x(&easy_g, &mut not_in_gt);
-    bls_hints::load(not_in_gt);
+
+    let u_non_cyc = honest_u * Fq12::from(2u64);
+    assert_ne!(
+        u_non_cyc.frobenius_map(4) * u_non_cyc,
+        u_non_cyc.frobenius_map(2)
+    );
+    let mut non_cyc_suffix = Vec::new();
+    bls_hints::record_karabina_exp_by_abs_x(&u_non_cyc, &mut non_cyc_suffix);
+    assert!(!non_cyc_suffix.is_empty());
+    non_cyc_suffix.extend_from_slice(&full_honest_w_suffix);
+    let mut bad_non_cyc = vec![0];
+    bls_hints::push_fq12(&u_non_cyc, &mut bad_non_cyc);
+    bad_non_cyc.extend_from_slice(&non_cyc_suffix);
+    bls_hints::load(bad_non_cyc);
     assert_panics(|| {
         let _ = hints::check_pairing_0x0f(&f_non_one);
     });
+    assert_eq!(bls_hints::remaining(), non_cyc_suffix.len() as u64);
 
     let mut non_canon_u = good_non_one.clone();
     non_canon_u[1..7].copy_from_slice(&Fq::MODULUS.0);
@@ -1526,10 +1614,15 @@ fn hinted_subgroup_and_pairing_reject_malformed_hints() {
     assert_panics(|| {
         let _ = hints::check_pairing_0x0f(&f_non_one);
     });
+    let mut w_prefix = vec![0];
+    bls_hints::push_fq12(&honest_u, &mut w_prefix);
+    bls_hints::record_karabina_exp_by_abs_x(&honest_u, &mut w_prefix);
+    let w_offset = w_prefix.len();
     let mut bad_non_one_w = good_non_one.clone();
-    // Flip a limb in w (located after flag + 72-word u + Karabina u hints).
-    let w_idx = bad_non_one_w.len() - 40;
-    bad_non_one_w[w_idx] ^= 1;
+    let w_c0_plus_1 = Fq::new_unchecked(BigInt(
+        bad_non_one_w[w_offset..w_offset + 6].try_into().unwrap(),
+    )) + Fq::ONE;
+    bad_non_one_w[w_offset..w_offset + 6].copy_from_slice(&w_c0_plus_1.0 .0);
     bls_hints::load(bad_non_one_w);
     assert_panics(|| {
         let _ = hints::check_pairing_0x0f(&f_non_one);
@@ -1540,6 +1633,90 @@ fn hinted_subgroup_and_pairing_reject_malformed_hints() {
     assert_panics(|| {
         let _ = hints::check_pairing_0x0f(&f_non_one);
     });
+}
+
+// keep: (x) verifies strict Karabina exp_by_abs_x against arkworks pow and rejects wrong, non-canonical, and truncated decompression quotients
+#[test]
+fn hinted_karabina_exp_by_abs_x_accepts_honest_and_rejects_bad_quotient() {
+    use super::hints::HintModeGuard;
+    use super::pairing;
+    use jeth_core::advice::{bls_hints, kzg_witnesses::ABS_X};
+
+    let _guard = HintModeGuard::enable();
+    let m = multi_miller_loop(&[(G1Affine::generator(), G2Affine::generator())]);
+    let a = m.frobenius_map(6) * m.inverse().unwrap();
+    let cyc = a.frobenius_map(2) * a;
+    assert!(!cyc.is_zero() && !cyc.is_one());
+    assert_eq!(cyc.frobenius_map(4) * cyc, cyc.frobenius_map(2));
+
+    let mut words = Vec::new();
+    bls_hints::record_karabina_exp_by_abs_x(&cyc, &mut words);
+    assert_eq!(words.len(), 36);
+
+    bls_hints::load(words.clone());
+    assert_eq!(pairing::exp_by_abs_x(&cyc), cyc.pow([ABS_X]));
+    bls_hints::assert_exhausted();
+
+    let last_slot = words.len() - 12;
+    let mut wrong_q = words.clone();
+    let q_c0_plus_1 = Fq::new_unchecked(BigInt(
+        wrong_q[last_slot..last_slot + 6].try_into().unwrap(),
+    )) + Fq::ONE;
+    wrong_q[last_slot..last_slot + 6].copy_from_slice(&q_c0_plus_1.0 .0);
+    bls_hints::load(wrong_q);
+    assert_panics(|| {
+        let _ = pairing::exp_by_abs_x(&cyc);
+    });
+    assert_eq!(bls_hints::remaining(), 0);
+
+    let mut non_canon_q = words.clone();
+    non_canon_q[last_slot..last_slot + 6].copy_from_slice(&Fq::MODULUS.0);
+    bls_hints::load(non_canon_q);
+    assert_panics(|| {
+        let _ = pairing::exp_by_abs_x(&cyc);
+    });
+    assert_eq!(bls_hints::remaining(), 6);
+
+    let mut trunc_q = words;
+    trunc_q.pop();
+    bls_hints::load(trunc_q);
+    assert_panics(|| {
+        let _ = pairing::exp_by_abs_x(&cyc);
+    });
+}
+
+// keep: (x) regression test for G1 SWU isogeny pole where arkworks returns off-curve (0, 0) while the guest yields infinity
+#[test]
+fn hinted_g1_map_isogeny_pole_stays_in_lockstep_with_following_add() {
+    use super::hints::HintModeGuard;
+    use jeth_core::advice::bls_hints;
+
+    let _guard = HintModeGuard::enable();
+    let pole_fp: [u8; 48] = [
+        0x06, 0x89, 0x51, 0xd1, 0x0b, 0xe6, 0x96, 0x10, 0x19, 0xaa, 0x80, 0x0a, 0x51, 0xcf, 0x48,
+        0xb7, 0x07, 0xfc, 0x9e, 0x40, 0x70, 0x05, 0x10, 0x40, 0x6b, 0xe9, 0x24, 0x2d, 0x0c, 0x8d,
+        0xd8, 0x66, 0xaf, 0xde, 0xc0, 0xd6, 0x6f, 0x9d, 0xc2, 0xcf, 0x1d, 0xc9, 0x44, 0x70, 0x2e,
+        0xc1, 0x61, 0xbb,
+    ];
+    let gen = G1Affine::generator();
+    let mut add_raw = Vec::with_capacity(256);
+    add_raw.extend_from_slice(&pad_g1(&gen));
+    add_raw.extend_from_slice(&pad_g1(&gen));
+
+    let mut hints = Vec::new();
+    bls_hints::record_map_fp_to_g1_input(&pad_fp(pole_fp), u64::MAX, &mut hints);
+    assert_eq!(hints.len(), 7);
+    bls_hints::record_g1_add_input(&add_raw, u64::MAX, &mut hints);
+    assert_eq!(hints.len(), 13);
+
+    bls_hints::load(hints);
+    assert_eq!(GuestCrypto.bls12_381_fp_to_g1(&pole_fp), Ok([0u8; 96]));
+    let gen_tuple = g1_to_tuple(&gen);
+    assert_eq!(
+        GuestCrypto.bls12_381_g1_add(gen_tuple, gen_tuple),
+        Stock.bls12_381_g1_add(gen_tuple, gen_tuple)
+    );
+    bls_hints::assert_exhausted();
 }
 
 // keep: (x) verifies host BLS hint recorders stay in lockstep with guest precompiles 0x0b..=0x11 across normal and edge paths
@@ -1601,7 +1778,7 @@ fn host_recorders_match_hinted_guest_precompiles_in_lockstep() {
         bls_hints::assert_exhausted();
     }
 
-    for (k, include_cof) in [(3usize, false), (66, false), (2, true)] {
+    for (k, include_cof) in [(3usize, false), (67, false), (2, true)] {
         let mut raw = Vec::with_capacity(k * 160);
         let mut pairs = Vec::with_capacity(k);
         for i in 0..k {
@@ -1633,7 +1810,7 @@ fn host_recorders_match_hinted_guest_precompiles_in_lockstep() {
         bls_hints::assert_exhausted();
     }
 
-    for (k, include_cof) in [(3usize, false), (34, false), (2, true)] {
+    for (k, include_cof) in [(3usize, false), (35, false), (2, true)] {
         let mut raw = Vec::with_capacity(k * 288);
         let mut pairs = Vec::with_capacity(k);
         for i in 0..k {
@@ -1707,16 +1884,12 @@ fn host_recorders_match_hinted_guest_precompiles_in_lockstep() {
         bls_hints::assert_exhausted();
     }
 
-    let z2 = <g2::Config as WBConfig>::IsogenousCurve::ZETA;
-    let mut fp2_vals = vec![
+    let fp2_vals = [
         Fq2::ZERO,
         Fq2::new(Fq::ZERO, Fq::ONE),
         rand_fq2(&mut state),
         rand_fq2(&mut state),
     ];
-    if let Some(u_exc) = (-z2.inverse().unwrap()).sqrt() {
-        fp2_vals.push(u_exc);
-    }
     for u in fp2_vals {
         let enc = (encode_fq(&u.c0), encode_fq(&u.c1));
         let mut raw = Vec::with_capacity(128);

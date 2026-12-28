@@ -1514,9 +1514,8 @@ jeth_bls12_381_fq2_square:
     ret
 .size jeth_bls12_381_fq2_square, . - jeth_bls12_381_fq2_square
 
-// Internal lazy-reduction helpers for Fq6 multiplication.
-// jeth_bls12_381_add6_unred: *a0 = *a1 + *a2 (< 2p, no modular reduction).
-//   preserves: a0, a1, a2, s0..s11, t6, ra, sp; returns via jr t2
+// Unreduced 6-limb addition *a0 = *a1 + *a2; callers pass inputs < p (< 2p sum)
+// or < 2p (< 4p sum, still < 2^384). Preserves a0..a2, s0..s11, t6, ra, sp; returns via jr t2.
 .type jeth_bls12_381_add6_unred, @function
 .p2align 2
 jeth_bls12_381_add6_unred:
@@ -1547,7 +1546,6 @@ jeth_bls12_381_add6_unred:
     jr   t2
 .size jeth_bls12_381_add6_unred, . - jeth_bls12_381_add6_unred
 
-// jeth_bls12_381_load12: load 12 limbs from 0..88(a0) into s0..s5, a2..a7.
 .type jeth_bls12_381_load12, @function
 .p2align 2
 jeth_bls12_381_load12:
@@ -1566,7 +1564,6 @@ jeth_bls12_381_load12:
     jr   t2
 .size jeth_bls12_381_load12, . - jeth_bls12_381_load12
 
-// jeth_bls12_381_store12: store s0..s5, a2..a7 into 0..88(a0).
 .type jeth_bls12_381_store12, @function
 .p2align 2
 jeth_bls12_381_store12:
@@ -1719,7 +1716,7 @@ jeth_bls12_381_fq2_mul_unred:
     add  t3,  t3, t1
     sd   t3,  88(sp)
 
-    // Compute s_b = b0 + b1 (< 4p) into 96(sp).
+    // s_b = b0 + b1 (< 2p for canonical inputs, < 4p for outer-sum inputs) into 96(sp).
     addi a0, sp, 96
     mv   a1, a3
     mv   a2, a4
@@ -1816,7 +1813,6 @@ jeth_bls12_381_fq2_mul_unred:
     sd   a7, 40(t0)
 .endm
 
-// void jeth_bls12_381_fq6_mul(u64 *const out[6], const u64 *const a[6], const u64 *const b[6])
 // Karatsuba Fq6 multiplication with lazy 12-limb reduction (6 mont_red6 instead of 12).
 // Every final component lies in (-7p^2, +8p^2) strictly inside (-p*2^384, +p*2^384).
 // Reads all inputs before writing out (supports arbitrary aliasing).
@@ -2030,7 +2026,6 @@ jeth_bls12_381_fq6_mul:
     ret
 .size jeth_bls12_381_fq6_mul, . - jeth_bls12_381_fq6_mul
 
-// void jeth_bls12_381_fq6_mul_by_12(u64 *const out[6], const u64 *const a[6], const u64 *const b12[4])
 // Multiplies Fq6 by (0, d4, d5) with lazy 12-limb reduction (6 mont_red6 instead of 10).
 .globl jeth_bls12_381_fq6_mul_by_12
 .type  jeth_bls12_381_fq6_mul_by_12, @function
@@ -2180,7 +2175,6 @@ jeth_bls12_381_fq6_mul_by_12:
     ret
 .size jeth_bls12_381_fq6_mul_by_12, . - jeth_bls12_381_fq6_mul_by_12
 
-// void jeth_bls12_381_fq6_mul_by_01(u64 *const out[6], const u64 *const a[6], const u64 *const b01[4])
 // Multiplies Fq6 by (b0, b1, 0) with lazy 12-limb reduction (6 mont_red6 instead of 10).
 .globl jeth_bls12_381_fq6_mul_by_01
 .type  jeth_bls12_381_fq6_mul_by_01, @function

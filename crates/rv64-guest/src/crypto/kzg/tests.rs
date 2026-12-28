@@ -289,7 +289,6 @@ fn hinted_kzg_lockstep_and_sign_invariance() {
     bls_hints::assert_exhausted();
     assert_eq!(kzg_witnesses::next(), None);
 
-    // Negating the hinted fq_sqrt root for `COMMITMENT` still decodes the exact same point.
     let mut flipped = bls;
     let neg_y = -Fq::new_unchecked(BigInt(flipped[1..7].try_into().unwrap()));
     flipped[1..7].copy_from_slice(&neg_y.0 .0);
@@ -374,10 +373,62 @@ fn hinted_kzg_rejects_missing_and_malformed_hints() {
     let raw_invalid = kzg_precompile_input(&Z, &wrong_y, &COMMITMENT, &PROOF);
     let mut bls_for_invalid = Vec::new();
     bls_hints::record_kzg_input(&raw_invalid, u64::MAX, &mut bls_for_invalid);
+    let prefix_len = 2 * (7 + 13) + 7 * 12 + 12;
+    assert_eq!(good_bls[..prefix_len].len(), 136);
+    assert_eq!(
+        bls_for_invalid.len(),
+        prefix_len + 216,
+        "unexpected non-one KZG suffix length"
+    );
+    let mut forged_non_one = good_bls[..prefix_len].to_vec();
+    forged_non_one.extend_from_slice(&bls_for_invalid[prefix_len..]);
     assert!(std::panic::catch_unwind(|| {
-        bls_hints::load(bls_for_invalid);
+        bls_hints::load(forged_non_one);
         kzg_witnesses::load(vec![KzgWitness::absent()]);
         let _ = verify(&Z, &Y, &COMMITMENT, &PROOF);
     })
     .is_err());
+    kzg_witnesses::assert_exhausted();
+}
+
+// keep: (x) isolates malformed compressed-infinity G1 encodings in custom KZG read_g1 without consuming hints
+#[test]
+fn hinted_kzg_read_g1_rejects_malformed_infinity_encodings() {
+    use crate::crypto::bls12_381::hints::HintModeGuard;
+    use jeth_core::advice::bls_hints;
+
+    let _guard = HintModeGuard::enable();
+    let inf = compress(G1Affine::zero());
+    bls_hints::load(Vec::new());
+    kzg_witnesses::load(vec![kzg_witnesses::witness_for_miller_output(
+        &ark_bls12_381::Fq12::one(),
+    )]);
+    assert_eq!(verify(&[0u8; 32], &[0u8; 32], &inf, &inf), Ok(()));
+    bls_hints::assert_exhausted();
+    kzg_witnesses::assert_exhausted();
+
+    let mut inf_with_sign = [0u8; 48];
+    inf_with_sign[0] = 0xe0;
+    let mut inf_nonzero_payload = [0u8; 48];
+    inf_nonzero_payload[0] = 0xc0;
+    inf_nonzero_payload[47] = 0x01;
+    let mut uncompressed_inf = [0u8; 48];
+    uncompressed_inf[0] = 0x40;
+
+    for bad in [inf_with_sign, inf_nonzero_payload, uncompressed_inf] {
+        bls_hints::load(Vec::new());
+        assert_eq!(super::read_g1(&bad), None);
+        bls_hints::assert_exhausted();
+
+        for (c, p) in [(bad, inf), (inf, bad)] {
+            bls_hints::load(Vec::new());
+            kzg_witnesses::load(Vec::new());
+            assert_eq!(
+                verify(&[0u8; 32], &[0u8; 32], &c, &p),
+                Err(PrecompileHalt::BlobVerifyKzgProofFailed)
+            );
+            bls_hints::assert_exhausted();
+            kzg_witnesses::assert_exhausted();
+        }
+    }
 }

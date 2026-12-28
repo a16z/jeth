@@ -1,6 +1,6 @@
 //! Software BLS12-381 precompiles (EIP-2537, addresses `0x0b`..=`0x11`).
 //!
-//! Field inversions, square roots, SWU square-root ratios, Jacobian-to-affine
+//! Field quotients, square roots, SWU square-root ratios, Jacobian-to-affine
 //! normalizations, G1 subgroup membership, and pairing residues route through
 //! `hints` (verified against `FLAG_BLS_HINTS` on `riscv64`).
 
