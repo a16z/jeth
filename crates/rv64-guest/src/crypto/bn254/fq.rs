@@ -105,6 +105,7 @@ pub(super) fn lt(a: &U256, b: &U256) -> bool {
     a.0[0] < b.0[0]
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(always)]
 pub(super) fn add4(a: &U256, b: &U256) -> U256 {
     let (s0, c0) = a.0[0].overflowing_add(b.0[0]);
@@ -130,6 +131,7 @@ pub(super) fn sub4(a: &U256, b: &U256) -> (U256, bool) {
     (U256([d0, d1, d2, d3]), b3a | b3b)
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(always)]
 fn lt_low3(a: &U256, b: &U256) -> bool {
     if a.0[2] != b.0[2] {
@@ -141,12 +143,160 @@ fn lt_low3(a: &U256, b: &U256) -> bool {
     a.0[0] < b.0[0]
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn add_q_limbs(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (mut r0, mut r1, mut r2, mut r3) = (a[0], a[1], a[2], a[3]);
+    // SAFETY: reads only immutable static `Q_MEM`, writes no memory, touches no
+    // stack, and returns `(a + b) mod q` for `a, b < q` (`2q < 2^255`).
+    unsafe {
+        core::arch::asm!(
+            "add  {r0}, {r0}, {b0}",
+            "sltu {c},  {r0}, {b0}",
+            "add  {r1}, {r1}, {b1}",
+            "sltu {t},  {r1}, {b1}",
+            "add  {r1}, {r1}, {c}",
+            "sltu {u},  {r1}, {c}",
+            "or   {c},  {t},  {u}",
+            "add  {r2}, {r2}, {b2}",
+            "sltu {t},  {r2}, {b2}",
+            "add  {r2}, {r2}, {c}",
+            "sltu {u},  {r2}, {c}",
+            "or   {c},  {t},  {u}",
+            "add  {r3}, {r3}, {b3}",
+            "add  {r3}, {r3}, {c}",
+            ".option push",
+            ".option norelax",
+            "1: auipc {q}, %pcrel_hi({q_mem} + 24)",
+            "ld   {t}, %pcrel_lo(1b)({q})",
+            "bltu {r3}, {t}, 4f",
+            "bne  {r3}, {t}, 2f",
+            "addi {q}, {q}, %pcrel_lo(1b)",
+            "ld   {c}, -8({q})",
+            "bltu {r2}, {c}, 4f",
+            "bne  {r2}, {c}, 3f",
+            "ld   {c}, -16({q})",
+            "bltu {r1}, {c}, 4f",
+            "bne  {r1}, {c}, 3f",
+            "ld   {c}, -24({q})",
+            "bltu {r0}, {c}, 4f",
+            "j    3f",
+            "2: addi {q}, {q}, %pcrel_lo(1b)",
+            ".option pop",
+            "3:",
+            "sub  {r3}, {r3}, {t}",
+            "ld   {t}, -24({q})",
+            "sltu {c}, {r0}, {t}",
+            "sub  {r0}, {r0}, {t}",
+            "ld   {t}, -16({q})",
+            "sltu {u}, {r1}, {t}",
+            "sub  {r1}, {r1}, {t}",
+            "sltu {t}, {r1}, {c}",
+            "sub  {r1}, {r1}, {c}",
+            "or   {c}, {u}, {t}",
+            "ld   {t}, -8({q})",
+            "sltu {u}, {r2}, {t}",
+            "sub  {r2}, {r2}, {t}",
+            "sltu {t}, {r2}, {c}",
+            "sub  {r2}, {r2}, {c}",
+            "or   {c}, {u}, {t}",
+            "sub  {r3}, {r3}, {c}",
+            "4:",
+            r0 = inout(reg) r0,
+            r1 = inout(reg) r1,
+            r2 = inout(reg) r2,
+            r3 = inout(reg) r3,
+            b0 = in(reg) b[0],
+            b1 = in(reg) b[1],
+            b2 = in(reg) b[2],
+            b3 = in(reg) b[3],
+            c = out(reg) _,
+            t = out(reg) _,
+            u = out(reg) _,
+            q = out(reg) _,
+            q_mem = sym Q_MEM,
+            options(pure, readonly, nostack),
+        );
+    }
+    [r0, r1, r2, r3]
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn sub_q_limbs(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (mut r0, mut r1, mut r2, mut r3) = (a[0], a[1], a[2], a[3]);
+    // SAFETY: reads only immutable static `Q_MEM`, writes no memory, touches no
+    // stack, and returns `(a - b) mod q` for `a, b < q` (`q < 2^254`, so limb 3
+    // sign bit is set iff `a < b`).
+    unsafe {
+        core::arch::asm!(
+            "sltu {c},  {r0}, {b0}",
+            "sub  {r0}, {r0}, {b0}",
+            "sltu {t},  {r1}, {b1}",
+            "sub  {r1}, {r1}, {b1}",
+            "sltu {u},  {r1}, {c}",
+            "sub  {r1}, {r1}, {c}",
+            "or   {c},  {t},  {u}",
+            "sltu {t},  {r2}, {b2}",
+            "sub  {r2}, {r2}, {b2}",
+            "sltu {u},  {r2}, {c}",
+            "sub  {r2}, {r2}, {c}",
+            "or   {c},  {t},  {u}",
+            "sub  {r3}, {r3}, {b3}",
+            "sub  {r3}, {r3}, {c}",
+            "bgez {r3}, 2f",
+            ".option push",
+            ".option norelax",
+            "1: auipc {q}, %pcrel_hi({q_mem})",
+            "addi {q}, {q}, %pcrel_lo(1b)",
+            ".option pop",
+            "ld   {t}, 0({q})",
+            "add  {r0}, {r0}, {t}",
+            "sltu {c}, {r0}, {t}",
+            "ld   {t}, 8({q})",
+            "add  {r1}, {r1}, {t}",
+            "sltu {u}, {r1}, {t}",
+            "add  {r1}, {r1}, {c}",
+            "sltu {t}, {r1}, {c}",
+            "or   {c}, {u}, {t}",
+            "ld   {t}, 16({q})",
+            "add  {r2}, {r2}, {t}",
+            "sltu {u}, {r2}, {t}",
+            "add  {r2}, {r2}, {c}",
+            "sltu {t}, {r2}, {c}",
+            "or   {c}, {u}, {t}",
+            "ld   {t}, 24({q})",
+            "add  {r3}, {r3}, {t}",
+            "add  {r3}, {r3}, {c}",
+            "2:",
+            r0 = inout(reg) r0,
+            r1 = inout(reg) r1,
+            r2 = inout(reg) r2,
+            r3 = inout(reg) r3,
+            b0 = in(reg) b[0],
+            b1 = in(reg) b[1],
+            b2 = in(reg) b[2],
+            b3 = in(reg) b[3],
+            c = out(reg) _,
+            t = out(reg) _,
+            u = out(reg) _,
+            q = out(reg) _,
+            q_mem = sym Q_MEM,
+            options(pure, readonly, nostack),
+        );
+    }
+    [r0, r1, r2, r3]
+}
+
 /// `a − b mod q` for `a, b < q`, written directly into `out`.
-///
-/// Kept out of line as a leaf function so callers avoid spilling callee-saved
-/// registers and reloading `Q` across Xbigint inline assembly barriers.
-/// `black_box(&Q_MEM)` keeps LLVM from splitting `Q` and `!Q` into seven
-/// separate `.rodata` `auipc`+`ld` constant-pool loads.
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+pub(super) fn sub_q_out<'a>(a: &U256, b: &U256, out: &'a mut MaybeUninit<U256>) -> &'a U256 {
+    out.write(U256(sub_q_limbs(a.0, b.0)))
+}
+
+/// `a − b mod q` for `a, b < q`, written directly into `out`.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(never)]
 pub(super) fn sub_q_out<'a>(a: &U256, b: &U256, out: &'a mut MaybeUninit<U256>) -> &'a U256 {
     let (difference, borrow) = sub4(a, b);
@@ -159,6 +309,14 @@ pub(super) fn sub_q_out<'a>(a: &U256, b: &U256, out: &'a mut MaybeUninit<U256>) 
 }
 
 /// `*dst = *lhs − *dst mod q` for `lhs, dst < q`.
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+pub(super) fn sub_q_rev_assign(lhs: &U256, dst: &mut U256) {
+    dst.0 = sub_q_limbs(lhs.0, dst.0);
+}
+
+/// `*dst = *lhs − *dst mod q` for `lhs, dst < q`.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(never)]
 pub(super) fn sub_q_rev_assign(lhs: &U256, dst: &mut U256) {
     let (difference, borrow) = sub4(lhs, dst);
@@ -170,6 +328,14 @@ pub(super) fn sub_q_rev_assign(lhs: &U256, dst: &mut U256) {
 }
 
 /// `a + b mod q` for `a, b < q`, written directly into `out`; `2q < 2^255`.
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+pub(super) fn add_q_out<'a>(a: &U256, b: &U256, out: &'a mut MaybeUninit<U256>) -> &'a U256 {
+    out.write(U256(add_q_limbs(a.0, b.0)))
+}
+
+/// `a + b mod q` for `a, b < q`, written directly into `out`; `2q < 2^255`.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline(never)]
 pub(super) fn add_q_out<'a>(a: &U256, b: &U256, out: &'a mut MaybeUninit<U256>) -> &'a U256 {
     let q = core::hint::black_box(&Q_MEM);
