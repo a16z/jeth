@@ -284,6 +284,219 @@ impl KzgWitness {
     }
 }
 
+pub mod div_hints;
+
+#[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
+pub(crate) use inspect_block::run_block_with_inspector;
+
+#[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
+mod inspect_block {
+    use alloc::{string::ToString, sync::Arc, vec::Vec};
+    use alloy_consensus::{BlockHeader, Header};
+    use alloy_primitives::{keccak256, Address, Bytes};
+    use core::ops::{Deref, DerefMut};
+    use reth_ethereum_primitives::Block;
+    use reth_evm::{
+        eth::{EthBlockExecutor, EthEvmContext},
+        execute::BlockExecutor,
+        precompiles::PrecompilesMap,
+        revm::{
+            context::{BlockEnv, CfgEnv, Evm as RevmEvm, TxEnv},
+            context_interface::result::{EVMError, HaltReason, ResultAndState},
+            database::State,
+            handler::{instructions::EthInstructions, EthFrame},
+            interpreter::interpreter::EthInterpreter,
+            primitives::hardfork::SpecId,
+            Context, InspectEvm, InspectSystemCallEvm, Inspector,
+        },
+        ConfigureEvm, Evm, EvmEnv,
+    };
+    use reth_evm_ethereum::RethReceiptBuilder;
+    use reth_primitives_traits::SealedHeader;
+    use stateless::{
+        validation::StatelessValidationError, ExecutionWitness, UncompressedPublicKey,
+    };
+
+    use crate::validation::{
+        compute_ancestor_hashes, validate_block_consensus, WitnessDatabase,
+        BLOCKHASH_ANCESTOR_LIMIT,
+    };
+
+    /// Wraps `RevmEvm` so both regular transactions and EIP-4788/2935/7002/7251
+    /// system calls drive the `Inspector`, matching guest opcode order.
+    struct SystemInspectingEvm<DB: reth_evm::Database, I> {
+        inner: RevmEvm<
+            EthEvmContext<DB>,
+            I,
+            EthInstructions<EthInterpreter, EthEvmContext<DB>>,
+            PrecompilesMap,
+            EthFrame,
+        >,
+    }
+
+    impl<DB: reth_evm::Database, I> Deref for SystemInspectingEvm<DB, I> {
+        type Target = EthEvmContext<DB>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner.ctx
+        }
+    }
+
+    impl<DB: reth_evm::Database, I> DerefMut for SystemInspectingEvm<DB, I> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.inner.ctx
+        }
+    }
+
+    impl<DB, I> Evm for SystemInspectingEvm<DB, I>
+    where
+        DB: reth_evm::Database,
+        I: Inspector<EthEvmContext<DB>>,
+    {
+        type DB = DB;
+        type Tx = TxEnv;
+        type Error = EVMError<DB::Error>;
+        type HaltReason = HaltReason;
+        type Spec = SpecId;
+        type BlockEnv = BlockEnv;
+        type Precompiles = PrecompilesMap;
+        type Inspector = I;
+
+        fn block(&self) -> &Self::BlockEnv {
+            &self.block
+        }
+
+        fn cfg_env(&self) -> &CfgEnv<Self::Spec> {
+            &self.cfg
+        }
+
+        fn chain_id(&self) -> u64 {
+            self.cfg.chain_id
+        }
+
+        fn transact_raw(
+            &mut self,
+            tx: Self::Tx,
+        ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
+            self.inner.inspect_tx(tx)
+        }
+
+        fn transact_system_call(
+            &mut self,
+            caller: Address,
+            contract: Address,
+            data: Bytes,
+        ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
+            self.inner
+                .inspect_system_call_with_caller(caller, contract, data)
+        }
+
+        fn finish(self) -> (Self::DB, EvmEnv<Self::Spec>) {
+            let Context {
+                block: block_env,
+                cfg: cfg_env,
+                journaled_state,
+                ..
+            } = self.inner.ctx;
+            (journaled_state.database, EvmEnv { block_env, cfg_env })
+        }
+
+        fn set_inspector_enabled(&mut self, _enabled: bool) {}
+
+        fn components(&self) -> (&Self::DB, &Self::Inspector, &Self::Precompiles) {
+            (
+                &self.inner.ctx.journaled_state.database,
+                &self.inner.inspector,
+                &self.inner.precompiles,
+            )
+        }
+
+        fn components_mut(
+            &mut self,
+        ) -> (&mut Self::DB, &mut Self::Inspector, &mut Self::Precompiles) {
+            (
+                &mut self.inner.ctx.journaled_state.database,
+                &mut self.inner.inspector,
+                &mut self.inner.precompiles,
+            )
+        }
+    }
+
+    fn exec_error(e: impl ToString) -> StatelessValidationError {
+        StatelessValidationError::StatelessExecutionFailed(e.to_string())
+    }
+
+    pub(crate) fn run_block_with_inspector<I>(
+        block: &Block,
+        signers: &[UncompressedPublicKey],
+        witness: &ExecutionWitness,
+        chain_spec: &crate::ChainSpec,
+        inspector: &mut I,
+    ) -> Result<(), StatelessValidationError>
+    where
+        for<'a> I: Inspector<
+            EthEvmContext<&'a mut State<WitnessDatabase<'a, crate::Trie>>>,
+            EthInterpreter,
+        >,
+    {
+        let current_block = crate::recover_block(block.clone(), signers.to_vec())?;
+        let chain_spec = Arc::new(chain_spec.clone());
+        let evm_config = crate::EthEvmConfig::new(chain_spec.clone());
+
+        let mut ancestor_headers: Vec<_> = witness
+            .headers
+            .iter()
+            .map(|bytes| {
+                let hash = keccak256(bytes);
+                alloy_rlp::decode_exact::<Header>(bytes)
+                    .map(|h| SealedHeader::new(h, hash))
+                    .map_err(|_| StatelessValidationError::HeaderDeserializationFailed)
+            })
+            .collect::<Result<_, _>>()?;
+        ancestor_headers.sort_by_key(|header| header.number());
+        let count = ancestor_headers.len();
+        if count > BLOCKHASH_ANCESTOR_LIMIT {
+            return Err(StatelessValidationError::AncestorHeaderLimitExceeded {
+                count,
+                limit: BLOCKHASH_ANCESTOR_LIMIT,
+            });
+        }
+        let ancestor_hashes = compute_ancestor_hashes(&current_block, &ancestor_headers)?;
+        let parent = ancestor_headers
+            .last()
+            .ok_or(StatelessValidationError::MissingAncestorHeader)?;
+        validate_block_consensus(chain_spec.clone(), &current_block, parent)?;
+
+        let (trie, bytecode) = crate::Trie::new_with_codes(witness, parent.state_root)?;
+        let db = WitnessDatabase::new(&trie, bytecode, ancestor_hashes);
+        let mut state = State::builder().with_database(db).build();
+
+        let evm_env = evm_config
+            .evm_env(current_block.sealed_block().header())
+            .map_err(exec_error)?;
+        let evm = evm_config.evm_with_env_and_inspector(&mut state, evm_env, inspector);
+        let ctx = evm_config
+            .context_for_block(current_block.sealed_block())
+            .map_err(exec_error)?;
+        let mut executor = EthBlockExecutor::new(
+            SystemInspectingEvm {
+                inner: evm.into_inner(),
+            },
+            ctx,
+            chain_spec,
+            RethReceiptBuilder::default(),
+        );
+        executor.apply_pre_execution_changes().map_err(exec_error)?;
+        for tx in current_block.transactions_recovered() {
+            executor.execute_transaction(tx).map_err(exec_error)?;
+        }
+        executor
+            .apply_post_execution_changes()
+            .map_err(exec_error)?;
+        Ok(())
+    }
+}
+
 /// Queue and ePrint 2024/640 math for KZG pairing residue witnesses.
 pub mod kzg_witnesses {
     use super::KzgWitness;
@@ -451,36 +664,24 @@ pub mod kzg_witnesses {
     #[cfg(all(feature = "std", not(all(target_arch = "riscv64", target_os = "none"))))]
     mod host {
         use super::{std, witness_for_miller_output, KzgWitness};
-        use alloc::{string::ToString, sync::Arc, vec::Vec};
-        use alloy_consensus::{BlockHeader, Header};
-        use alloy_primitives::{keccak256, Bytes};
+        use alloc::vec::Vec;
+        use alloy_primitives::Bytes;
         use ark_bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
         use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
         use ark_ff::{BigInt, PrimeField};
         use ark_serialize::CanonicalDeserialize;
         use reth_ethereum_primitives::Block;
-        use reth_evm::{
-            execute::BlockExecutor,
-            revm::{
-                context_interface::ContextTr,
-                database::State,
-                interpreter::{interpreter::EthInterpreter, CallInputs, CallOutcome},
-                precompile::{
-                    bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
-                    kzg_point_evaluation::{self, kzg_to_versioned_hash},
-                },
-                Inspector,
+        use reth_evm::revm::{
+            context_interface::ContextTr,
+            interpreter::{interpreter::EthInterpreter, CallInputs, CallOutcome},
+            precompile::{
+                bls12_381_const::TRUSTED_SETUP_TAU_G2_BYTES,
+                kzg_point_evaluation::{self, kzg_to_versioned_hash},
             },
-            ConfigureEvm,
+            Inspector,
         };
-        use reth_primitives_traits::SealedHeader;
         use stateless::{
             validation::StatelessValidationError, ExecutionWitness, UncompressedPublicKey,
-        };
-
-        use crate::validation::{
-            compute_ancestor_hashes, validate_block_consensus, WitnessDatabase,
-            BLOCKHASH_ANCESTOR_LIMIT,
         };
 
         type Prepared = <Bls12_381 as Pairing>::G2Prepared;
@@ -571,10 +772,6 @@ pub mod kzg_witnesses {
             }
         }
 
-        fn exec_error(e: impl ToString) -> StatelessValidationError {
-            StatelessValidationError::StatelessExecutionFailed(e.to_string())
-        }
-
         /// Execute `block` natively over the unfiltered `witness` and return one
         /// [`KzgWitness`] per EIP-4844 point-evaluation call that reaches the
         /// pairing check, in guest execution order.
@@ -583,58 +780,17 @@ pub mod kzg_witnesses {
             signers: &[UncompressedPublicKey],
             witness: &ExecutionWitness,
         ) -> Result<Vec<KzgWitness>, StatelessValidationError> {
-            let current_block = crate::recover_block(block.clone(), signers.to_vec())?;
-            let chain_spec = Arc::new(crate::mainnet_spec());
-            let evm_config = crate::EthEvmConfig::new(chain_spec.clone());
-
-            let mut ancestor_headers: Vec<_> = witness
-                .headers
-                .iter()
-                .map(|bytes| {
-                    let hash = keccak256(bytes);
-                    alloy_rlp::decode_exact::<Header>(bytes)
-                        .map(|h| SealedHeader::new(h, hash))
-                        .map_err(|_| StatelessValidationError::HeaderDeserializationFailed)
-                })
-                .collect::<Result<_, _>>()?;
-            ancestor_headers.sort_by_key(|header| header.number());
-            let count = ancestor_headers.len();
-            if count > BLOCKHASH_ANCESTOR_LIMIT {
-                return Err(StatelessValidationError::AncestorHeaderLimitExceeded {
-                    count,
-                    limit: BLOCKHASH_ANCESTOR_LIMIT,
-                });
-            }
-            let ancestor_hashes = compute_ancestor_hashes(&current_block, &ancestor_headers)?;
-            let parent = ancestor_headers
-                .last()
-                .ok_or(StatelessValidationError::MissingAncestorHeader)?;
-            validate_block_consensus(chain_spec, &current_block, parent)?;
-
-            let (trie, bytecode) = crate::Trie::new_with_codes(witness, parent.state_root)?;
-            let db = WitnessDatabase::new(&trie, bytecode, ancestor_hashes);
-            let mut state = State::builder().with_database(db).build();
-
             let mut collector = KzgCollector {
                 pending: Vec::new(),
                 witnesses: Vec::new(),
             };
-            let evm_env = evm_config
-                .evm_env(current_block.sealed_block().header())
-                .map_err(exec_error)?;
-            let evm = evm_config.evm_with_env_and_inspector(&mut state, evm_env, &mut collector);
-            let ctx = evm_config
-                .context_for_block(current_block.sealed_block())
-                .map_err(exec_error)?;
-            let mut executor = evm_config.create_executor(evm, ctx);
-            executor.apply_pre_execution_changes().map_err(exec_error)?;
-            for tx in current_block.transactions_recovered() {
-                executor.execute_transaction(tx).map_err(exec_error)?;
-            }
-            executor
-                .apply_post_execution_changes()
-                .map_err(exec_error)?;
-
+            crate::advice::run_block_with_inspector(
+                block,
+                signers,
+                witness,
+                &crate::mainnet_spec(),
+                &mut collector,
+            )?;
             Ok(collector.witnesses)
         }
     }

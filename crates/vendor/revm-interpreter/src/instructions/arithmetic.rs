@@ -68,6 +68,7 @@ fn mul_by_word(value: U256, word: u64) -> U256 {
 
 // Division by zero is an EVM zero result. For two one-limb operands the
 // quotient is also one limb; retain the ordinary U256 algorithm otherwise.
+#[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
 #[inline(always)]
 pub(super) fn div_word(a: U256, b: &mut U256) {
     if b.is_zero() {
@@ -80,6 +81,30 @@ pub(super) fn div_word(a: U256, b: &mut U256) {
     } else {
         *b = a.wrapping_div(*b);
     }
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+#[inline(always)]
+pub(super) fn div_word(a: U256, b: &mut U256) {
+    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
+    // 32 bytes from `a` and `b` and rewrites `b` in place.
+    unsafe { jeth_div_u256(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr()) }
+}
+
+#[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+#[inline(always)]
+pub(super) fn rem_word(a: &U256, b: &mut U256) {
+    if !b.is_zero() {
+        *b = a.wrapping_rem(*b);
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+#[inline(always)]
+pub(super) fn rem_word(a: &U256, b: &mut U256) {
+    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
+    // 32 bytes from `a` and `b` and rewrites `b` in place.
+    unsafe { jeth_rem_u256(a.as_limbs().as_ptr(), b.as_limbs_mut().as_mut_ptr()) }
 }
 
 /// Implements the ADD instruction - adds two values from stack.
@@ -156,9 +181,7 @@ pub fn rem<WIRE: InterpreterTypes, H: ?Sized>(
     let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, MOD);
     popn_top!([op1], op2, interpreter);
-    if !op2.is_zero() {
-        *op2 = op1.wrapping_rem(*op2);
-    }
+    rem_word(&op1, op2);
     ip
 }
 
@@ -186,7 +209,7 @@ pub fn addmod<WIRE: InterpreterTypes, H: ?Sized>(
     let mut interpreter = context.into_interpreter();
     static_gas!(interpreter, ADDMOD);
     popn_top!([op1, op2], op3, interpreter);
-    *op3 = op1.add_mod(op2, *op3);
+    add_mod(&op1, &op2, op3);
     ip
 }
 
@@ -204,14 +227,62 @@ pub fn mulmod<WIRE: InterpreterTypes, H: ?Sized>(
     ip
 }
 
-#[cfg(feature = "bigint-inline")]
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+unsafe extern "C" {
+    fn jeth_div_u256(a: *const u64, b: *mut u64);
+    fn jeth_rem_u256(a: *const u64, b: *mut u64);
+    fn jeth_add_mod_u256(a: *const u64, b: *const u64, m: *mut u64);
+    fn jeth_mul_mod_u256(a: *const u64, b: *const u64, m: *mut u64);
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+#[inline(always)]
+fn add_mod(a: &U256, b: &U256, m: &mut U256) {
+    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
+    // 32 bytes from `a`, `b`, and `m` and rewrites `m` in place.
+    unsafe {
+        jeth_add_mod_u256(
+            a.as_limbs().as_ptr(),
+            b.as_limbs().as_ptr(),
+            m.as_limbs_mut().as_mut_ptr(),
+        )
+    }
+}
+
+#[cfg(not(all(target_arch = "riscv64", feature = "div-hints")))]
+#[inline(always)]
+fn add_mod(a: &U256, b: &U256, m: &mut U256) {
+    *m = a.add_mod(*b, *m);
+}
+
+#[cfg(all(
+    feature = "bigint-inline",
+    not(all(target_arch = "riscv64", feature = "div-hints"))
+))]
 unsafe extern "C" {
     /// jeth hook, defined in jeth-core's `bigint.rs`: `(a * b) % m`, the
     /// remainder written over `m` (zero when `m` is zero).
     fn jeth_mul_mod(a: *const u64, b: *const u64, m: *mut u64);
 }
 
-#[cfg(feature = "bigint-inline")]
+#[cfg(all(target_arch = "riscv64", feature = "div-hints"))]
+#[inline(always)]
+fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
+    // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
+    // 32 bytes from `a`, `b`, and `m` and rewrites `m` in place.
+    unsafe {
+        jeth_mul_mod_u256(
+            a.as_limbs().as_ptr(),
+            b.as_limbs().as_ptr(),
+            m.as_limbs_mut().as_mut_ptr(),
+        )
+    }
+}
+
+#[cfg(all(
+    feature = "bigint-inline",
+    not(all(target_arch = "riscv64", feature = "div-hints"))
+))]
 #[inline(always)]
 fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     // SAFETY: `U256` is `repr(transparent)` over `[u64; 4]`; the hook reads
@@ -225,7 +296,10 @@ fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     }
 }
 
-#[cfg(not(feature = "bigint-inline"))]
+#[cfg(not(any(
+    feature = "bigint-inline",
+    all(target_arch = "riscv64", feature = "div-hints")
+)))]
 #[inline(always)]
 fn mul_mod(a: &U256, b: &U256, m: &mut U256) {
     *m = a.mul_mod(*b, *m);

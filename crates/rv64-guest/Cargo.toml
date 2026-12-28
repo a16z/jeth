@@ -8,7 +8,7 @@ publish = false
 
 [features]
 custom0-keccak = ["alloy-primitives/native-keccak"]
-xbigint = ["dep:secp256k1-xbigint", "secp256k1-xbigint/xbigint", "ark-ff/xbigint-bn254"]
+xbigint = ["dep:secp256k1-xbigint", "secp256k1-xbigint/xbigint", "ark-ff/xbigint-bn254", "revm-interpreter/div-hints"]
 # Jump fusion in the vendored interpreter's run loop (see crates/guest/Cargo.toml).
 # It needs one copy of each compared handler, which build.sh checks in the ELF.
 push-jump-fusion = ["revm-interpreter/push-jump-fusion"]
@@ -23,7 +23,7 @@ alloy-eip7702 = { version = "=0.6.3", default-features = false, features = ["jol
 alloy-primitives = { version = "=1.6.1", default-features = false }
 k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa"] }
 revm-precompile = { version = "=34.0.0", default-features = false }
-# Direct dependency only to reach the vendored crate's `push-jump-fusion` feature.
+# Direct dependency to reach the vendored crate's `push-jump-fusion` and `div-hints` features.
 revm-interpreter = { version = "=35.0.1", default-features = false }
 secp256k1 = { version = "=0.30.0", default-features = false, features = ["recovery"] }
 secp256k1-xbigint = { path = "../vendor/secp256k1-xbigint", default-features = false, optional = true }

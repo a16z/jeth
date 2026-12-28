@@ -10,6 +10,8 @@ mod block_allocator;
 extern crate alloc;
 #[cfg(any(target_arch = "riscv64", test))]
 mod crypto;
+#[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
+mod div_mulmod;
 #[cfg(any(all(target_arch = "riscv64", feature = "custom0-keccak"), test))]
 mod keccak;
 #[cfg(any(target_arch = "riscv64", test))]

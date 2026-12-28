@@ -331,6 +331,9 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
         &chain_spec,
     )
     .context("computing secp256k1 hints")?;
+    let div_hints =
+        jeth_core::advice::div_hints::compute_for_block(&block, &signers, &witness, &chain_spec)
+            .context("computing division hints")?;
     let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         &block_rlp,
         &signers,
@@ -340,6 +343,7 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
         jeth_core::container::BlockHints {
             kzg_witnesses: &[],
             secp_hints: Some(&secp_hints),
+            div_hints: &div_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;

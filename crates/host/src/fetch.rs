@@ -75,6 +75,7 @@ pub fn run(
         signers,
         witness,
     };
+    let mainnet = jeth_core::mainnet_spec();
     let kzg_witnesses = jeth_core::advice::kzg_witnesses::compute_for_block(
         &input.block,
         &input.signers,
@@ -88,6 +89,13 @@ pub fn run(
         &jeth_core::ChainSpec::mainnet(),
     )
     .context("computing secp256k1 hints")?;
+    let div_hints = jeth_core::advice::div_hints::compute_for_block(
+        &input.block,
+        &input.signers,
+        &input.witness,
+        &mainnet,
+    )
+    .context("computing division hints")?;
     let (library_id, coverage) =
         crate::library::filter_witness(&mut input.witness, library_manifest)?;
     let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
@@ -99,6 +107,7 @@ pub fn run(
         jeth_core::container::BlockHints {
             kzg_witnesses: &kzg_witnesses,
             secp_hints: Some(&secp_hints),
+            div_hints: &div_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;

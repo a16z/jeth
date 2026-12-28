@@ -949,6 +949,13 @@ fn write_block_dir(
         &ChainSpec::osaka_from_genesis(),
     )
     .context("computing secp256k1 hints")?;
+    let div_hints = jeth_core::advice::div_hints::compute_for_block(
+        &converted.block,
+        &converted.signers,
+        raw_witness,
+        &ChainSpec::osaka_from_genesis(),
+    )
+    .context("computing division hints")?;
     let mut filtered_witness = raw_witness.clone();
     let (library_id, coverage) = match library_manifest.filter(|path| !path.is_empty()) {
         Some(manifest) => {
@@ -966,6 +973,7 @@ fn write_block_dir(
         jeth_core::container::BlockHints {
             kzg_witnesses: &[],
             secp_hints: Some(&secp_hints),
+            div_hints: &div_hints,
         },
     )
     .map_err(anyhow::Error::msg)?;
