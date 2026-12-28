@@ -942,6 +942,13 @@ fn write_block_dir(
     library_manifest: Option<&str>,
 ) -> Result<PathBuf> {
     let raw_witness = &converted.witness;
+    let secp_hints = jeth_core::container::secp_hints::compute_for_block(
+        &converted.block,
+        &converted.signers,
+        raw_witness,
+        &ChainSpec::osaka_from_genesis(),
+    )
+    .context("computing secp256k1 hints")?;
     let mut filtered_witness = raw_witness.clone();
     let (library_id, coverage) = match library_manifest.filter(|path| !path.is_empty()) {
         Some(manifest) => {
@@ -950,12 +957,16 @@ fn write_block_dir(
         }
         None => ([0u8; 32], None),
     };
-    let input_bytes = jeth_core::container::ContainerWriter::write(
+    let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         converted.block_rlp.as_ref(),
         &converted.signers,
         &filtered_witness,
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
+        jeth_core::container::BlockHints {
+            kzg_witnesses: &[],
+            secp_hints: Some(&secp_hints),
+        },
     )
     .map_err(anyhow::Error::msg)?;
 

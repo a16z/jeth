@@ -1,3 +1,5 @@
+pub mod hints;
+
 use crate::UncompressedPublicKey;
 use alloc::vec::Vec;
 use alloy_primitives::Address;
@@ -147,9 +149,6 @@ fn verify_tx_batch(
     transactions: &[TransactionSigned],
     is_homestead: bool,
 ) -> Result<Vec<Address>, StatelessValidationError> {
-    if transactions.is_empty() {
-        return Ok(Vec::new());
-    }
     let (items, senders) = prepare_tx_batch(public_keys, transactions, is_homestead)?;
     // SAFETY: `jeth_verify_tx_batch` is exported by `crates/rv64-guest/src/crypto.rs`
     // with the identical `TxSignature` layout; `items` is live for `items.len()`.

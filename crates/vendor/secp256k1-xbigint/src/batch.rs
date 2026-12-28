@@ -7,7 +7,7 @@
 //! challenge `λ_i ∈ [0, 2^128)` weights `R_i` directly (one MSM term instead
 //! of two GLV halves) while only deduplicated keys `Q_j` and `G` are GLV-split.
 
-use crate::arithmetic::{add4, add_mod, lt_n, lt_p};
+use crate::arithmetic::{add4, add_mod, add_p, lt_n, lt_p};
 use crate::curve::{Affine, Ctx, BETA, G_LAMBDA_X, G_ODD};
 use crate::{Backend, Modulus, N, U256, ZERO};
 use alloc::vec;
@@ -23,17 +23,86 @@ pub struct BatchItem {
     pub s: U256,
     /// Recovery id `v ∈ [0, 3]`: bit 0 is `R.y`'s parity, bit 1 selects `R.x = r + N`.
     pub v: u8,
-    /// Claimed uncompressed public key `(Q.x, Q.y)`.
-    pub key: [U256; 2],
+    /// Hinted ordinate `R.y` for the nonce point `R`, checked on-curve with parity `v & 1`.
+    pub r_y: U256,
+    /// Claimed uncompressed public key `(Q.x, Q.y)`, or `None` to verify `s·R − z·G = ∞`.
+    /// Callers checking transaction signatures must always pass `Some`.
+    pub key: Option<[U256; 2]>,
 }
 
-/// Verifies every item in `items` against its claimed public key.
+/// A [`BatchItem`] whose scalar bounds, hinted `R`, and optional `Q` have been
+/// validated on secp256k1. Private fields force construction through [`Self::new`].
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedBatchItem {
+    z: U256,
+    r: U256,
+    s: U256,
+    nonce: Affine,
+    key: Option<Affine>,
+}
+
+impl VerifiedBatchItem {
+    /// Validates scalar bounds, hinted `R_y` parity and curve membership, and
+    /// optional `Q` curve membership.
+    pub fn new<B: Backend>(backend: &mut B, item: &BatchItem) -> Option<Self> {
+        let mut f = Ctx { backend };
+        let x = check_recovery_range(&item.r, &item.s, item.v)?;
+        let nonce = lift_nonce(&mut f, x, item.v, &item.r_y)?;
+        let key = match item.key {
+            Some(ref coords) => Some(parse_key(&mut f, coords)?),
+            None => None,
+        };
+        Some(Self {
+            z: item.z,
+            r: item.r,
+            s: item.s,
+            nonce,
+            key,
+        })
+    }
+}
+
+/// Checks cheap recovery range bounds (`v ≤ 3`, `1 ≤ r < N`, `1 ≤ s < N`, and
+/// `R.x = r + (v >> 1)·N < P`), returning `R.x` on success.
+pub fn check_recovery_range(r: &U256, s: &U256, v: u8) -> Option<U256> {
+    if v > 3 || r.is_zero() || !lt_n(r) || s.is_zero() || !lt_n(s) {
+        return None;
+    }
+    if v >= 2 {
+        let (x, carry) = add4(r, &N);
+        if carry || !lt_p(&x) {
+            return None;
+        }
+        Some(x)
+    } else {
+        Some(*r)
+    }
+}
+
+/// Verifies that `α = x³ + 7 mod P` is a quadratic non-residue via a witness
+/// `root_y` satisfying `0 < root_y < P` and `root_y² + α ≡ 0 (mod P)`.
 ///
-/// Rejects any item with `v > 3`, `r` or `s` outside `[1, N)`, `R.x ≥ P` or
-/// non-residue `R.x³ + 7`, a key coordinate `≥ P`, a key off the curve
-/// (including `(0, 0)`), a recovered key at infinity, or a mismatched key,
-/// recovery id, or message. High `s` is accepted here; callers enforcing EIP-2
-/// bound `s` before calling.
+/// Because `P ≡ 3 (mod 4)`, `-1` is a non-residue mod `P`, so `α ≡ -root_y²`
+/// with `root_y ≠ 0` holds iff `α` is strictly a non-residue (rejecting curve
+/// points and `α = 0`).
+pub fn check_non_residue<B: Backend>(backend: &mut B, x: &U256, root_y: &U256) -> bool {
+    if !lt_p(x) || root_y.is_zero() || !lt_p(root_y) {
+        return false;
+    }
+    let mut f = Ctx { backend };
+    let alpha = f.curve_rhs(x);
+    let mut y2 = MaybeUninit::<U256>::uninit();
+    let y2 = f.backend.mul_into(Modulus::Base, root_y, root_y, &mut y2);
+    add_p(y2, &alpha).is_zero()
+}
+
+/// Verifies every item in `items` against its claimed public key (or infinity when
+/// `key` is `None`).
+///
+/// Rejects any item with `v > 3`, `r` or `s` outside `[1, N)`, `R.x ≥ P`, invalid
+/// or mismatched `r_y`, a key coordinate `≥ P` or off the curve (including `(0, 0)`),
+/// or a mismatched key, recovery id, or message. High `s` is accepted here; callers
+/// enforcing EIP-2 bound `s` before calling.
 ///
 /// `hash` must be a 256-bit cryptographic hash (Keccak-256 in the guest) used
 /// to derive the Fiat-Shamir batch challenges; soundness error is at most
@@ -41,6 +110,28 @@ pub struct BatchItem {
 pub fn verify_batch<B: Backend>(
     backend: &mut B,
     items: &[BatchItem],
+    hash: impl FnMut(&[u8]) -> [u8; 32],
+) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let mut checked = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(verified) = VerifiedBatchItem::new(backend, item) else {
+            return false;
+        };
+        checked.push(verified);
+    }
+    verify_checked_batch(backend, &checked, hash)
+}
+
+/// Runs the Fiat-Shamir MSM over pre-validated [`VerifiedBatchItem`]s.
+///
+/// Each `Some(Q)` item verifies `R_i − (r_i·s_i⁻¹)·Q_i − (z_i·s_i⁻¹)·G = ∞`;
+/// each `None` item verifies `R_i − (z_i·s_i⁻¹)·G = ∞`.
+pub fn verify_checked_batch<B: Backend>(
+    backend: &mut B,
+    items: &[VerifiedBatchItem],
     mut hash: impl FnMut(&[u8]) -> [u8; 32],
 ) -> bool {
     if items.is_empty() {
@@ -57,20 +148,20 @@ pub fn verify_batch<B: Backend>(
     transcript[TRANSCRIPT_DOMAIN.len()..header_len]
         .copy_from_slice(&(items.len() as u64).to_le_bytes());
 
-    let mut points = Vec::with_capacity(items.len());
     let (records, _) = transcript[header_len..].as_chunks_mut::<224>();
     for (item, record) in items.iter().zip(records) {
-        let Some((nonce, key)) = parse_item(&mut f, item) else {
-            return false;
-        };
-        write_u256_le(&mut record[0..32], &nonce.x);
-        write_u256_le(&mut record[32..64], &nonce.y);
+        write_u256_le(&mut record[0..32], &item.nonce.x);
+        write_u256_le(&mut record[32..64], &item.nonce.y);
         write_u256_le(&mut record[64..96], &item.z);
         write_u256_le(&mut record[96..128], &item.r);
         write_u256_le(&mut record[128..160], &item.s);
-        write_u256_le(&mut record[160..192], &key.x);
-        write_u256_le(&mut record[192..224], &key.y);
-        points.push((nonce, key));
+        // `(0, 0)` is off secp256k1, so `None` transcript records are disjoint from every `Some`.
+        let (kx, ky) = match item.key {
+            Some(ref key) => (&key.x, &key.y),
+            None => (&ZERO, &ZERO),
+        };
+        write_u256_le(&mut record[160..192], kx);
+        write_u256_le(&mut record[192..224], ky);
     }
 
     let digest = hash(&transcript);
@@ -90,7 +181,7 @@ pub fn verify_batch<B: Backend>(
     let mut lam_s_inv = MaybeUninit::<U256>::uninit();
     let mut coeff = MaybeUninit::<U256>::uninit();
 
-    for (i, (item, &(nonce, key))) in items.iter().zip(points.iter()).enumerate() {
+    for (i, item) in items.iter().enumerate() {
         if i & 1 == 0 {
             let block = (i >> 1) as u64;
             chal_buf[CHALLENGE_DOMAIN.len() + 32..].copy_from_slice(&block.to_le_bytes());
@@ -105,7 +196,7 @@ pub fn verify_batch<B: Backend>(
         }
         raw_terms.push(RawTerm {
             scalar: lambda,
-            point: nonce,
+            point: item.nonce,
         });
 
         let lam_u256 = U256::from_u128(lambda);
@@ -113,12 +204,14 @@ pub fn verify_batch<B: Backend>(
         let lam_s_inv = f
             .backend
             .mul_into(Modulus::Order, &lam_u256, s_inv, &mut lam_s_inv);
-        let q_coeff = f
-            .backend
-            .mul_into(Modulus::Order, lam_s_inv, &item.r, &mut coeff);
-        match key_index.find_or_insert(&unique_keys, &key, unique_keys.len()) {
-            Some(slot) => unique_keys[slot].0 = add_mod(&unique_keys[slot].0, q_coeff, &N),
-            None => unique_keys.push((*q_coeff, key)),
+        if let Some(key) = item.key {
+            let q_coeff = f
+                .backend
+                .mul_into(Modulus::Order, lam_s_inv, &item.r, &mut coeff);
+            match key_index.find_or_insert(&unique_keys, &key, unique_keys.len()) {
+                Some(slot) => unique_keys[slot].0 = add_mod(&unique_keys[slot].0, q_coeff, &N),
+                None => unique_keys.push((*q_coeff, key)),
+            }
         }
         let g_coeff = f
             .backend
@@ -197,18 +290,9 @@ pub fn verify_batch<B: Backend>(
     pippenger(&mut f, &raw_terms)
 }
 
-fn parse_item<B: Backend>(f: &mut Ctx<'_, B>, item: &BatchItem) -> Option<(Affine, Affine)> {
-    if item.v > 3 || item.r.is_zero() || !lt_n(&item.r) || item.s.is_zero() || !lt_n(&item.s) {
-        return None;
-    }
-    let key = parse_key(f, &item.key)?;
-    let nonce = lift_nonce(f, &item.r, item.v)?;
-    Some((nonce, key))
-}
-
 fn parse_key<B: Backend>(f: &mut Ctx<'_, B>, key: &[U256; 2]) -> Option<Affine> {
     let [x, y] = *key;
-    if !lt_p(&x) || !lt_p(&y) {
+    if !lt_p(&x) || y.is_zero() || !lt_p(&y) {
         return None;
     }
     let rhs = f.curve_rhs(&x);
@@ -217,23 +301,14 @@ fn parse_key<B: Backend>(f: &mut Ctx<'_, B>, key: &[U256; 2]) -> Option<Affine> 
     (*y2 == rhs).then_some(Affine { x, y })
 }
 
-/// Lifts `(r, v)` to the nonce point `R` on secp256k1.
-fn lift_nonce<B: Backend>(f: &mut Ctx<'_, B>, r: &U256, v: u8) -> Option<Affine> {
-    let x = if v >= 2 {
-        let (x, carry) = add4(r, &N);
-        if carry || !lt_p(&x) {
-            return None;
-        }
-        x
-    } else {
-        *r
-    };
-    let alpha = f.curve_rhs(&x);
-    let mut y = f.fsqrt(&alpha)?;
-    if (y[0] & 1) != u64::from(v & 1) {
-        y = f.fneg_nonzero(&y);
+fn lift_nonce<B: Backend>(f: &mut Ctx<'_, B>, x: U256, v: u8, r_y: &U256) -> Option<Affine> {
+    if r_y.is_zero() || !lt_p(r_y) || (r_y[0] & 1) != u64::from(v & 1) {
+        return None;
     }
-    Some(Affine { x, y })
+    let alpha = f.curve_rhs(&x);
+    let mut y2 = MaybeUninit::<U256>::uninit();
+    let y2 = f.backend.mul_into(Modulus::Base, r_y, r_y, &mut y2);
+    (*y2 == alpha).then_some(Affine { x, y: *r_y })
 }
 
 #[inline(always)]
@@ -644,7 +719,8 @@ mod tests {
             r,
             s,
             v,
-            key: [q.x, q.y],
+            r_y: r_pt.y,
+            key: Some([q.x, q.y]),
         }
     }
 
@@ -666,30 +742,42 @@ mod tests {
         let item_above_n = make_item(&d0, &rand_scalar(&mut rng), z_above_n);
         let item_zero_z = make_item(&d1, &rand_scalar(&mut rng), ZERO);
         let item_neg_key = make_item(&d_neg, &rand_scalar(&mut rng), rand_scalar(&mut rng));
-        assert_eq!(item0.key[0], item_neg_key.key[0]);
-        assert_ne!(item0.key[1], item_neg_key.key[1]);
+        assert_eq!(item0.key.unwrap()[0], item_neg_key.key.unwrap()[0]);
+        assert_ne!(item0.key.unwrap()[1], item_neg_key.key.unwrap()[1]);
 
         // `r = s = 2`, `z = 0`, `v = 2` (`R.x = N + 2 < P`, even `R.y`) satisfies `r⁻¹·(s·R − z·G) = R`.
         let r_v2 = U256([2, 0, 0, 0]);
+        let r_y_v2 = U256([
+            0xc6af_9bb9_cd96_2a5c,
+            0x2715_3254_788d_d974,
+            0xcfda_3434_1568_bf11,
+            0xc94e_559d_1488_3e68,
+        ]);
         let item_v2 = BatchItem {
             z: ZERO,
             r: r_v2,
             s: r_v2,
             v: 2,
-            key: [
-                add4(&N, &r_v2).0,
-                U256([
-                    0xc6af_9bb9_cd96_2a5c,
-                    0x2715_3254_788d_d974,
-                    0xcfda_3434_1568_bf11,
-                    0xc94e_559d_1488_3e68,
-                ]),
-            ],
+            r_y: r_y_v2,
+            key: Some([add4(&N, &r_v2).0, r_y_v2]),
         };
 
         let mut item_high_s = item0;
         item_high_s.s = sub_mod(&ZERO, &item0.s, &N);
         item_high_s.v ^= 1;
+        item_high_s.r_y = sub4(&P, &item0.r_y).0;
+
+        // `R = G`, `s = 1`, `z = 1` gives `s·R − z·G = ∞`, accepted with `key: None`.
+        let g = G_ODD[0];
+        let item_inf = BatchItem {
+            z: ONE,
+            r: g.x,
+            s: ONE,
+            v: (g.y[0] & 1) as u8,
+            r_y: g.y,
+            key: None,
+        };
+        assert!(verify_batch(&mut backend, &[item_inf], keccak256));
 
         let mut batch = vec![
             item0,
@@ -698,6 +786,7 @@ mod tests {
             item_neg_key,
             item_v2,
             item_high_s,
+            item_inf,
         ];
         assert!(verify_batch(&mut backend, &batch, keccak256));
         for _ in 0..6 {
@@ -733,7 +822,28 @@ mod tests {
 
         let mut bad = valid0;
         bad.v ^= 1;
-        check_rejected(bad, "flipped parity");
+        check_rejected(bad, "flipped parity with old r_y");
+
+        let mut bad = valid0;
+        bad.v ^= 1;
+        bad.r_y = sub4(&P, &valid0.r_y).0;
+        check_rejected(bad, "flipped parity with negated r_y");
+
+        let mut bad = valid0;
+        bad.r_y = sub4(&P, &valid0.r_y).0;
+        check_rejected(bad, "negated r_y without parity flip");
+
+        let mut bad = valid0;
+        bad.r_y.0[0] ^= 2;
+        check_rejected(bad, "off-curve r_y preserving parity");
+
+        let mut bad = valid0;
+        bad.r_y = P;
+        check_rejected(bad, "non-canonical r_y == P");
+
+        let mut bad = valid0;
+        bad.r_y = ZERO;
+        check_rejected(bad, "zero r_y");
 
         // Opposite-parity recovery key: `r·d' ≡ s·(−k) − z ≡ −r·d0 − 2·z (mod N)`.
         let r_inv = backend.inv(Modulus::Order, &valid0.r);
@@ -742,7 +852,7 @@ mod tests {
         let d_other = sub_mod(&ZERO, &add_mod(&d0, &shift, &N), &N);
         let other_pt = scalar_mul_g(&d_other);
         let mut bad = valid0;
-        bad.key = [other_pt.x, other_pt.y];
+        bad.key = Some([other_pt.x, other_pt.y]);
         check_rejected(bad, "compact-valid key for opposite parity");
 
         for v in [4u8, 5, 27, 28, 255] {
@@ -776,39 +886,80 @@ mod tests {
         bad.r = U256([5, 0, 0, 0]);
         check_rejected(bad, "non-residue r");
 
-        // `R = G`, `s = 1`, `z = 1` gives `s·R − z·G = ∞`.
+        // `R = G`, `s = 1`, `z = 1` gives `s·R − z·G = ∞`, rejected when claiming a key.
         let g = G_ODD[0];
         let bad_inf = BatchItem {
             z: ONE,
             r: g.x,
             s: ONE,
             v: (g.y[0] & 1) as u8,
-            key: [g.x, g.y],
+            r_y: g.y,
+            key: Some([g.x, g.y]),
         };
-        check_rejected(bad_inf, "recovered point at infinity");
+        check_rejected(bad_inf, "recovered point at infinity with Some key");
+
+        let mut bad_claim_inf = valid0;
+        bad_claim_inf.key = None;
+        check_rejected(bad_claim_inf, "valid signature claiming infinity");
 
         let mut bad = valid0;
-        bad.key = [ZERO, ZERO];
+        bad.key = Some([ZERO, ZERO]);
         check_rejected(bad, "zero key");
 
+        let valid_key = valid0.key.unwrap();
         let mut bad = valid0;
-        bad.key[1] = add4(&bad.key[1], &ONE).0;
+        bad.key = Some([valid_key[0], add4(&valid_key[1], &ONE).0]);
         check_rejected(bad, "off-curve key");
 
         let mut bad = valid0;
-        bad.key[0] = P;
+        bad.key = Some([P, valid_key[1]]);
         check_rejected(bad, "key.x == P");
         let mut bad = valid0;
-        bad.key[1] = P;
+        bad.key = Some([valid_key[0], P]);
         check_rejected(bad, "key.y == P");
 
         let mut bad = valid0;
-        bad.key[1] = sub4(&P, &valid0.key[1]).0;
+        bad.key = Some([valid_key[0], sub4(&P, &valid_key[1]).0]);
         check_rejected(bad, "negated key");
 
         let mut bad = valid0;
         bad.z.0[0] ^= 1;
         check_rejected(bad, "wrong message");
+    }
+
+    #[test]
+    fn check_non_residue_accepts_non_residues_and_rejects_invalid_witnesses() {
+        let mut backend = Software;
+        // `x = 5`: `5^3 + 7 = 132` is a non-residue mod `P`, so `-132 mod P` is a square.
+        let x_nr = U256([5, 0, 0, 0]);
+        let neg_alpha = {
+            let mut f = Ctx {
+                backend: &mut backend,
+            };
+            let alpha = f.curve_rhs(&x_nr);
+            f.fneg_nonzero(&alpha)
+        };
+        let root_y = {
+            let mut f = Ctx {
+                backend: &mut backend,
+            };
+            f.fsqrt(&neg_alpha).unwrap()
+        };
+        assert!(check_non_residue(&mut backend, &x_nr, &root_y));
+        assert!(!check_non_residue(&mut backend, &x_nr, &ZERO));
+        assert!(!check_non_residue(&mut backend, &x_nr, &P));
+        assert!(!check_non_residue(
+            &mut backend,
+            &x_nr,
+            &add4(&root_y, &ONE).0
+        ));
+        assert!(!check_non_residue(&mut backend, &P, &root_y));
+
+        // Generator `G.x` is a quadratic residue (`G.y^2 = G.x^3 + 7`); no `root_y` works.
+        let g = G_ODD[0];
+        assert!(!check_non_residue(&mut backend, &g.x, &g.y));
+        assert!(!check_non_residue(&mut backend, &g.x, &root_y));
+        assert!(!check_non_residue(&mut backend, &g.x, &ZERO));
     }
 
     #[test]

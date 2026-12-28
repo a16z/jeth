@@ -39,8 +39,17 @@ impl CryptoProvider for GuestCrypto {
     ) -> Result<Address, RecoveryError> {
         let (recid, compact) = signature.split_last().ok_or_else(RecoveryError::new)?;
         let compact: &[u8; 64] = compact.try_into().map_err(|_| RecoveryError::new())?;
-        let key = secp256k1::recover(compact, msg, *recid).ok_or_else(RecoveryError::new)?;
-        Ok(Address::from_word(hash_key(&key)))
+        #[cfg(all(target_arch = "riscv64", feature = "xbigint"))]
+        {
+            let padded =
+                ecrecover_hinted(compact, *recid, msg).map_err(|_| RecoveryError::new())?;
+            Ok(Address::from_slice(&padded[12..]))
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "xbigint")))]
+        {
+            let key = secp256k1::recover(compact, msg, *recid).ok_or_else(RecoveryError::new)?;
+            Ok(Address::from_word(hash_key(&key)))
+        }
     }
 
     fn verify_and_compute_signer_unchecked(
@@ -63,11 +72,18 @@ impl Crypto for GuestCrypto {
         recid: u8,
         msg: &[u8; 32],
     ) -> Result<[u8; 32], PrecompileHalt> {
-        let key = secp256k1::recover(signature, msg, recid)
-            .ok_or(PrecompileHalt::Secp256k1RecoverFailed)?;
-        let mut hash = hash_key(&key);
-        hash[..12].fill(0);
-        Ok(hash.0)
+        #[cfg(all(target_arch = "riscv64", feature = "xbigint"))]
+        {
+            ecrecover_hinted(signature, recid, msg)
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "xbigint")))]
+        {
+            let key = secp256k1::recover(signature, msg, recid)
+                .ok_or(PrecompileHalt::Secp256k1RecoverFailed)?;
+            let mut hash = hash_key(&key);
+            hash[..12].fill(0);
+            Ok(hash.0)
+        }
     }
 
     #[cfg(feature = "xbigint")]
@@ -143,10 +159,113 @@ const _: () = assert!(
     core::mem::size_of::<TxSignature>() == 168 && core::mem::align_of::<TxSignature>() == 8
 );
 
+#[cfg(all(target_arch = "riscv64", target_os = "none", feature = "xbigint"))]
+static mut SECP_BATCH: Vec<secp256k1_xbigint::VerifiedBatchItem> = Vec::new();
+
+#[cfg(all(
+    not(all(target_arch = "riscv64", target_os = "none")),
+    test,
+    feature = "xbigint"
+))]
+std::thread_local! {
+    static SECP_BATCH: core::cell::RefCell<Vec<secp256k1_xbigint::VerifiedBatchItem>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
+fn with_secp_batch<T>(f: impl FnOnce(&mut Vec<secp256k1_xbigint::VerifiedBatchItem>) -> T) -> T {
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    // SAFETY: the bare-metal guest has one hart, no interrupts, and no reentrant access.
+    unsafe {
+        f(&mut *core::ptr::addr_of_mut!(SECP_BATCH))
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+    {
+        SECP_BATCH.with_borrow_mut(f)
+    }
+}
+
+/// Verifies cheap recovery range bounds, consumes one `EcrecoverHint`, checks
+/// `NonResidue` immediately, or validates `R.y` and optional `Q` on-curve and
+/// appends to the block-wide batch finalized by [`finish_secp_batch`].
+///
+/// Any missing or malformed hint panics immediately with zero silent fallback.
+#[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
+fn ecrecover_hinted(
+    signature: &[u8; 64],
+    recid: u8,
+    msg: &[u8; 32],
+) -> Result<[u8; 32], PrecompileHalt> {
+    let Ok(r_bytes): Result<&[u8; 32], _> = signature[..32].try_into() else {
+        return Err(PrecompileHalt::Secp256k1RecoverFailed);
+    };
+    let Ok(s_bytes): Result<&[u8; 32], _> = signature[32..].try_into() else {
+        return Err(PrecompileHalt::Secp256k1RecoverFailed);
+    };
+    let r = secp256k1_xbigint::U256::from_be_bytes(r_bytes);
+    let s = secp256k1_xbigint::U256::from_be_bytes(s_bytes);
+    let Some(x) = secp256k1_xbigint::check_recovery_range(&r, &s, recid) else {
+        return Err(PrecompileHalt::Secp256k1RecoverFailed);
+    };
+
+    let hint = jeth_core::container::secp_hints::next_ecrecover()
+        .expect("missing secp256k1 ecrecover hint");
+    let mut backend = secp256k1_xbigint::Native::default();
+    match hint {
+        jeth_core::container::secp_hints::EcrecoverHint::NonResidue(root_y) => {
+            let root_y = secp256k1_xbigint::U256(root_y);
+            assert!(
+                secp256k1_xbigint::check_non_residue(&mut backend, &x, &root_y),
+                "invalid secp256k1 non-residue hint"
+            );
+            Err(PrecompileHalt::Secp256k1RecoverFailed)
+        }
+        jeth_core::container::secp_hints::EcrecoverHint::Infinity(r_y) => {
+            let item = secp256k1_xbigint::BatchItem {
+                z: secp256k1_xbigint::U256::from_be_bytes(msg),
+                r,
+                s,
+                v: recid,
+                r_y: secp256k1_xbigint::U256(r_y),
+                key: None,
+            };
+            let verified = secp256k1_xbigint::VerifiedBatchItem::new(&mut backend, &item)
+                .expect("invalid secp256k1 infinity hint");
+            with_secp_batch(|batch| batch.push(verified));
+            Err(PrecompileHalt::Secp256k1RecoverFailed)
+        }
+        jeth_core::container::secp_hints::EcrecoverHint::Valid { r_y, q_x, q_y } => {
+            let q_x = secp256k1_xbigint::U256(q_x);
+            let q_y = secp256k1_xbigint::U256(q_y);
+            let item = secp256k1_xbigint::BatchItem {
+                z: secp256k1_xbigint::U256::from_be_bytes(msg),
+                r,
+                s,
+                v: recid,
+                r_y: secp256k1_xbigint::U256(r_y),
+                key: Some([q_x, q_y]),
+            };
+            let verified = secp256k1_xbigint::VerifiedBatchItem::new(&mut backend, &item)
+                .expect("invalid secp256k1 valid hint");
+            with_secp_batch(|batch| batch.push(verified));
+            let mut pubkey = [0u8; 64];
+            pubkey[..32].copy_from_slice(&q_x.to_be_bytes());
+            pubkey[32..].copy_from_slice(&q_y.to_be_bytes());
+            let mut hash = keccak256(&pubkey);
+            hash[..12].fill(0);
+            Ok(hash.0)
+        }
+    }
+}
+
 #[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
 fn verify_tx_batch(items: &[TxSignature]) -> bool {
-    let mut batch = Vec::with_capacity(items.len());
-    for item in items {
+    let Some(r_ys) = jeth_core::container::secp_hints::take_tx_r_y(items.len()) else {
+        return false;
+    };
+    let mut backend = secp256k1_xbigint::Native::default();
+    let mut checked = Vec::with_capacity(items.len());
+    for (item, r_y) in items.iter().zip(r_ys) {
         if item.key[0] != 0x04 {
             return false;
         }
@@ -156,20 +275,26 @@ fn verify_tx_batch(items: &[TxSignature]) -> bool {
         let Ok(y): Result<&[u8; 32], _> = item.key[33..65].try_into() else {
             return false;
         };
-        batch.push(secp256k1_xbigint::BatchItem {
+        let batch_item = secp256k1_xbigint::BatchItem {
             z: secp256k1_xbigint::U256::from_be_bytes(&item.msg),
             r: secp256k1_xbigint::U256(item.r),
             s: secp256k1_xbigint::U256(item.s),
             v: item.recid,
-            key: [
+            r_y: secp256k1_xbigint::U256(r_y),
+            // Transaction signatures never permit key = None (infinity).
+            key: Some([
                 secp256k1_xbigint::U256::from_be_bytes(x),
                 secp256k1_xbigint::U256::from_be_bytes(y),
-            ],
-        });
+            ]),
+        };
+        let Some(verified) = secp256k1_xbigint::VerifiedBatchItem::new(&mut backend, &batch_item)
+        else {
+            return false;
+        };
+        checked.push(verified);
     }
-    secp256k1_xbigint::verify_batch(&mut secp256k1_xbigint::Native::default(), &batch, |bytes| {
-        keccak256(bytes).0
-    })
+    with_secp_batch(|batch| batch.extend(checked));
+    true
 }
 
 #[cfg(all(any(target_arch = "riscv64", test), not(feature = "xbigint")))]
@@ -195,13 +320,34 @@ fn verify_tx_batch(items: &[TxSignature]) -> bool {
     true
 }
 
+/// Asserts that all queued secp256k1 hints were consumed and verifies the
+/// unified block-wide batch (transactions, EIP-7702 authorizations, and `0x01`
+/// precompile calls) before the guest writes `OUTPUT_START` or `jolt.success`.
+#[cfg(all(any(target_arch = "riscv64", test), feature = "xbigint"))]
+pub(crate) fn finish_secp_batch() {
+    let batch = with_secp_batch(core::mem::take);
+    assert!(
+        jeth_core::container::secp_hints::is_exhausted(),
+        "unconsumed secp256k1 hints remain"
+    );
+    assert!(
+        secp256k1_xbigint::verify_checked_batch(
+            &mut secp256k1_xbigint::Native::default(),
+            &batch,
+            |bytes| keccak256(bytes).0,
+        ),
+        "secp256k1 batch verification failed"
+    );
+}
+
+#[cfg(all(target_arch = "riscv64", not(feature = "xbigint")))]
+pub(crate) fn finish_secp_batch() {}
+
 #[cfg(target_arch = "riscv64")]
 #[no_mangle]
 unsafe extern "C" fn jeth_verify_tx_batch(items: *const TxSignature, len: usize) -> u8 {
-    if len == 0 {
-        return 1;
-    }
-    // SAFETY: `jeth-core::recover_block` passes a live `Vec<TxSignature>` buffer of length `len`.
+    // SAFETY: `jeth-core::recover_block` passes a live `Vec<TxSignature>` buffer of length `len`
+    // (or a non-null dangling pointer when `len == 0`).
     let slice = unsafe { core::slice::from_raw_parts(items, len) };
     u8::from(verify_tx_batch(slice))
 }
@@ -242,19 +388,49 @@ mod batch_tests {
         }
     }
 
+    #[cfg(feature = "xbigint")]
+    fn reset_secp_state(hints: jeth_core::container::secp_hints::SecpHints) {
+        super::with_secp_batch(Vec::clear);
+        jeth_core::container::secp_hints::load(hints);
+    }
+
+    #[cfg(feature = "xbigint")]
+    fn run_tx_batch(items: &[TxSignature]) -> bool {
+        use jeth_core::container::secp_hints::{compute_nonce_y, SecpHints};
+
+        let tx_r_y: Vec<[u64; 4]> = items
+            .iter()
+            .map(|item| compute_nonce_y(U256::from_limbs(item.r), item.recid).unwrap_or([0; 4]))
+            .collect();
+        reset_secp_state(SecpHints {
+            tx_r_y,
+            ecrecover: Vec::new(),
+        });
+        if !verify_tx_batch(items) {
+            super::with_secp_batch(Vec::clear);
+            return false;
+        }
+        std::panic::catch_unwind(super::finish_secp_batch).is_ok()
+    }
+
+    #[cfg(not(feature = "xbigint"))]
+    fn run_tx_batch(items: &[TxSignature]) -> bool {
+        verify_tx_batch(items)
+    }
+
     #[test]
     fn tx_batch_accepts_valid_and_repeated_senders() {
-        assert!(verify_tx_batch(&[]));
+        assert!(run_tx_batch(&[]));
         let a = sign_item(7, [0x11; 32]);
         let b = sign_item(7, [0x22; 32]);
         let c = sign_item(13, [0x33; 32]);
-        assert!(verify_tx_batch(&[a]));
-        assert!(verify_tx_batch(&[a, b, c]));
+        assert!(run_tx_batch(&[a]));
+        assert!(run_tx_batch(&[a, b, c]));
         let mut large = vec![a, b, c];
         for i in 0..8u8 {
             large.push(sign_item(20 + i, [0x40 + i; 32]));
         }
-        assert!(verify_tx_batch(&large));
+        assert!(run_tx_batch(&large));
     }
 
     #[test]
@@ -278,10 +454,10 @@ mod batch_tests {
             .collect();
 
         let assert_rejected = |bad: TxSignature, label: &str| {
-            assert!(!verify_tx_batch(&[bad]), "single: {label}");
+            assert!(!run_tx_batch(&[bad]), "single: {label}");
             let mut batch = vec![valid0, bad];
             batch.extend_from_slice(&filler);
-            assert!(!verify_tx_batch(&batch), "batch: {label}");
+            assert!(!run_tx_batch(&batch), "batch: {label}");
         };
 
         let mut wrong_recid = valid0;
@@ -318,7 +494,7 @@ mod batch_tests {
             assert_rejected(bad_s, "s out of range");
         }
 
-        // R = G, s = 1, z = 1 => s·R − z·G = ∞.
+        // R = G, s = 1, z = 1 => s·R − z·G = ∞ (rejected for transaction signatures).
         let mut one_be = [0u8; 32];
         one_be[31] = 1;
         let inf = TxSignature {
@@ -350,6 +526,440 @@ mod batch_tests {
         plus.msg[31] += 1;
         let mut minus = valid;
         minus.msg[31] -= 1;
-        assert!(!verify_tx_batch(&[plus, minus]));
+        assert!(!run_tx_batch(&[plus, minus]));
+    }
+
+    #[cfg(feature = "xbigint")]
+    mod hinted_tests {
+        use super::super::{ecrecover_hinted, finish_secp_batch, verify_tx_batch, TxSignature};
+        use super::{reset_secp_state, sign_item};
+        use alloy_primitives::{keccak256, U256};
+        use jeth_core::container::secp_hints::{
+            compute_ecrecover_hint, compute_nonce_y, EcrecoverHint, SecpHints,
+        };
+        use k256::ecdsa::{RecoveryId, Signature as K256Sig, SigningKey, VerifyingKey};
+        use k256::elliptic_curve::PrimeField;
+        use revm_precompile::PrecompileHalt;
+
+        const SECP_P: U256 = U256::from_limbs([
+            0xffff_fffe_ffff_fc2f,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        const SECP_N: U256 = U256::from_limbs([
+            0xbfd2_5e8c_d036_4141,
+            0xbaae_dce6_af48_a03b,
+            0xffff_ffff_ffff_fffe,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        const G_X: U256 = U256::from_limbs([
+            0x59f2_815b_16f8_1798,
+            0x029b_fcdb_2dce_28d9,
+            0x55a0_6295_ce87_0b07,
+            0x79be_667e_f9dc_bbac,
+        ]);
+        const G_Y: U256 = U256::from_limbs([
+            0x9c47_d08f_fb10_d4b8,
+            0xfd17_b448_a685_5419,
+            0x5da4_fbfc_0e11_08a8,
+            0x483a_da77_26a3_c465,
+        ]);
+
+        fn compact_of(r: U256, s: U256) -> [u8; 64] {
+            let mut out = [0u8; 64];
+            out[..32].copy_from_slice(&r.to_be_bytes::<32>());
+            out[32..].copy_from_slice(&s.to_be_bytes::<32>());
+            out
+        }
+
+        fn padded_address(key: &[u8; 65]) -> [u8; 32] {
+            let mut hash = keccak256(&key[1..]);
+            hash[..12].fill(0);
+            hash.0
+        }
+
+        fn tx_compact(tx: &TxSignature) -> [u8; 64] {
+            compact_of(U256::from_limbs(tx.r), U256::from_limbs(tx.s))
+        }
+
+        fn k256_recover_padded(sig: &[u8; 64], mut v: u8, msg: &[u8; 32]) -> Option<[u8; 32]> {
+            let mut k256_sig = K256Sig::from_slice(sig).ok()?;
+            if let Some(norm) = k256_sig.normalize_s() {
+                k256_sig = norm;
+                v ^= 1;
+            }
+            let id = RecoveryId::try_from(v).ok()?;
+            let vk = VerifyingKey::recover_from_prehash(msg, &k256_sig, id).ok()?;
+            let key: [u8; 65] = vk.to_encoded_point(false).as_bytes().try_into().ok()?;
+            Some(padded_address(&key))
+        }
+
+        #[test]
+        fn tx_batch_rejects_bad_r_y_and_queue_mismatches() {
+            let tx = sign_item(7, [0x21; 32]);
+            let good_r_y = compute_nonce_y(U256::from_limbs(tx.r), tx.recid).unwrap();
+
+            reset_secp_state(SecpHints::default());
+            assert!(!verify_tx_batch(&[tx]));
+
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![good_r_y],
+                ecrecover: Vec::new(),
+            });
+            assert!(!verify_tx_batch(&[]));
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![good_r_y, good_r_y],
+                ecrecover: Vec::new(),
+            });
+            assert!(!verify_tx_batch(&[tx]));
+
+            let negated = *(SECP_P - U256::from_limbs(good_r_y)).as_limbs();
+            let mut off_curve = good_r_y;
+            off_curve[0] ^= 2;
+            let above_p = *(SECP_P + U256::from(1u64)).as_limbs();
+            for bad_r_y in [negated, off_curve, *SECP_P.as_limbs(), above_p, [0; 4]] {
+                reset_secp_state(SecpHints {
+                    tx_r_y: vec![bad_r_y],
+                    ecrecover: Vec::new(),
+                });
+                assert!(!verify_tx_batch(&[tx]), "bad tx r_y={bad_r_y:?}");
+            }
+        }
+
+        #[test]
+        fn ecrecover_hinted_rejects_all_wrong_hint_classes() {
+            let tx = sign_item(9, [0x33; 32]);
+            let sig = tx_compact(&tx);
+            let good_hint = compute_ecrecover_hint(
+                &tx.msg,
+                U256::from_limbs(tx.r),
+                U256::from_limbs(tx.s),
+                tx.recid,
+            )
+            .unwrap();
+            let EcrecoverHint::Valid { r_y, q_x, q_y } = good_hint else {
+                panic!("expected Valid hint");
+            };
+
+            reset_secp_state(SecpHints::default());
+            assert!(
+                std::panic::catch_unwind(|| ecrecover_hinted(&sig, tx.recid, &tx.msg)).is_err()
+            );
+
+            let negated_r_y = *(SECP_P - U256::from_limbs(r_y)).as_limbs();
+            let mut off_r_y = r_y;
+            off_r_y[0] ^= 2;
+            let above_p = *(SECP_P + U256::from(1u64)).as_limbs();
+            for bad_r_y in [negated_r_y, off_r_y, *SECP_P.as_limbs(), above_p, [0; 4]] {
+                for hint in [
+                    EcrecoverHint::Valid {
+                        r_y: bad_r_y,
+                        q_x,
+                        q_y,
+                    },
+                    EcrecoverHint::Infinity(bad_r_y),
+                ] {
+                    reset_secp_state(SecpHints {
+                        tx_r_y: Vec::new(),
+                        ecrecover: vec![hint],
+                    });
+                    assert!(
+                        std::panic::catch_unwind(|| ecrecover_hinted(&sig, tx.recid, &tx.msg))
+                            .is_err(),
+                        "expected panic for {hint:?}"
+                    );
+                }
+            }
+
+            let nr_sig = compact_of(U256::from(5u64), U256::from(1u64));
+            let EcrecoverHint::NonResidue(good_nr_root) =
+                compute_ecrecover_hint(&[0; 32], U256::from(5u64), U256::from(1u64), 0).unwrap()
+            else {
+                panic!("expected NonResidue");
+            };
+            let mut wrong_nr_root = good_nr_root;
+            wrong_nr_root[0] ^= 1;
+            for (call_sig, call_recid, call_msg, hint) in [
+                (sig, tx.recid, tx.msg, EcrecoverHint::NonResidue(r_y)),
+                (
+                    sig,
+                    tx.recid,
+                    tx.msg,
+                    EcrecoverHint::NonResidue(good_nr_root),
+                ),
+                (nr_sig, 0, [0; 32], EcrecoverHint::NonResidue([0; 4])),
+                (
+                    nr_sig,
+                    0,
+                    [0; 32],
+                    EcrecoverHint::NonResidue(*SECP_P.as_limbs()),
+                ),
+                (nr_sig, 0, [0; 32], EcrecoverHint::NonResidue(above_p)),
+                (nr_sig, 0, [0; 32], EcrecoverHint::NonResidue(wrong_nr_root)),
+            ] {
+                reset_secp_state(SecpHints {
+                    tx_r_y: Vec::new(),
+                    ecrecover: vec![hint],
+                });
+                assert!(
+                    std::panic::catch_unwind(|| ecrecover_hinted(&call_sig, call_recid, &call_msg))
+                        .is_err(),
+                    "expected NonResidue panic for {hint:?}"
+                );
+            }
+
+            reset_secp_state(SecpHints {
+                tx_r_y: Vec::new(),
+                ecrecover: vec![EcrecoverHint::Infinity(r_y)],
+            });
+            assert_eq!(
+                ecrecover_hinted(&sig, tx.recid, &tx.msg),
+                Err(PrecompileHalt::Secp256k1RecoverFailed)
+            );
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+
+            let mut one_msg = [0u8; 32];
+            one_msg[31] = 1;
+            let inf_sig = compact_of(G_X, U256::from(1u64));
+            let inf_recid = (G_Y.as_limbs()[0] & 1) as u8;
+            reset_secp_state(SecpHints {
+                tx_r_y: Vec::new(),
+                ecrecover: vec![EcrecoverHint::Infinity(*G_Y.as_limbs())],
+            });
+            assert_eq!(
+                ecrecover_hinted(&inf_sig, inf_recid, &one_msg),
+                Err(PrecompileHalt::Secp256k1RecoverFailed)
+            );
+            finish_secp_batch();
+
+            let inf_tx = TxSignature {
+                r: *G_X.as_limbs(),
+                s: [1, 0, 0, 0],
+                msg: one_msg,
+                key: tx.key,
+                recid: inf_recid,
+                _pad: [0; 6],
+            };
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![*G_Y.as_limbs()],
+                ecrecover: Vec::new(),
+            });
+            assert!(verify_tx_batch(&[inf_tx]));
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+
+            let mut off_q_y = q_y;
+            off_q_y[0] ^= 1;
+            for (bad_qx, bad_qy) in [
+                (q_x, off_q_y),
+                (*SECP_P.as_limbs(), q_y),
+                (q_x, *SECP_P.as_limbs()),
+                ([0; 4], [0; 4]),
+            ] {
+                reset_secp_state(SecpHints {
+                    tx_r_y: Vec::new(),
+                    ecrecover: vec![EcrecoverHint::Valid {
+                        r_y,
+                        q_x: bad_qx,
+                        q_y: bad_qy,
+                    }],
+                });
+                assert!(
+                    std::panic::catch_unwind(|| ecrecover_hinted(&sig, tx.recid, &tx.msg)).is_err()
+                );
+            }
+
+            let wrong_q_y = *(SECP_P - U256::from_limbs(q_y)).as_limbs();
+            reset_secp_state(SecpHints {
+                tx_r_y: Vec::new(),
+                ecrecover: vec![EcrecoverHint::Valid {
+                    r_y,
+                    q_x,
+                    q_y: wrong_q_y,
+                }],
+            });
+            assert!(ecrecover_hinted(&sig, tx.recid, &tx.msg).is_ok());
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+
+            reset_secp_state(SecpHints {
+                tx_r_y: Vec::new(),
+                ecrecover: vec![good_hint, good_hint],
+            });
+            assert_eq!(
+                ecrecover_hinted(&sig, tx.recid, &tx.msg).unwrap(),
+                padded_address(&tx.key)
+            );
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+        }
+
+        #[test]
+        fn unified_batch_rejects_cancelling_errors_across_tx_ecrecover_and_eip7702() {
+            let base = sign_item(11, [0x55; 32]);
+            let other = sign_item(17, [0x66; 32]);
+            let base_r_y = compute_nonce_y(U256::from_limbs(base.r), base.recid).unwrap();
+            let base_hint = compute_ecrecover_hint(
+                &base.msg,
+                U256::from_limbs(base.r),
+                U256::from_limbs(base.s),
+                base.recid,
+            )
+            .unwrap();
+            let other_hint = compute_ecrecover_hint(
+                &other.msg,
+                U256::from_limbs(other.r),
+                U256::from_limbs(other.s),
+                other.recid,
+            )
+            .unwrap();
+
+            let mut tx_plus = base;
+            tx_plus.msg[31] += 1;
+            let mut ec_minus_msg = base.msg;
+            ec_minus_msg[31] -= 1;
+
+            reset_secp_state(SecpHints {
+                tx_r_y: vec![base_r_y],
+                ecrecover: vec![base_hint, other_hint],
+            });
+            assert!(verify_tx_batch(&[tx_plus]));
+            assert!(ecrecover_hinted(&tx_compact(&base), base.recid, &ec_minus_msg).is_ok());
+            assert!(ecrecover_hinted(&tx_compact(&other), other.recid, &other.msg).is_ok());
+            assert!(std::panic::catch_unwind(finish_secp_batch).is_err());
+        }
+
+        #[test]
+        fn ecrecover_hinted_out_of_range_consumes_zero_hints_and_high_s_preserves_parity() {
+            let tx = sign_item(19, [0x77; 32]);
+            let r = U256::from_limbs(tx.r);
+            let s = U256::from_limbs(tx.s);
+            let high_s = SECP_N - s;
+            let high_sig = compact_of(r, high_s);
+            let high_hint = compute_ecrecover_hint(&tx.msg, r, high_s, tx.recid).unwrap();
+
+            reset_secp_state(SecpHints {
+                tx_r_y: Vec::new(),
+                ecrecover: vec![high_hint],
+            });
+
+            for (bad_sig, bad_recid) in [
+                (compact_of(U256::ZERO, s), 0),
+                (compact_of(r, U256::ZERO), 0),
+                (compact_of(SECP_N, s), 0),
+                (compact_of(r, SECP_N), 0),
+                (compact_of(r, s), 4),
+                (compact_of(r, s), 255),
+                (compact_of(SECP_P - SECP_N, s), 2),
+                (compact_of(SECP_P - SECP_N, s), 3),
+            ] {
+                assert_eq!(
+                    ecrecover_hinted(&bad_sig, bad_recid, &tx.msg),
+                    Err(PrecompileHalt::Secp256k1RecoverFailed)
+                );
+            }
+
+            let EcrecoverHint::Valid { r_y, .. } = high_hint else {
+                panic!("expected Valid hint for high-s");
+            };
+            assert_eq!(r_y[0] & 1, u64::from(tx.recid & 1));
+            let got = ecrecover_hinted(&high_sig, tx.recid, &tx.msg).unwrap();
+            assert_eq!(
+                got,
+                k256_recover_padded(&high_sig, tx.recid, &tx.msg).unwrap()
+            );
+            finish_secp_batch();
+        }
+
+        #[test]
+        fn hinted_batch_differential_against_k256_and_recover_sec1() {
+            let mut rng = 0x243f_6a88_85a3_08d3_u64;
+            let mut next_u64 = || {
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let mut next_bytes = || -> [u8; 32] {
+                let mut out = [0u8; 32];
+                for chunk in out.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&next_u64().to_be_bytes());
+                }
+                out
+            };
+
+            let txs = vec![
+                sign_item(3, [0x01; 32]),
+                sign_item(3, [0x02; 32]),
+                sign_item(23, [0x03; 32]),
+            ];
+            let tx_r_y: Vec<[u64; 4]> = txs
+                .iter()
+                .map(|tx| compute_nonce_y(U256::from_limbs(tx.r), tx.recid).unwrap())
+                .collect();
+
+            let mut vectors: Vec<([u8; 64], u8, [u8; 32])> = Vec::new();
+            for _ in 0..24 {
+                let Ok(signer) = SigningKey::from_slice(&next_bytes()) else {
+                    continue;
+                };
+                let msg = next_bytes();
+                let (sig, id) = signer.sign_prehash_recoverable(&msg).unwrap();
+                let (r_sc, s_sc) = sig.split_scalars();
+                let r = U256::from_be_bytes::<32>(r_sc.to_repr().into());
+                let s = U256::from_be_bytes::<32>(s_sc.to_repr().into());
+                let v = id.to_byte();
+                vectors.push((compact_of(r, s), v, msg));
+                vectors.push((compact_of(r, SECP_N - s), v, msg));
+            }
+            let mut one_msg = [0u8; 32];
+            one_msg[31] = 1;
+            vectors.extend([
+                (compact_of(U256::from(2u64), U256::from(2u64)), 2, [0; 32]),
+                (
+                    compact_of(U256::from(2u64), U256::from(2u64)),
+                    3,
+                    [0xff; 32],
+                ),
+                (compact_of(U256::from(5u64), U256::from(1u64)), 0, one_msg),
+                (compact_of(U256::from(1u64), U256::from(1u64)), 2, one_msg),
+                (
+                    compact_of(G_X, U256::from(1u64)),
+                    (G_Y.as_limbs()[0] & 1) as u8,
+                    one_msg,
+                ),
+                (compact_of(U256::ZERO, U256::from(1u64)), 0, one_msg),
+                (compact_of(SECP_N, U256::from(1u64)), 0, one_msg),
+                (compact_of(SECP_P - SECP_N, U256::from(1u64)), 2, one_msg),
+                (compact_of(G_X, U256::from(1u64)), 4, one_msg),
+            ]);
+
+            let ec_hints: Vec<EcrecoverHint> = vectors
+                .iter()
+                .filter_map(|(sig, v, msg)| {
+                    let r = U256::from_be_slice(&sig[..32]);
+                    let s = U256::from_be_slice(&sig[32..]);
+                    compute_ecrecover_hint(msg, r, s, *v)
+                })
+                .collect();
+
+            reset_secp_state(SecpHints {
+                tx_r_y,
+                ecrecover: ec_hints,
+            });
+            assert!(verify_tx_batch(&txs));
+
+            let mut ref_backend = secp256k1_xbigint::Native::default();
+            for (sig, v, msg) in &vectors {
+                let got = ecrecover_hinted(sig, *v, msg).ok();
+                let expected_sec1 = secp256k1_xbigint::recover_sec1(&mut ref_backend, sig, msg, *v)
+                    .map(|key| padded_address(&key));
+                assert_eq!(got, expected_sec1, "mismatch vs recover_sec1 for v={v}");
+
+                let expected_k256 = k256_recover_padded(sig, *v, msg);
+                assert_eq!(got, expected_k256, "mismatch vs k256 for v={v}");
+            }
+
+            finish_secp_batch();
+        }
     }
 }

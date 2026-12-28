@@ -54,6 +54,7 @@ extern "C" fn guest_main() -> ! {
     let recovered = recover_block(input.block, input.signers).expect("signatures");
     phase(3);
     let result = validate_recovered(recovered, input.witness).expect("state root and consensus");
+    crate::crypto::finish_secp_batch();
     // SAFETY: the host reserves space for the output.
     unsafe {
         for (i, byte) in expected_root
