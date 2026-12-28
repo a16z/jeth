@@ -324,12 +324,23 @@ pub fn run(inputs: &[String], out: &str, gas_limit_arg: Option<u64>, library: &s
 
     let block_rlp = alloy_rlp::encode(&block);
     let (_, signers) = split_cands(&cands);
-    let input_bytes = jeth_core::container::ContainerWriter::write(
+    let secp_hints = jeth_core::container::secp_hints::compute_for_block(
+        &block,
+        &signers,
+        &witness,
+        &chain_spec,
+    )
+    .context("computing secp256k1 hints")?;
+    let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         &block_rlp,
         &signers,
         &witness,
         trace::stream_start(trace::Variant::Input),
         jeth_core::code_library::LIBRARY_ID_LO,
+        jeth_core::container::BlockHints {
+            kzg_witnesses: &[],
+            secp_hints: Some(&secp_hints),
+        },
     )
     .map_err(anyhow::Error::msg)?;
     let dir = Path::new(out);

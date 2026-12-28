@@ -2,9 +2,12 @@
 //! and group order. It rejects every input the software backend rejects, and
 //! it never inverts zero.
 
-use secp256k1_xbigint::{recover_sec1, verify_sec1, Native};
+#[cfg(test)]
+use secp256k1_xbigint::recover_sec1;
+use secp256k1_xbigint::{verify_sec1, Native};
 
-/// The uncompressed key of a 64-byte `r ‖ s` signature over `msg`.
+/// Reference unbatched recovery used only as a differential oracle in host tests.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn recover(compact: &[u8; 64], msg: &[u8; 32], recid: u8) -> Option<[u8; 65]> {
     recover_sec1(&mut Native::default(), compact, msg, recid)

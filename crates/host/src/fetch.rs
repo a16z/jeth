@@ -81,15 +81,25 @@ pub fn run(
         &input.witness,
     )
     .context("computing KZG pairing witnesses")?;
+    let secp_hints = jeth_core::container::secp_hints::compute_for_block(
+        &input.block,
+        &input.signers,
+        &input.witness,
+        &jeth_core::ChainSpec::mainnet(),
+    )
+    .context("computing secp256k1 hints")?;
     let (library_id, coverage) =
         crate::library::filter_witness(&mut input.witness, library_manifest)?;
-    let input_bytes = jeth_core::container::ContainerWriter::write_with_kzg_witnesses(
+    let input_bytes = jeth_core::container::ContainerWriter::write_with_hints(
         &raw,
         &input.signers,
         &input.witness,
         crate::trace::stream_start(crate::trace::Variant::Input),
         u64::from_le_bytes(library_id.as_chunks::<8>().0[0]),
-        &kzg_witnesses,
+        jeth_core::container::BlockHints {
+            kzg_witnesses: &kzg_witnesses,
+            secp_hints: Some(&secp_hints),
+        },
     )
     .map_err(anyhow::Error::msg)?;
 
