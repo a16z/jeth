@@ -26,37 +26,25 @@ pub(crate) fn analyze_legacy(bytecode: Bytes) -> (JumpTable, Bytes) {
     let end = range.end;
     let mut last_byte: u8 = 0;
 
-    // Sixteen instructions advance at most 528 bytes. Leave at least one
-    // instruction for the scalar tail, which records the final opcode.
-    if bytecode.len() > 16 * 33 {
-        let batch_end = unsafe { end.sub(16 * 33) };
+    // Every step consumes at most two opcodes plus 32 immediate bytes.
+    // Leave one opcode for the scalar loop so it always sees the final byte.
+    const BATCH: usize = 8 * 34;
+    if bytecode.len() > BATCH {
+        // SAFETY: the length check puts this boundary inside the allocation.
+        let batch_end = unsafe { end.sub(BATCH) };
         while iterator < batch_end {
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+            for _ in 0..8 {
+                // SAFETY: even the last step has at least 35 readable bytes.
+                iterator = unsafe { scan_pair(iterator, start, jump_bytes, wide_limit) };
+            }
         }
     }
-
-    if bytecode.len() > 4 * 33 {
-        let batch_end = unsafe { end.sub(4 * 33) };
-        while iterator < batch_end {
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
-            iterator = unsafe { scan_step(iterator, start, jump_bytes, wide_limit) };
+    if bytecode.len() > 34 {
+        // SAFETY: the length check puts this boundary inside the allocation.
+        let pair_end = unsafe { end.sub(34) };
+        while iterator < pair_end {
+            // SAFETY: at least 35 bytes remain.
+            iterator = unsafe { scan_pair(iterator, start, jump_bytes, wide_limit) };
         }
     }
 
@@ -105,28 +93,53 @@ pub(crate) fn analyze_legacy(bytecode: Bytes) -> (JumpTable, Bytes) {
     (JumpTable::new(jumps), bytecode)
 }
 
-// SAFETY: The caller provides a readable opcode pointer. The returned
-// pointer may skip a truncated PUSH but is never dereferenced unchecked.
-// jumps covers every original bytecode bit; wide_limit meets set_jump requirements.
+// Each entry gives the bytes consumed. A negative entry marks a JUMPDEST
+// at the last consumed byte. A leading PUSH skips its immediate regardless
+// of the second byte. A leading JUMPDEST leaves the second byte for the next step.
+static PAIR_STEPS: [[i8; 256]; 256] = {
+    const fn row(advance: i8) -> [i8; 256] {
+        let mut steps = [advance; 256];
+        steps[opcode::JUMPDEST as usize] = -1;
+        let mut i = 0;
+        while i < 32 {
+            steps[opcode::PUSH1 as usize + i] = 2 + i as i8;
+            i += 1;
+        }
+        steps
+    }
+    let mut steps = [row(2); 256];
+    steps[opcode::JUMPDEST as usize] = row(-2);
+    let mut i = 0;
+    while i < 32 {
+        steps[opcode::PUSH1 as usize + i] = row(3 + i as i8);
+        i += 1;
+    }
+    steps
+};
+
+// SAFETY: iterator points into the bytecode at an opcode with at least 34
+// bytes left. The jump table covers the bytecode and satisfies set_jump.
 #[inline(always)]
-unsafe fn scan_step(
+unsafe fn scan_pair(
     iterator: *const u8,
     start: *const u8,
     jumps: *mut u8,
     wide_limit: usize,
 ) -> *const u8 {
-    let byte = unsafe { *iterator };
-    let range = (byte as usize).wrapping_sub(opcode::JUMPDEST as usize);
-    if range > usize::from(opcode::PUSH32 - opcode::JUMPDEST) {
-        return iterator.wrapping_add(1);
+    // SAFETY: two bytes are readable. No alignment is required.
+    let key = u16::from_le(unsafe { iterator.cast::<u16>().read_unaligned() });
+    let step = PAIR_STEPS.as_flattened()[key as usize];
+    if step < 0 {
+        // SAFETY: a negative entry consumes one or two bytes, ending at a JUMPDEST.
+        unsafe {
+            let next = iterator.add(step.unsigned_abs() as usize);
+            set_jump(jumps, wide_limit, next.offset_from_unsigned(start) - 1);
+            next
+        }
+    } else {
+        // SAFETY: the table advances by at most 34 bytes.
+        unsafe { iterator.add(step as usize) }
     }
-    if range >= usize::from(opcode::PUSH1 - opcode::JUMPDEST) {
-        return iterator.wrapping_add(range - usize::from(opcode::PUSH1 - opcode::JUMPDEST) + 2);
-    }
-    if range == 0 {
-        unsafe { set_jump(jumps, wide_limit, iterator.offset_from_unsigned(start)) };
-    }
-    iterator.wrapping_add(1)
 }
 
 // SAFETY: offset is a bit inside the allocated zero-initialized jump table.
@@ -260,6 +273,33 @@ mod tests {
                 let len = raw.len();
                 let (_, padded) = analyze_legacy(raw.into());
                 assert_eq!(padded.len(), len + 1, "opcode {special:#x}, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_opcode_pair_marks_only_instruction_boundaries() {
+        let immediate = |op| {
+            if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
+                usize::from(opcode::OpCode::info_by_op(op).unwrap().immediate_size())
+            } else {
+                0
+            }
+        };
+        for key in 0..=u16::MAX {
+            let mut raw = [opcode::JUMPDEST; 35];
+            raw[..2].copy_from_slice(&key.to_le_bytes());
+            let data = match immediate(raw[0]) {
+                0 => 2..2 + immediate(raw[1]),
+                n => 1..1 + n,
+            };
+            let (jumps, _) = analyze_legacy(raw.to_vec().into());
+            for (i, byte) in raw.into_iter().enumerate() {
+                assert_eq!(
+                    jumps.is_valid(i),
+                    !data.contains(&i) && byte == opcode::JUMPDEST,
+                    "bytes {key:#06x}, offset {i}"
+                );
             }
         }
     }
