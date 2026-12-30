@@ -8,13 +8,14 @@ while (( $# > 1 )); do
     case $1 in
         --custom0-keccak) features+=${features:+,}custom0-keccak ;;
         --xbigint) features+=${features:+,}xbigint ;;
+        --xmem) features+=${features:+,}xmem ;;
         *) break ;;
     esac
     shift
 done
 guest_features+=(--features "$features")
 if (( $# != 1 )); then
-    echo "usage: build.sh [--custom0-keccak] [--xbigint] OUTPUT_ELF" >&2
+    echo "usage: build.sh [--custom0-keccak] [--xbigint] [--xmem] OUTPUT_ELF" >&2
     exit 2
 fi
 guest_output=$1
