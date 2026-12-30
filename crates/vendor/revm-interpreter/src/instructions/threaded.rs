@@ -259,10 +259,34 @@ macro_rules! halt_return {
 macro_rules! charge_static_gas {
     ($gas:expr, $cost:expr, $ctx:expr, $sp:expr) => {{
         let gas: u64 = $gas;
-        if unlikely(gas < $cost) {
-            return halt_oog_threaded($ctx, $sp);
+        let remaining = gas.wrapping_sub($cost);
+        // A borrow wraps into the top COST values of u64. On the common
+        // path the sign bit alone rules that out, even for zero gas left.
+        const _: () = assert!($cost > 0 && $cost <= 2048);
+        if unlikely((remaining as i64) < 0) {
+            #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+            let paid = {
+                let ok: u64;
+                // SAFETY: SLTIU sign-extends the immediate before comparing
+                // unsigned registers. -COST represents 2^64 - COST.
+                unsafe {
+                    core::arch::asm!(
+                        "sltiu {ok}, {remaining}, {amount}",
+                        ok = out(reg) ok,
+                        remaining = in(reg) remaining,
+                        amount = const -($cost as i64),
+                        options(nomem, nostack),
+                    );
+                }
+                ok != 0
+            };
+            #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+            let paid = remaining < 0_u64.wrapping_sub($cost);
+            if !paid {
+                return halt_oog_threaded($ctx, $sp);
+            }
         }
-        gas - $cost
+        remaining
     }};
 }
 
