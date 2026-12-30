@@ -1759,29 +1759,22 @@ fn op_add<W: InterpreterTypes, H: Host + ?Sized>(
     if unlikely(underflow) {
         return halt_underflow_threaded(ctx, sp, gas);
     }
-    // SAFETY: at least 2 initialized words sit below `sp`.
-    let hi = unsafe {
+    // SAFETY: the stack check covers both initialized words.
+    let (sum, wide) = unsafe {
         let a = sp.sub(1).cast::<u64>();
-        let b = dst.cast::<u64>();
-        a.add(1).read()
-            | a.add(2).read()
-            | a.add(3).read()
-            | b.add(1).read()
-            | b.add(2).read()
-            | b.add(3).read()
+        let (sum, carry) = a.read().overflowing_add(dst.cast::<u64>().read());
+        let hi = a.add(1).read() | a.add(2).read() | a.add(3).read();
+        (sum, hi | u64::from(carry))
     };
-    if unlikely(hi != 0) {
+    if unlikely(wide != 0) {
         tail_call!(op_add_wide::<W, H>(
             ip, ctx, tbl, sp, gas, stack_base, stack_end
         ));
     }
-    // SAFETY: `hi == 0` guarantees `b[2]` and `b[3]` are already zero.
+    // SAFETY: the low limb did not carry and the popped addend fits in that limb.
+    // The other addend's upper limbs are already in their result slots.
     let sp = unsafe {
-        let a0 = sp.sub(1).cast::<u64>().read();
-        let b = dst.cast::<u64>();
-        let (sum, carry) = a0.overflowing_add(b.read());
-        b.write(sum);
-        b.add(1).write(carry as u64);
+        dst.cast::<u64>().write(sum);
         sp.sub(1)
     };
     dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
