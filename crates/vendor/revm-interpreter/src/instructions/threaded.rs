@@ -1697,10 +1697,20 @@ fn op_dup<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
     let sp = unsafe {
         let src = src_word.cast::<u64>();
         let dst = sp.cast::<u64>();
-        dst.write(src.read());
-        dst.add(1).write(src.add(1).read());
-        dst.add(2).write(src.add(2).read());
-        dst.add(3).write(src.add(3).read());
+        #[cfg(all(feature = "xmem", target_arch = "riscv64", target_os = "none"))]
+        core::arch::asm!(
+            ".insn r 0x2b, 3, 0x79, x0, {src}, {dst}",
+            src = in(reg) src,
+            dst = in(reg) dst,
+            options(nostack)
+        );
+        #[cfg(not(all(feature = "xmem", target_arch = "riscv64", target_os = "none")))]
+        {
+            dst.write(src.read());
+            dst.add(1).write(src.add(1).read());
+            dst.add(2).write(src.add(2).read());
+            dst.add(3).write(src.add(3).read());
+        }
         sp.add(1)
     };
     dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
@@ -1721,26 +1731,36 @@ fn op_swap<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
         return halt_underflow_threaded(ctx, sp, gas);
     }
     // SAFETY: at least `N + 1` initialized words sit below `sp`; `sp-1` and `b_word` are disjoint.
-    // Swapping two limbs at a time keeps peak live scratch registers within RV64's 8 temporaries.
     unsafe {
         let a = sp.sub(1).cast::<u64>();
         let b = b_word.cast::<u64>();
-        let a0 = a.read();
-        let a1 = a.add(1).read();
-        let b0 = b.read();
-        let b1 = b.add(1).read();
-        a.write(b0);
-        a.add(1).write(b1);
-        b.write(a0);
-        b.add(1).write(a1);
-        let a2 = a.add(2).read();
-        let a3 = a.add(3).read();
-        let b2 = b.add(2).read();
-        let b3 = b.add(3).read();
-        a.add(2).write(b2);
-        a.add(3).write(b3);
-        b.add(2).write(a2);
-        b.add(3).write(a3);
+        #[cfg(all(feature = "xmem", target_arch = "riscv64", target_os = "none"))]
+        core::arch::asm!(
+            ".insn r 0x2b, 3, 0x78, x0, {left}, {right}",
+            left = in(reg) b,
+            right = in(reg) a,
+            options(nostack)
+        );
+        #[cfg(not(all(feature = "xmem", target_arch = "riscv64", target_os = "none")))]
+        {
+            // Two limbs at a time keep the scratch registers within RV64's 8 temporaries.
+            let a0 = a.read();
+            let a1 = a.add(1).read();
+            let b0 = b.read();
+            let b1 = b.add(1).read();
+            a.write(b0);
+            a.add(1).write(b1);
+            b.write(a0);
+            b.add(1).write(a1);
+            let a2 = a.add(2).read();
+            let a3 = a.add(3).read();
+            let b2 = b.add(2).read();
+            let b3 = b.add(3).read();
+            a.add(2).write(b2);
+            a.add(3).write(b3);
+            b.add(2).write(a2);
+            b.add(3).write(a3);
+        }
     }
     dispatch_next!(ip, ctx, tbl, sp, gas, stack_base, stack_end)
 }

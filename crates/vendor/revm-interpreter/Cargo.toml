@@ -46,6 +46,7 @@ push-jump-fusion = []
 bigint-inline = []
 # jeth: hinted EVM division family and CRT MULMOD through rv64-guest hooks.
 div-hints = []
+xmem = []
 # Jolt's existing custom instructions, only on its bare-metal RV64 target.
 jolt-byte-swap = []
 arbitrary = [

@@ -38,6 +38,16 @@ Every build enables jump fusion in the vendored `revm-interpreter` (`push-jump-f
 
 To use the custom-0 Keccak instructions, pass `--custom0-keccak` before the output path. This enables `alloy-primitives/native-keccak`, which `src/keccak.rs` implements on binary Jolt's sponge words `0xc200000b` (25-lane permutation) and `0xc200100b` (XOR 17 message lanes, then permute), with 8-aligned pointers in `a0` and `a1` and zero instruction register fields. The message itself may have any alignment.
 
+To count the proposed Xmem calls in the threaded interpreter, pass `--xmem`.
+On bare-metal RV64, `DUP1` through `DUP16` copy four 64-bit words in one
+instruction. `SWAP1` through `SWAP16` exchange two 256-bit values. The handlers
+still check gas and stack bounds and dispatch the next opcode.
+
+This flag is for the Binary Jolt `xmem_census` example. The current Binary Jolt
+prover cannot prove a guest that executes these instructions. Omit it for normal builds.
+The two custom-1 instructions use `rs1` and `rs2` for the addresses, `rd = x0`,
+`funct3 = 3` and `funct7 = 0x79` for copy or `0x78` for exchange.
+
 To run secp256k1 recovery and verification on the custom-0 Xbigint instructions, pass `--xbigint` before the output path. It combines with `--custom0-keccak`. The guest then uses the vendored `secp256k1-xbigint` crate under `crates/vendor` instead of libsecp256k1 for sender verification, `ECRECOVER` and EIP-7702 authorities. The four words are `0xc400000b` (`MULMOD` modulo the field prime `p`), `0xc400100b` (`INVMOD` modulo `p`), `0xc400200b` (`MULMOD` modulo the group order `n`) and `0xc400300b` (`INVMOD` modulo `n`). `MULMOD` takes operand pointers in `a0` and `a1` and the result pointer in `a2`. `INVMOD` takes the operand pointer in `a0` and the result pointer in `a1`. The same flag runs BN254 base-field arithmetic on `0xc600000b` (`MULMOD` modulo the BN254 base prime `q`) and `0xc600100b` (`INVMOD` modulo `q`): the patched `ark-ff` uses them for the BN254 pairing, and `src/crypto/bn254/g1.rs` uses them for `ECADD` and `ECMUL`. No input can reach `INVMOD` with an operand of zero, which would stop the trace. The resulting ELF runs only on a tracer with the Xbigint extension. The build still compiles libsecp256k1, so it still needs Clang.
 
 Every build checks the KZG point evaluation (`0x0a`) in `src/crypto/kzg.rs` as e(C − [y]G1 + [z]π, −G2) · e(π, [τ]G2) = 1, so both G2 arguments are fixed and prepared once per run.
