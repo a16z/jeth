@@ -430,7 +430,14 @@ pub(crate) const fn attach_fast_handlers<W: InterpreterTypes, H: Host + ?Sized>(
     t[PUSH29 as usize].threaded_ = op_push::<29, W, H>;
     t[PUSH30 as usize].threaded_ = op_push::<30, W, H>;
     t[PUSH31 as usize].threaded_ = op_push::<31, W, H>;
-    t[PUSH32 as usize].threaded_ = op_push::<32, W, H>;
+    #[cfg(feature = "push-jump-fusion")]
+    {
+        t[PUSH32 as usize].threaded_ = op_push32_dispatch::<W, H>;
+    }
+    #[cfg(not(feature = "push-jump-fusion"))]
+    {
+        t[PUSH32 as usize].threaded_ = op_push::<32, W, H>;
+    }
 
     t[DUP1 as usize].threaded_ = op_dup::<1, W, H>;
     t[DUP2 as usize].threaded_ = op_dup::<2, W, H>;
@@ -859,6 +866,113 @@ fn op_push<const N: usize, W: InterpreterTypes, H: Host + ?Sized>(
         (ip.add(N), sp.add(1))
     };
     dispatch_next!(next_ip, ctx, tbl, sp, gas, stack_base, stack_end)
+}
+
+#[cfg(feature = "push-jump-fusion")]
+fn op_push32_dispatch<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    // SAFETY: PUSH32 has a padded immediate and a trailing STOP.
+    let next = unsafe { *ip.add(32) };
+    if (DUP2..=DUP16).contains(&next)
+        // SAFETY: DUP cannot be the trailing STOP.
+        && unsafe { *ip.add(33) == MUL }
+    {
+        tail_call!(op_push32_product::<W, H>(
+            ip, ctx, tbl, sp, gas, stack_base, stack_end
+        ));
+    }
+    let gas = charge_static_gas!(gas, VERYLOW_COST, ctx, sp);
+    if unlikely(sp == stack_end) {
+        return halt_overflow_threaded(ctx, sp, gas);
+    }
+    // SAFETY: PUSH32 has a padded immediate and a trailing STOP. One slot is free.
+    let (after, sp) = unsafe {
+        crate::interpreter::words::write_be_immediate::<32>(ip, sp);
+        (ip.add(32), sp.add(1))
+    };
+    dispatch_next_with_op!(next, after, ctx, tbl, sp, gas, stack_base, stack_end);
+}
+
+#[cfg(feature = "push-jump-fusion")]
+#[inline(never)]
+fn op_push32_product<W: InterpreterTypes, H: Host + ?Sized>(
+    ip: Ip,
+    ctx: *mut Interpreter<W>,
+    tbl: *const InstructionTable<W, H>,
+    sp: *mut U256,
+    gas: u64,
+    stack_base: *mut U256,
+    stack_end: *mut U256,
+) -> ThreadedRet {
+    const PRODUCT: u64 = VERYLOW_COST * 2 + LOW_COST;
+    let stock = &const { attach_fast_handlers::<W, H>([Instruction::unknown(); 256]) };
+    let (mut ip, mut sp, mut gas) = (ip, sp, gas);
+    loop {
+        // SAFETY: the current PUSH32 is followed by its padded immediate and a STOP.
+        let next = unsafe { *ip.add(32) };
+        if !(DUP2..=DUP16).contains(&next)
+            || gas < PRODUCT
+            || (sp as usize) >= (stack_end.wrapping_sub(1) as usize)
+        {
+            break;
+        }
+        // PUSH32 contributes one word to the depth seen by DUP.
+        let (src, missing) = check_stack_items(sp, stack_base, usize::from(next - DUP1));
+        // SAFETY: DUP cannot be the trailing STOP. Both tables have 256 entries.
+        if missing
+            || unsafe {
+                *ip.add(33) != MUL
+                    || !core::ptr::fn_addr_eq(
+                        (*tbl)[next as usize].threaded_,
+                        stock[next as usize].threaded_,
+                    )
+            }
+        {
+            break;
+        }
+        // SAFETY: src and sp - 1 exist and there is room for both pushes. Read src before writing
+        // in case of DUP2. matches_threaded checks MUL and ADD. Neither can be the trailing STOP.
+        let (after, op) = unsafe {
+            let c = crate::interpreter::words::read_be_immediate::<32>(ip);
+            let value = c.wrapping_mul(src.read());
+            gas -= PRODUCT;
+            let mut pc = ip.add(34);
+            if *pc == ADD && gas >= VERYLOW_COST {
+                let dst = sp.sub(1);
+                dst.write(dst.read().wrapping_add(value));
+                gas -= VERYLOW_COST;
+                pc = pc.add(1);
+            } else {
+                sp.write(value);
+                sp = sp.add(1);
+            }
+            (pc, *pc)
+        };
+        // SAFETY: tbl is a live instruction table and PUSH32 cannot be the trailing STOP.
+        if op == PUSH32
+            && unsafe {
+                core::ptr::fn_addr_eq(
+                    (*tbl)[PUSH32 as usize].threaded_,
+                    stock[PUSH32 as usize].threaded_,
+                )
+            }
+        {
+            // SAFETY: after points to a complete or padded PUSH32.
+            ip = unsafe { after.add(1) };
+        } else {
+            dispatch_next_with_op!(op, after, ctx, tbl, sp, gas, stack_base, stack_end);
+        }
+    }
+    tail_call!(op_push::<32, W, H>(
+        ip, ctx, tbl, sp, gas, stack_base, stack_end
+    ))
 }
 
 #[cfg(feature = "push-jump-fusion")]
@@ -4580,6 +4694,69 @@ mod tests {
     ) -> Ip {
         *ctx.into_interpreter().stack = crate::Stack::invalid();
         ip
+    }
+
+    #[cfg(feature = "push-jump-fusion")]
+    #[test]
+    fn push32_products_and_sums() {
+        let mut code = vec![PUSH32];
+        code.extend([0xff; 32]);
+        code.extend([DUP2, MUL, PUSH32]);
+        code.extend([0; 31]);
+        code.extend([3, DUP3, MUL, ADD, PUSH32]);
+        code.extend([0; 31]);
+        code.extend([2, DUP2, MUL, ADD, PC, GAS, STOP]);
+        let table = instruction_table::<EthInterpreter, DummyHost>();
+        let (_, interp) = assert_threaded_matches_step_full(
+            &code,
+            &[U256::MAX],
+            50,
+            SpecId::OSAKA,
+            InputsImpl::default(),
+            SharedMemory::new,
+            &table,
+        );
+        assert_eq!(
+            interp.stack.data(),
+            &[
+                U256::MAX,
+                U256::MAX - U256::from(5),
+                U256::from(107),
+                U256::from(7)
+            ]
+        );
+        for gas in [2, 5, 10, 24, 25, 38, u64::MAX] {
+            assert_parity(&code, &[U256::MAX], gas, SpecId::OSAKA);
+        }
+        assert_parity(&code, &vec![U256::ZERO; 1022], 50, SpecId::OSAKA);
+        code.truncate(35);
+        assert_parity(&code, &[U256::MAX], 11, SpecId::OSAKA);
+    }
+
+    #[cfg(feature = "push-jump-fusion")]
+    #[test]
+    fn push32_custom_dup() {
+        let mut code = vec![PUSH32];
+        code.extend([0xff; 32]);
+        code.extend([DUP16, MUL, ADD, STOP]);
+        let stack = [U256::from(3); 15];
+        assert_parity(&code, &stack, 14, SpecId::OSAKA);
+        assert_parity(&code, &stack[1..], 14, SpecId::OSAKA);
+        let mut table = instruction_table::<EthInterpreter, DummyHost>();
+        table[DUP16 as usize] = Instruction::new(custom_halt);
+        let (action, _) = assert_threaded_matches_step_full(
+            &code,
+            &stack,
+            14,
+            SpecId::OSAKA,
+            InputsImpl::default(),
+            SharedMemory::new,
+            &table,
+        );
+        assert_eq!(
+            action.instruction_result(),
+            Some(InstructionResult::InvalidFEOpcode)
+        );
     }
 
     #[test]
